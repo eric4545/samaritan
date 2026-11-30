@@ -74,6 +74,12 @@ const STRING_LIST = {
   items: { type: 'string', minLength: 1 },
 } as const;
 
+/** Literal phrases matched as words: one with no word in it matches every line. */
+const PHRASE_LIST = {
+  type: 'array',
+  items: { type: 'string', pattern: '\\S' },
+} as const;
+
 const OPTION_LIST = {
   type: 'array',
   items: { type: 'string', pattern: '^-' },
@@ -164,7 +170,7 @@ const LINT_SCHEMA = {
     known_binaries: STRING_LIST,
     aws_sessions: STRING_LIST,
     aws_create_allowlist: STRING_LIST,
-    vague_phrases: STRING_LIST,
+    vague_phrases: PHRASE_LIST,
     // A key with no word in it would match every line.
     glossary: {
       type: 'object',

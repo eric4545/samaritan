@@ -263,6 +263,10 @@ All notable changes to this project are documented here. This project follows
 
 ### Fixed
 
+- **A blank `lint.vague_phrases` entry is a config error.** `' '` passed
+  the config check and flagged every instruction line with an empty match;
+  `lint` now exits `2` naming the entry, as for any other bad config.
+
 - **Every example is lint-clean.** 14 examples and three shared files had
   findings: changes with no check (`expect` added from what the command
   prints), changes with no rollback (a real rollback, or an instruction where

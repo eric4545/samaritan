@@ -305,7 +305,8 @@ lint:
 
 An unknown key, an unknown rule id or preset, a severity other than `off` /
 `warning` / `error`, an `extends` cycle, or a pattern that is not a single
-command, or a `glossary` value that is not text, is a config error (`lint` exits `2`).
+command, a `glossary` value that is not text, or a blank `vague_phrases` entry
+or `glossary` key (it would match every line) is a config error (`lint` exits `2`).
 
 ### Presets and `extends`
 
