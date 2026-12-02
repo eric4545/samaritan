@@ -2,12 +2,12 @@ import assert from 'node:assert';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 import { generateConfluenceContent } from '../../src/cli/commands/generate';
-import type { Operation } from '../../src/models/operation';
 import { generateADFString } from '../../src/manuals/adf-generator';
 import {
   generateManualWithMetadata,
   generateSingleEnvManual,
 } from '../../src/manuals/generator';
+import type { Operation } from '../../src/models/operation';
 import { getFixturePath, parseFixture } from '../fixtures/fixtures';
 
 // `if:` (machine) and `ask_if:` (a person) gate a step at run time. The
