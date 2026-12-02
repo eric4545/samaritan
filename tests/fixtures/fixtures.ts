@@ -238,6 +238,7 @@ export const FIXTURES = {
   lintVariants: 'tests/fixtures/operations/features/lint-variants.yaml',
   lintVagueDecision:
     'tests/fixtures/operations/features/lint-vague-decision.yaml',
+  lintTerminology: 'tests/fixtures/operations/features/lint-terminology.yaml',
 } as const;
 
 /**

@@ -45,3 +45,12 @@ lint:
   # whole words. Write the condition and the action instead:
   #   "STOP if 5xx continues for 5 minutes."
   vague_phrases: [use your judgement, if it looks wrong]
+
+  # One term per concept (style/terminology): wrong term → the team's word.
+  # Read in step names, instructions and descriptions (sub-steps, variants
+  # and rollback steps too); not in commands, expects, fenced blocks or
+  # `inline code`, so `kubectl rollout undo` is fine. Literal,
+  # case-insensitive, whole words: "reverted" needs its own key.
+  glossary:
+    revert: rollback
+    undo: rollback

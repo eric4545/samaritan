@@ -27,7 +27,13 @@ All notable changes to this project are documented here. This project follows
   lint rule `flow/destructive-without-gate` flags a data deletion with no
   `if:`, `ask_if:` or `confirm:`. Example:
   `examples/conditional-recovery.yaml`.
-
+- **A team glossary for the words a runbook uses.** `style/terminology`
+  (a warning, also in `validate`) flags a term your team replaced, listed
+  under `lint.glossary` as wrong term → replacement (`revert: rollback`).
+  It reads step names, instructions and descriptions, including sub-steps,
+  variants and rollback steps, but not commands, expects, fenced blocks or
+  inline code. Whole words, any case. Without a glossary nothing changes.
+  See `docs/linting.md`.
 - **Lint names top-level keys that do nothing.** `tags`, `matrix`,
   `reporting` and `last_executed` are parsed and then used by no manual, run
   or report. `compat/unused-field` now names them with what to use instead
@@ -285,11 +291,18 @@ All notable changes to this project are documented here. This project follows
 
 ### Fixed
 
+- **A resumed run's report shows how it ended.** Every `run`/`resume`
+  segment ends with its own `session_end`, and `report.md` read the first:
+  a run aborted, resumed and finished read `Status: 🛑 cancelled` whenever
+  a step had been skipped. The report now takes the last segment's status.
 - **`run --var KEY=VALUE` is applied.** The option was parsed into a field
   the runner never read, so every `--var` was dropped and the run warned
   `Unresolved variable(s): … pass --var` about the value it had just been
   given. `run` (and `run --dry-run`) now layer `--var` over the
   environment's variables as documented.
+- **A blank `lint.vague_phrases` entry is a config error.** `' '` passed
+  the config check and flagged every instruction line with an empty match;
+  `lint` now exits `2` naming the entry, as for any other bad config.
 - **Every example is lint-clean.** 14 examples and three shared files had
   findings: changes with no check (`expect` added from what the command
   prints), changes with no rollback (a real rollback, or an instruction where

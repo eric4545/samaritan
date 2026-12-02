@@ -17,6 +17,7 @@ const ALL: LintConfig = {
   banned: [{ pattern: 'git add -A', message: 'stage explicit paths' }],
   required: [{ pattern: 'kubectl *', flags: ['--context'] }],
   identities: ['alice'],
+  glossary: { revert: 'rollback' },
 };
 
 type Sample = { steps: unknown[]; extra?: Record<string, unknown> };
@@ -141,6 +142,9 @@ const SAMPLES: Record<string, Sample> = {
   'expect/multiline-contains': cmd('x', { expect: { contains: 'a\nb' } }),
   'instruction/vague-decision': steps([
     { name: 'S', type: 'manual', instruction: 'Retry as needed.' },
+  ]),
+  'style/terminology': steps([
+    { name: 'Revert traffic', type: 'manual', instruction: 'Watch.' },
   ]),
   'steps/duplicate-id': steps([
     { id: 'a', name: 'A', type: 'manual' },
