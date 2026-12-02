@@ -267,6 +267,37 @@ const sessionUndeclared: OperationRule = {
   },
 };
 
+const whenUndeclared: OperationRule = {
+  kind: 'operation',
+  id: 'flow/when-undeclared',
+  tier: 1,
+  defaultSeverity: 'error',
+  inValidate: 'warning',
+  description:
+    'A `when:` that names an environment the operation does not declare under `environments:`.',
+  check(ctx) {
+    const declared = new Set(ctx.environments);
+    const hits: RuleHit[] = [];
+    for (const info of ctx.all) {
+      // A variant repeats its base step's `when`: checked once, on the base.
+      if (info.onlyEnv !== undefined) continue;
+      const unknown = (info.step.when ?? []).filter(
+        (env) => !declared.has(env),
+      );
+      if (unknown.length === 0) continue;
+      const never = unknown.length === info.step.when?.length;
+      hits.push(
+        hit(
+          info,
+          `\`when:\` names ${unknown.map((e) => `'${e}'`).join(', ')}, not declared under \`environments:\` (declared: ${[...declared].join(', ') || 'none'})${never ? '; the step runs in no environment' : ''}`,
+          'when',
+        ),
+      );
+    }
+    return hits;
+  },
+};
+
 // ── state changes ───────────────────────────────────────────────────────────
 
 const verifies = (info: StepInfo | undefined): boolean =>
@@ -875,6 +906,7 @@ export const FLOW_RULES: OperationRule[] = [
   unproducedCapture,
   captureGroupOob,
   sessionUndeclared,
+  whenUndeclared,
   mutateWithoutVerify,
   noRollbackOnMutate,
   stsBeforeMutate,

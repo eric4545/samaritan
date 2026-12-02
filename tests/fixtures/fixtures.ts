@@ -214,6 +214,9 @@ export const FIXTURES = {
   // When-gate environment filtering in run/sidecar mode
   whenEnvFilter: 'tests/fixtures/operations/features/when-env-filter.yaml',
 
+  // Steps when: leaves out keep their number in every manual (one-line entry)
+  whenScopeGaps: 'tests/fixtures/operations/features/when-scope-gaps.yaml',
+
   // when: filtering with aggregate_step_rollbacks (regression for rollback leak)
   rollbackWhenAggregate:
     'tests/fixtures/operations/features/rollback-when-aggregate.yaml',

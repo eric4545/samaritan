@@ -35,6 +35,7 @@ import {
   substituteExpectVars,
   substituteVariables,
 } from '../lib/step-resolution';
+import { isStepInScope, outOfScopeNote } from '../lib/step-scope';
 import { formatTimelineForDisplay } from '../lib/timeline-format';
 import type {
   Environment,
@@ -648,6 +649,42 @@ function closeStepTable(state: TableState): string {
   return '\n';
 }
 
+/**
+ * Table row for a step `when:` leaves out of every column: its authored number
+ * and name, why it is not here, and an empty cell per environment. No
+ * checkbox, command, instructions or checks, and no sub-steps.
+ */
+function outOfScopeTableRow(
+  step: Step,
+  label: string,
+  environments: Environment[],
+  resolveVariables: boolean,
+  commonVariables: Record<string, any> | undefined,
+  tableState: TableState,
+): string {
+  const name = resolveDisplayText(
+    step.name,
+    resolveVariables,
+    commonVariables,
+    step.variables,
+  );
+  const note = outOfScopeNote(
+    step,
+    environments.map((e) => e.name),
+  );
+  let row = ensureStepTableOpen(tableState, environments);
+  row += `| ⏭ ${label}: ${name}<br><em>${note}</em> |`;
+  for (const _ of environments) row += ' — |';
+  return `${row}\n`;
+}
+
+function inScopeOf(step: Step, environments: Environment[]): boolean {
+  return isStepInScope(
+    step,
+    environments.map((e) => e.name),
+  );
+}
+
 function generateStepRow(
   step: Step,
   stepNumber: number,
@@ -660,6 +697,15 @@ function generateStepRow(
   tableState: TableState = { open: true },
   linkRollbacks: boolean = false,
 ): string {
+  if (!inScopeOf(step, environments))
+    return outOfScopeTableRow(
+      step,
+      `${prefix}Step ${stepNumber}`,
+      environments,
+      resolveVariables,
+      commonVariables,
+      tableState,
+    );
   let rows = '';
 
   const typeIcon =
@@ -890,7 +936,7 @@ function generateStepRow(
       const subStepPrefix = `${prefix}${stepNumber}${subStepLetter}`;
 
       // Handle section headings for sub-steps
-      if (subStep.section_heading) {
+      if (subStep.section_heading && inScopeOf(subStep, environments)) {
         // Close current table (the next row reopens lazily)
         rows += closeStepTable(tableState);
 
@@ -927,6 +973,7 @@ function generateStepRow(
 
     // Render rollbacks for all sub-steps AFTER all sub-steps are rendered
     step.sub_steps.forEach((subStep, subIndex) => {
+      if (!inScopeOf(subStep, environments)) return;
       const subRollbacks = (subStep.rollback ?? []).filter(hasRollbackContent);
       if (subRollbacks.length === 0) return;
 
@@ -997,6 +1044,17 @@ function generateSubStepRow(
   tableState: TableState = { open: true },
   linkRollbacks: boolean = false,
 ): string {
+  // Add indentation for deeper nesting levels using nbsp or spaces
+  const indent = '&nbsp;&nbsp;'.repeat(depth - 1);
+  if (!inScopeOf(step, environments))
+    return outOfScopeTableRow(
+      step,
+      `${indent}Step ${stepId}`,
+      environments,
+      resolveVariables,
+      commonVariables,
+      tableState,
+    );
   let rows = '';
 
   const typeIcon =
@@ -1007,9 +1065,6 @@ function generateSubStepRow(
         : step.type === 'conditional'
           ? '🔀'
           : '✋';
-
-  // Add indentation for deeper nesting levels using nbsp or spaces
-  const indent = '&nbsp;&nbsp;'.repeat(depth - 1);
 
   // Format as: Step 1a: Build Backend API ⚙️
   // Add checkbox for tracking completion
@@ -1225,7 +1280,10 @@ function generateSubStepRow(
       }
 
       // Handle section headings for nested sub-steps
-      if (nestedSubStep.section_heading) {
+      if (
+        nestedSubStep.section_heading &&
+        inScopeOf(nestedSubStep, environments)
+      ) {
         // Close current table (the next row reopens lazily)
         rows += closeStepTable(tableState);
 
@@ -1263,6 +1321,7 @@ function generateSubStepRow(
 
     // Render rollbacks for all nested sub-steps AFTER all nested sub-steps are rendered
     step.sub_steps.forEach((nestedSubStep, nestedIndex) => {
+      if (!inScopeOf(nestedSubStep, environments)) return;
       const nestedRollbacks = (nestedSubStep.rollback ?? []).filter(
         hasRollbackContent,
       );
@@ -1393,9 +1452,8 @@ export function generateManualWithMetadata(
     }
   }
 
-  // Create filtered operation for generation
-  // Filter steps whose 'when' condition doesn't match any active environment
-  const environmentNames = environments.map((e) => e.name);
+  // Create filtered operation for generation (environments and the
+  // operation-level rollback plan; steps stay, see below).
   // When targeting a single environment, also filter explicit rollback.steps
   // so when-gated entries do not appear in manuals for non-matching environments.
   const filteredRollback =
@@ -1411,7 +1469,9 @@ export function generateManualWithMetadata(
   const filteredOperation = {
     ...workingOperation,
     environments,
-    steps: filterStepsForEnvironments(workingOperation.steps, environmentNames),
+    // Steps stay unfiltered: a step `when:` leaves out keeps its authored
+    // number as a one-line row (generateStepRow), so the manual's numbers
+    // match `generate manual --env` and the run.
     rollback: filteredRollback,
   };
 
@@ -1547,10 +1607,13 @@ function generateManualContent(
     // Group steps by phase (block-aware: `uses:` blocks stay contiguous, so a
     // reused block's preflight checks render next to the block, not hoisted to
     // the global Pre-Flight section)
+    // Authored numbers (`Step N` = the N-th authored step), the same number
+    // `generate manual --env`, Confluence, ADF and the run use. A step `when:`
+    // leaves out of every column keeps its number as a one-line row.
+    const stepNumbers = new Map(
+      operation.steps.map((step, i) => [step, i + 1]),
+    );
     const phases = groupByPhase(operation.steps, (step) => step);
-
-    // Generate section for each phase that has steps
-    let globalStepNumber = 1; // Continuous numbering across all phases
 
     Object.entries(phases).forEach(([phaseName, phaseSteps]) => {
       if (phaseSteps.length === 0) return;
@@ -1572,7 +1635,9 @@ function generateManualContent(
       // Build table rows for this phase with continuous numbering
       // Handle section headings by closing tables (next row reopens lazily)
       phaseSteps.forEach((step, _index) => {
-        if (step.section_heading) {
+        const stepNumber = stepNumbers.get(step) ?? 0;
+        const inScope = inScopeOf(step, operation.environments);
+        if (step.section_heading && inScope) {
           // Close current table if one is open
           markdown += closeStepTable(tableState);
 
@@ -1602,7 +1667,7 @@ function generateManualContent(
 
         markdown += generateStepRow(
           step,
-          globalStepNumber,
+          stepNumber,
           operation.environments,
           resolveVariables,
           '',
@@ -1616,9 +1681,9 @@ function generateManualContent(
         // Inline rollback rendering - render immediately after step if present.
         // A step may have MULTIPLE rollback entries (e.g. foreach-expanded, or
         // hand-authored siblings); render every one, not just [0].
-        const inlineRollbacks = (step.rollback ?? []).filter(
-          hasRollbackContent,
-        );
+        const inlineRollbacks = inScope
+          ? (step.rollback ?? []).filter(hasRollbackContent)
+          : [];
         if (inlineRollbacks.length > 0 && aggregateRollbacks) {
           // Aggregate mode: collapse the inline block to a jump-link pointing
           // at this step's folded entry in the bottom Rollback Plan.
@@ -1639,7 +1704,7 @@ function generateManualContent(
                 step.variables,
               )
             : step.name;
-          markdown += `### 🔄 Rollback for Step ${globalStepNumber}: ${rollbackHeadingName}\n\n`;
+          markdown += `### 🔄 Rollback for Step ${stepNumber}: ${rollbackHeadingName}\n\n`;
 
           inlineRollbacks.forEach((rb, rbIndex) => {
             // Only multi-entry rollbacks get a per-entry label; single-entry
@@ -1669,8 +1734,6 @@ function generateManualContent(
             markdown += '\n';
           });
         }
-
-        globalStepNumber++; // Increment for next step
       });
 
       markdown += closeStepTable(tableState);
@@ -1680,7 +1743,12 @@ function generateManualContent(
   // Add rollback section if any steps have rollback defined. Skipped in
   // aggregate mode: the per-step content is centralized in the Rollback Plan
   // below (jump-link targets), so this duplicate section is dropped.
-  const stepsWithRollback = operation.steps.filter(
+  // Rollback sections cover only the steps this manual's environments run.
+  const scopedSteps = filterStepsForEnvironments(
+    operation.steps,
+    operation.environments.map((e) => e.name),
+  );
+  const stepsWithRollback = scopedSteps.filter(
     (step) => step.rollback && step.rollback.length > 0,
   );
   if (!aggregateRollbacks && stepsWithRollback.length > 0) {
@@ -1730,7 +1798,7 @@ function generateManualContent(
   // plan steps, so the section shows the whole recovery at once.
   const globalRollbackSteps = buildEffectiveRollback(
     operation.rollback,
-    operation.steps,
+    scopedSteps,
   );
   if (operation.rollback && globalRollbackSteps.length > 0) {
     markdown += '## 🔄 Rollback Plan\n\n';
@@ -2021,22 +2089,14 @@ export function generateSingleEnvManual(
       }
     }
 
-    // Recursively render sub_steps as deeper headings (Step N.1, N.1.1, etc.)
-    if (step.sub_steps && step.sub_steps.length > 0) {
-      step.sub_steps
-        .map((sub, originalIdx) => ({ sub, originalIdx }))
-        .filter(
-          ({ sub }) =>
-            !sub.when || sub.when.length === 0 || sub.when.includes(targetEnv),
-        )
-        .forEach(({ sub, originalIdx }) => {
-          renderStep(
-            sub,
-            `${prefix}.${originalIdx + 1}`,
-            Math.min(headingLevel + 1, 6),
-          );
-        });
-    }
+    // Recursively render sub_steps as deeper headings (Step N.1, N.1.1, etc.).
+    // A sub-step `when:` leaves out keeps its number as a one-line entry.
+    step.sub_steps?.forEach((sub, originalIdx) => {
+      const subPrefix = `${prefix}.${originalIdx + 1}`;
+      const subLevel = Math.min(headingLevel + 1, 6);
+      if (isStepInScope(sub, [targetEnv])) renderStep(sub, subPrefix, subLevel);
+      else renderOutOfScope(sub, subPrefix, subLevel);
+    });
 
     // Render step-level rollback AFTER sub_steps (mirrors multi-env inline
     // rollback position). Reuses the same recursive renderer as the
@@ -2062,6 +2122,23 @@ export function generateSingleEnvManual(
         );
       });
     }
+  }
+
+  // A step `when:` leaves out for this environment: its number, name and the
+  // environments it runs in. Never its command, instructions, checks or
+  // evidence, and no sub-steps (they belong to the same left-out step).
+  function renderOutOfScope(
+    step: Step,
+    prefix: string,
+    headingLevel: number,
+  ): void {
+    const name = resolveCmd(step.name, step.variables);
+    lines.push(
+      `${'#'.repeat(headingLevel)} ${prefix}: ${name} (not in ${targetEnv})`,
+    );
+    lines.push('');
+    lines.push(`> ⏭ ${outOfScopeNote(step, [targetEnv])}. Nothing to do here.`);
+    lines.push('');
   }
 
   // Render one rollback step (and its nested sub_steps) recursively. Shared by
@@ -2207,18 +2284,14 @@ export function generateSingleEnvManual(
   }
 
   const allSteps = workingOperation.steps ?? [];
-  // Use original index for step numbers so "Step 6" means the same step
-  // regardless of which environments skip earlier when-conditional steps.
-  const visibleSteps = allSteps
-    .map((step, originalIndex) => ({ step, originalIndex }))
-    .filter(
-      ({ step }) =>
-        !step.when || step.when.length === 0 || step.when.includes(targetEnv),
-    );
-
-  visibleSteps.forEach(({ step, originalIndex }, i) => {
-    renderStep(step, `Step ${originalIndex + 1}`, 2);
-    if (i < visibleSteps.length - 1) {
+  // Authored numbers: "Step 6" is the same step in every manual and in the run.
+  // A step `when:` leaves out for this environment keeps its number as a
+  // one-line entry, so the gap explains itself.
+  allSteps.forEach((step, originalIndex) => {
+    const label = `Step ${originalIndex + 1}`;
+    if (isStepInScope(step, [targetEnv])) renderStep(step, label, 2);
+    else renderOutOfScope(step, label, 2);
+    if (originalIndex < allSteps.length - 1) {
       lines.push('---');
       lines.push('');
     }

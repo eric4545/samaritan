@@ -20,6 +20,7 @@ import {
   substituteExpectVars,
   substituteVariables,
 } from '../../lib/step-resolution';
+import { isStepInScope, outOfScopeNote } from '../../lib/step-scope';
 import { formatTimelineForDisplay } from '../../lib/timeline-format';
 import { generateADFString } from '../../manuals/adf-generator';
 import {
@@ -1394,14 +1395,12 @@ ${filteredOperation.environments
   // Group steps by phase, preserving original indices for consistent step
   // numbers (block-aware: `uses:` blocks stay contiguous so a reused block's
   // preflight checks render next to the block, not hoisted to the top)
-  const stepEntries = operation.steps
-    .map((step: any, i: number) => ({ step, stepNumber: i + 1 }))
-    .filter(
-      ({ step }: { step: any }) =>
-        !step.when ||
-        step.when.length === 0 ||
-        step.when.some((e: string) => environmentNames.includes(e)),
-    );
+  // Every authored step keeps its number; one `when:` leaves out renders as a
+  // one-line row (confluenceOutOfScopeRow) so the gap explains itself.
+  const stepEntries = operation.steps.map((step: any, i: number) => ({
+    step,
+    stepNumber: i + 1,
+  }));
   const phases = groupByPhase(
     stepEntries,
     (entry: { step: Step; stepNumber: number }) => entry.step,
@@ -1441,6 +1440,23 @@ ${filteredOperation.environments
     // Build table rows for each step
     phaseSteps.forEach(
       ({ step, stepNumber }: { step: any; stepNumber: number }) => {
+        if (!isStepInScope(step, environmentNames)) {
+          if (!tableOpen) {
+            content += `|| Step ||`;
+            filteredOperation.environments.forEach((env: any) => {
+              content += ` ${env.name} ||`;
+            });
+            content += '\n';
+            tableOpen = true;
+          }
+          content += confluenceOutOfScopeRow(
+            step,
+            `Step ${stepNumber}`,
+            environmentNames,
+            escapeConfluenceMacros(resolveStepName(step.name, step.variables)),
+          );
+          return;
+        }
         // Handle section heading
         if (step.section_heading) {
           // Close current table if one is open
@@ -2106,6 +2122,21 @@ function renderInlineRollback(
  * @param commonVariables - Operation-level common_variables for resolving step names
  * @returns Confluence Wiki Markup string for sub-steps
  */
+/**
+ * Confluence row for a step `when:` leaves out of every column: its authored
+ * number and name, why it is not here, `—` per environment. No command,
+ * instructions, checks, evidence or sub-steps.
+ */
+function confluenceOutOfScopeRow(
+  step: { when?: string[] },
+  label: string,
+  envNames: string[],
+  escapedName: string,
+): string {
+  const cells = envNames.map(() => '—').join(' | ');
+  return `| (off) ${label}: ${escapedName}\n_${outOfScopeNote(step, envNames)}_ | ${cells} |\n`;
+}
+
 function addConfluenceSubStepRows(
   subSteps: any[],
   environments: any[],
@@ -2156,6 +2187,20 @@ function addConfluenceSubStepRows(
     } else {
       // Even depth: use numbers
       subStepId = `${stepPrefix}${subIndex + 1}`;
+    }
+
+    // A sub-step `when:` leaves out of every column: number + name + why.
+    const envNames = environments.map((env: any) => env.name);
+    if (!isStepInScope(subStep, envNames)) {
+      content += confluenceOutOfScopeRow(
+        subStep,
+        `Step ${subStepId}`,
+        envNames,
+        escapeConfluenceMacros(
+          resolveSubStepName(subStep.name, subStep.variables),
+        ),
+      );
+      return;
     }
 
     const subTypeIcon = typeIcons[subStep.type] || '';

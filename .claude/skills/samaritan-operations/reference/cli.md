@@ -44,7 +44,7 @@ directory or example ships with this repo today.
   `aws/*`, `kubectl/delete-ns`, `curl/require-fail`, `ssh/one-shot`,
   `var/colon-unresolved`, `cmd/*`, `analysis/unsupported`), between steps
   (`flow/*`: forward-var, unproduced-capture (per env, "may not execute"),
-  capture-group-oob, session-undeclared, mutate-without-verify,
+  capture-group-oob, session-undeclared, when-undeclared, mutate-without-verify,
   no-rollback-on-mutate, + opt-in ordering heuristics), expect vs command
   (`expect/contains-vs-matches`, `json-shape`, `multiline-contains`),
   instruction prose (`instruction/vague-decision`: "consider pausing",

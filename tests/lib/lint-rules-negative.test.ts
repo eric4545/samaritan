@@ -152,6 +152,25 @@ describe('family B: cases that must not fire', () => {
     assert.ok(f);
     assert.match(f.message, /`db` in 'production'/);
   });
+  it('flow/when-undeclared: declared environments, variants, sub-steps', () => {
+    silent('flow/when-undeclared', [
+      s('x', { when: ['staging'] }),
+      s('y', {
+        name: 'T',
+        when: ['staging', 'production'],
+        variants: { production: { command: 'z' } },
+        sub_steps: [s('w', { name: 'U', when: ['production'] })],
+      }),
+    ]);
+    const f = lint([
+      s('x', {
+        sub_steps: [s('y', { name: 'Sub', when: ['production', 'qa'] })],
+      }),
+    ]).filter((x) => x.ruleId === 'flow/when-undeclared');
+    assert.strictEqual(f.length, 1);
+    assert.match(f[0].message, /'qa', not declared/);
+    assert.doesNotMatch(f[0].message, /runs in no environment/);
+  });
   it('flow/mutate-without-verify / no-rollback-on-mutate: covered steps', () => {
     silent('flow/mutate-without-verify', [
       s('kubectl apply -f web.yaml'),

@@ -1,0 +1,46 @@
+name: When Scope Gaps
+version: 1.0.0
+description: >
+  Steps `when:` leaves out keep their authored number in every manual and are
+  shown as a one-line entry, never with their command, checks or rollback.
+
+environments:
+  - name: staging
+    description: Staging
+  - name: production
+    description: Production
+
+steps:
+  # Step 1: hidden from staging (the first visible step there is Step 2)
+  - name: Warm web-server cache
+    type: manual
+    when: [production]
+    command: echo warm-production-only
+    rollback:
+      - command: echo cool-production-only
+
+  # Step 2: runs everywhere; sub-step 2.1 / 2a is production-only
+  - name: Deploy web-server
+    type: manual
+    command: echo deploy
+    sub_steps:
+      - name: Drain node
+        type: manual
+        when: [production]
+        command: echo drain-production-only
+      - name: Restart web-server
+        type: manual
+        command: echo restart
+
+  # Step 3: names an environment the operation does not declare
+  - name: Seed demo data
+    type: manual
+    when: [qa]
+    command: echo seed-qa-only
+
+  # Step 4: runs everywhere
+  - name: Verify web-server
+    type: manual
+    command: echo verify
+    expect:
+      contains: healthy

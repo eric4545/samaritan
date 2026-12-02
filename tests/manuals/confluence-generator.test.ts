@@ -735,10 +735,17 @@ steps:
     const prodContent = generateConfluence(whenYaml, false, false, 'prod');
     assert.match(prodContent, /Step 1:/, 'prod: step 1 keeps number 1');
     assert.match(prodContent, /Step 2:/, 'prod: step 2 keeps number 2');
+    // A step `when:` leaves out keeps its number as a one-line row (name +
+    // where it runs), never its command.
+    assert.match(
+      prodContent,
+      /\| \(off\) Step 3: Run integration tests\n_Not in prod: runs only in staging, preprod_ \| — \|/,
+      'prod: staging/preprod-only step 3 shown as left out',
+    );
     assert.doesNotMatch(
       prodContent,
-      /Step 3:/,
-      'prod: staging/preprod-only step 3 not shown',
+      /npm run test:integration/,
+      'prod: step 3 command not shown',
     );
     assert.match(prodContent, /Step 4:/, 'prod: step 4 keeps number 4');
     assert.match(prodContent, /Step 5:/, 'prod: step 5 keeps number 5');
@@ -750,18 +757,28 @@ steps:
       false,
       'staging',
     );
+    assert.match(
+      stagingContent,
+      /\(off\) Step 1: Enable production monitoring/,
+      'staging: prod-only step 1 shown as left out',
+    );
     assert.doesNotMatch(
       stagingContent,
-      /Step 1:/,
-      'staging: prod-only step 1 not shown',
+      /Configure DataDog production alerts/,
+      'staging: step 1 body not shown',
     );
     assert.match(stagingContent, /Step 2:/, 'staging: step 2 keeps number 2');
     assert.match(stagingContent, /Step 3:/, 'staging: step 3 keeps number 3');
     assert.match(stagingContent, /Step 4:/, 'staging: step 4 keeps number 4');
+    assert.match(
+      stagingContent,
+      /\(off\) Step 5: Database migration/,
+      'staging: preprod/prod-only step 5 shown as left out',
+    );
     assert.doesNotMatch(
       stagingContent,
-      /Step 5:/,
-      'staging: preprod/prod-only step 5 not shown',
+      /npm run migrate/,
+      'staging: step 5 command not shown',
     );
   });
 

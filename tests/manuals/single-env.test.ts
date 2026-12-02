@@ -295,13 +295,29 @@ describe('Single-env heading-based Markdown manual (issue #15)', () => {
       stagingMd.includes('## Step 4:'),
       'staging: step 4 keeps number 4',
     );
+    // A step `when:` leaves out keeps its number as a one-line entry (name +
+    // where it runs), never its instructions or command.
     assert.ok(
-      !stagingMd.includes('## Step 1:'),
-      'staging: prod-only step 1 not shown',
+      stagingMd.includes(
+        '## Step 1: Enable production monitoring (not in staging)',
+      ),
+      'staging: prod-only step 1 shown as not in staging',
     );
     assert.ok(
-      !stagingMd.includes('## Step 5:'),
-      'staging: preprod/prod-only step 5 not shown',
+      stagingMd.includes('> ⏭ Not in staging: runs only in prod.'),
+      'staging: says where step 1 runs',
+    );
+    assert.ok(
+      !stagingMd.includes('Configure DataDog production alerts'),
+      'staging: prod-only step 1 body not shown',
+    );
+    assert.ok(
+      stagingMd.includes('## Step 5: Database migration (not in staging)'),
+      'staging: preprod/prod-only step 5 shown as not in staging',
+    );
+    assert.ok(
+      !stagingMd.includes('npm run migrate'),
+      'staging: step 5 command not shown',
     );
 
     // prod sees steps 1, 2, 4, 5 → should be Step 1, Step 2, Step 4, Step 5
@@ -309,8 +325,12 @@ describe('Single-env heading-based Markdown manual (issue #15)', () => {
     assert.ok(prodMd.includes('## Step 1:'), 'prod: step 1 keeps number 1');
     assert.ok(prodMd.includes('## Step 2:'), 'prod: step 2 keeps number 2');
     assert.ok(
-      !prodMd.includes('## Step 3:'),
-      'prod: staging/preprod-only step 3 not shown',
+      prodMd.includes('## Step 3: Run integration tests (not in prod)'),
+      'prod: staging/preprod-only step 3 shown as not in prod',
+    );
+    assert.ok(
+      !prodMd.includes('npm run test:integration'),
+      'prod: step 3 command not shown',
     );
     assert.ok(prodMd.includes('## Step 4:'), 'prod: step 4 keeps number 4');
     assert.ok(prodMd.includes('## Step 5:'), 'prod: step 5 keeps number 5');

@@ -577,6 +577,31 @@ Variants apply everywhere an environment is chosen: `generate manual --env`, `ru
 
 See `tests/fixtures/operations/features/when-and-variants.yaml` for a complete example.
 
+**Step numbers stay the same in every manual.** `Step 4` is the fourth step you
+wrote, in every manual (`--env` or not, Markdown, HTML, Confluence, ADF), in
+the run's headings, the `[b]`/`[j]` pickers, `--from-step` and `report.md`. A
+step that `when:` leaves out of a manual keeps its number there as a one-line
+entry: its name and where it runs, never its command, instructions, checks,
+evidence, sub-steps or rollback. So a staging manual whose first step is
+production-only starts like this:
+
+```markdown
+## Step 1: Warm web-server cache (not in staging)
+
+> ⏭ Not in staging: runs only in production. Nothing to do here.
+
+## Step 2: Deploy web-server
+```
+
+In a table manual the row reads `⏭ Step 1: Warm web-server cache` with
+`Not in staging: runs only in production` under it and `—` in every
+environment column (Confluence marks it `(off)`). A sub-step works the same way
+(`Step 2.1` in a `--env` manual, `Step 2a` in a table). The multi-environment
+manual shows a step under each environment it runs in and `—` under the
+others; it shows a one-line row only for a step whose `when:` names an
+environment the operation does not declare, which `validate` and `lint` report
+as `flow/when-undeclared`. Example: `examples/when-scoped-steps.yaml`.
+
 To filter steps on a second axis (several near-identical runbooks that each have every environment), see [Groups](./groups.md).
 
 ## Foreach Loops (Repeatable Steps)

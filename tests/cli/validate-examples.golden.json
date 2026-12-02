@@ -162,5 +162,9 @@
   "examples/uses-with-shell-guards.yaml": {
     "valid": true,
     "errors": 0
+  },
+  "examples/when-scoped-steps.yaml": {
+    "valid": true,
+    "errors": 0
   }
 }

@@ -98,6 +98,15 @@ session, their sub-steps the rollback parent's; in the operation-level
 nothing, use `expect.retry`), `rollback`,
 `section_heading`, `timeline`, `ticket`, `estimated_duration`, `env`.
 
+### `when:` and step numbers
+
+A step keeps its authored number in every manual and in the run. A manual
+for an environment `when:` leaves out shows that step as one line
+(`## Step 1: <name> (not in staging)` / `⏭ Step 1: <name>` row with `—`
+cells), never its command, checks or rollback. A `when:` naming an
+undeclared environment is `flow/when-undeclared` (lint error, validate
+warning).
+
 ### Short forms (each parses to exactly its long form)
 
 - A step that is only a command: `- kubectl get pods -n web` = `{ name:

@@ -7,6 +7,20 @@ All notable changes to this project are documented here. This project follows
 
 ### Added
 
+- **A manual explains the step numbers it skips.** A staging manual whose
+  first step is production-only started at "Step 2" with nothing saying why.
+  Every manual (`--env` or not; Markdown, HTML, Confluence, ADF) now lists
+  every step number in order and shows a step `when:` leaves out as one line:
+  `## Step 1: Warm web-server cache (not in staging)` with "Not in staging:
+  runs only in production", or a `⏭` row with `—` cells in a table. Its
+  command, instructions, checks, evidence, sub-steps and rollback are never
+  shown there. Numbers do not change: they stay the ones the run, `--from-step`,
+  the pickers and `report.md` use. Example: `examples/when-scoped-steps.yaml`.
+- **`flow/when-undeclared`.** A `when:` naming an environment the operation
+  does not declare (`prod` for `production`) is a lint error and a `validate`
+  warning. A step whose `when:` names only such environments ran nowhere and
+  silently vanished from every manual.
+
 - **Lint names top-level keys that do nothing.** `tags`, `matrix`,
   `reporting` and `last_executed` are parsed and then used by no manual, run
   or report. `compat/unused-field` now names them with what to use instead
@@ -255,6 +269,17 @@ All notable changes to this project are documented here. This project follows
   put them back in their natural order.
 
 ### Fixed
+
+- **Manual step numbers match the run in every format.** The multi-environment
+  Markdown table numbered steps by counting the rows it printed, so a step
+  scoped to an undeclared environment shifted every later number (the run's
+  "Step 4" was the manual's "Step 3"); it also numbered by phase order. The
+  HTML manual with `--env` renumbered from 1 after dropping left-out steps.
+  Both now print the authored number, like the `--env` Markdown, Confluence
+  and ADF manuals.
+- **ADF `--env` no longer prints another environment's rollback.** Its
+  Rollback Procedures section listed the rollback of a step `when:` leaves out
+  of that environment (a production-only command in the staging manual).
 
 - **Every example is lint-clean.** 14 examples and three shared files had
   findings: changes with no check (`expect` added from what the command

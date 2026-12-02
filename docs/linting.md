@@ -51,7 +51,7 @@ checks `validate` already did, now under rule ids. The full list, generated from
 | Family | Looks at | Examples |
 | --- | --- | --- |
 | The command itself | One step's `command`, parsed | `shell/exit-verbs`, `shell/errexit`, `tmux/kill-commands`, `git/protected-push`, `aws/no-pager`, `cmd/banned` |
-| Between steps | The steps in run order, per environment | `flow/forward-var`, `flow/unproduced-capture`, `flow/session-undeclared`, `flow/mutate-without-verify` |
+| Between steps | The steps in run order, per environment | `flow/forward-var`, `flow/unproduced-capture`, `flow/session-undeclared`, `flow/when-undeclared`, `flow/mutate-without-verify` |
 | `expect` vs the command | The check against the output the command declares | `expect/json-shape`, `expect/contains-vs-matches`, `expect/multiline-contains` |
 | The instruction prose | Each step's `instruction` text, line by line | `instruction/vague-decision` |
 | Existing checks | What `validate` reported before `lint` existed | `expect/invalid-regex`, `deps/cycle`, `steps/duplicate-id`, `vars/undefined` |
@@ -142,6 +142,10 @@ sub-steps) and, where it matters, once per environment, using `when:`:
   (`group: 2` on a pattern with one group, a pattern that does not compile).
 - `flow/session-undeclared`: a `session:` (after `${VAR}` resolution per
   environment) that is not under `sessions:`.
+- `flow/when-undeclared`: a `when:` naming an environment that is not under
+  `environments:` (a typo such as `prod` for `production`). A step whose
+  `when:` names only undeclared environments runs nowhere; every manual shows
+  it as a one-line "not in this environment" entry.
 - `flow/mutate-without-verify` and `flow/no-rollback-on-mutate` (tier 3): a
   step that changes state (`kubectl apply`, `aws … create-`, `git push`,
   `systemctl restart`, …) with no check on it or the next step, or with no
