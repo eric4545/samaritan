@@ -127,9 +127,16 @@ describe('step conditions in the manuals', () => {
       const withConds = render(op);
       assert.ok(mark.test(withConds), 'conditions render something');
       mark.lastIndex = 0;
+      // Confluence stamps `Generated on: <now>`: two renders can land a
+      // millisecond apart (seen on CI), so the time is not compared.
+      const untimed = (text: string) =>
+        text.replace(
+          /\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z/g,
+          '<time>',
+        );
       assert.strictEqual(
-        withConds.replace(mark, ''),
-        render(withoutConditions(op)),
+        untimed(withConds.replace(mark, '')),
+        untimed(render(withoutConditions(op))),
       );
     });
   }
