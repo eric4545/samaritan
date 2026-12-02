@@ -253,6 +253,36 @@ Every manual format prints `Confirm: <prompt> (record the result | result
 optional)`; `run` asks it before `↵` completes the step (see "Confirm gate" in
 `reference/cli.md`). Example: `examples/confirm-out-of-band.yaml`.
 
+## Step conditions (`if`, `ask_if`)
+
+```yaml
+- name: Warm the premium tier
+  if: "${TIER} == 'premium'"          # machine check, fail closed
+  command: kubectl rollout restart deployment/web-cache-warmer
+- name: Post a status update
+  ask_if: The incident channel asked for an update   # asked first, Enter = skip
+  instruction: Post the cache status.
+```
+
+`if:` grammar (`src/lib/condition.ts`, no shell): `success()` / `failure()`
+(the step just before completed / failed; the first step counts as success),
+`always()`, `steps.<id>.status == 'completed'|'failed'|'skipped'|'pending'`,
+`${VAR}` / `env.VAR` compared with `==` / `!=` as text, `&&` `||` `!( )` `( )`,
+optionally wrapped in `${{ }}`. A bare value, `=`, an unknown function or a
+misspelled status is a syntax error with `line:col`. `validate` errors on
+unknown / later `steps.<id>`; an undefined variable is a warning there and an
+error when `run`/`resume`/`--mock` starts (`--var` counts).
+
+`if` is a `Step` field (rollback steps inherit it); `ask_if` is on
+`StepContent`. Neither is in `variants.<env>`. In a rollback, `success()`
+reads the entry before it in the same rollback and `steps.<id>` finds an
+earlier entry first; a condition on a rollback entry with `sub_steps` is an
+error. A false condition on a section skips its sub-steps. Manuals: `🔀
+Condition: …` and `❓ Ask first: … — skip the step if not` (Confluence `(?)`)
+on steps, sub-steps and rollback entries. Lint `flow/destructive-without-gate`
+(opt-in) flags a data deletion with no `if`/`ask_if`/`confirm`. Example:
+`examples/conditional-recovery.yaml`.
+
 ## Verification (`expect`)
 
 ```yaml

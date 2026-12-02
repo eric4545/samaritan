@@ -363,6 +363,28 @@ summary line, the "Steps at a glance" `Checked` column. Not asked on
 Tests: `tests/cli/confirm.test.ts` (sequenced run → events + report), e2e
 "confirm gate".
 
+## Step conditions (`if:` / `ask_if:`) — decided before exposure
+
+Grammar + evaluator: `src/lib/condition.ts` (pure, fail closed). Static
+checks shared by `validate` and run start: `src/lib/condition-check.ts`
+(`conditionSitesForRun` + `checkConditionSites`; `assertConditions` in run.ts
+runs before `createSession` in `run`, after parse in `resume`, and in
+`runMock`). In the loop (closures next to `tryResolve`): `evaluateIf` runs
+right after the focus-PIC skip and BEFORE the needs gate; `ask_if` is asked
+after the heading/recap, before the section-header branch and any command
+display, via `askIfHolds` (`confirmKey`, Enter = no). `skipForCondition`
+skips the step AND every flat step whose label starts with `<label>.`
+(sub-steps). `previousForwardStatus` skips env-filtered steps. Rollback:
+`runOperatorRollback` gates each flattened entry before its header/command
+(`entryStatus[]` feeds `success()`); a skipped entry emits `rollback_step
+{reason, name, command}`, which `foldEvents` turns into its OWN record
+(never `commands.at(-1)`); a rollback `condition_answered` (with `context`)
+is held in `pendingEntryCondition` until that entry's record exists. Any
+conditional entry routes the whole rollback through `runOperatorRollback`
+(the auto-send path cannot gate per entry). The executor's `shouldSkipStep`
+evaluates `if:` the same way and skips `ask_if:` (no operator). Tests:
+`tests/lib/condition.test.ts`, `tests/cli/conditions.test.ts`.
+
 **Report overview + rolled back.** `renderStepOverview` prints one row per
 step (`stepOutcome`, `stepCheckSummary`). A step undone with `[r]` stays
 `pending` in the log; `rolledBack` (rollback records with context `rollback`

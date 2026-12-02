@@ -495,6 +495,41 @@ const backupBeforeDelete: OperationRule = {
   },
 };
 
+/** Does the step (or the step a variant overrides) carry a run-time gate? */
+const gated = (info: StepInfo): boolean =>
+  [info.step, info.base?.step].some(
+    (s) =>
+      !!s &&
+      (s.if !== undefined || s.ask_if !== undefined || s.confirm !== undefined),
+  );
+
+const destructiveWithoutGate: OperationRule = {
+  kind: 'operation',
+  id: 'flow/destructive-without-gate',
+  tier: 3,
+  defaultSeverity: 'off',
+  presetSeverity: 'warning',
+  inValidate: 'warning',
+  description:
+    'A data deletion (volume, database, stack, table, bucket, PVC, `DROP`) in a step or rollback entry with no `if:`, `ask_if:` or `confirm:` gate on it.',
+  check(ctx) {
+    const hits: RuleHit[] = [];
+    for (const info of ctx.all) {
+      if (gated(info)) continue;
+      const deletion = info.commands.find((c) => ctx.tools.isDataDeletion(c));
+      if (!deletion) continue;
+      hits.push(
+        commandHit(
+          info,
+          deletion,
+          `\`${describeCommand(deletion, ctx.tools)}\` deletes data and nothing gates the step: add \`if:\` (a machine check), \`ask_if:\` (asked before the command is shown) or \`confirm:\``,
+        ),
+      );
+    }
+    return hits;
+  },
+};
+
 const crontabMutation: OperationRule = {
   kind: 'operation',
   id: 'shell/crontab-mutation',
@@ -880,6 +915,7 @@ export const FLOW_RULES: OperationRule[] = [
   stsBeforeMutate,
   waitAfterAsync,
   backupBeforeDelete,
+  destructiveWithoutGate,
   crontabMutation,
   restoreAfterSed,
   privateModeAfterWrite,

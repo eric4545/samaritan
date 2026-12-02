@@ -98,6 +98,9 @@ const SAMPLES: Record<string, Sample> = {
   'flow/backup-before-delete': cmd(
     'aws rds delete-db-instance --db-instance-identifier db',
   ),
+  'flow/destructive-without-gate': cmd(
+    'aws s3api delete-bucket --bucket example-bucket',
+  ),
   'shell/crontab-mutation': cmd('crontab -r'),
   'flow/restore-after-sed': cmd("sed -i 's/a/b/' config/app.conf"),
   'flow/chmod-600-credentials': cmd('echo "$T" > deploy-token'),
@@ -354,6 +357,7 @@ describe('opt-in rules (product decision: off by default, on through a preset)',
     'flow/sts-before-mutate': 'warning',
     'flow/wait-after-async': 'warning',
     'flow/backup-before-delete': 'warning',
+    'flow/destructive-without-gate': 'warning',
     'flow/restore-after-sed': 'warning',
     'flow/chmod-600-credentials': 'warning',
     'flow/checksum-before-exec': 'warning',

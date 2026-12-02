@@ -4,6 +4,7 @@ import { Command } from 'commander';
 import { stepRollbackAnchor, stepRollbackHeadingText } from '../../lib/anchor';
 import { renderExpectParts } from '../../lib/assertions';
 import { getBuiltinVariables } from '../../lib/builtin-variables';
+import { conditionManualTexts } from '../../lib/condition';
 import { confirmLine } from '../../lib/confirm';
 import { evidenceLinkUrl } from '../../lib/evidence-input';
 import { createGenerationMetadata } from '../../lib/git-metadata';
@@ -1503,6 +1504,8 @@ ${filteredOperation.environments
           stepInfo += `\n(flag) Tickets: ${escapeConfluenceMacros(Array.isArray(step.ticket) ? step.ticket.join(', ') : step.ticket)}`;
         if (step.if)
           stepInfo += `\n(?) Condition: ${escapeConfluenceMacros(step.if)}`;
+        const { ask: stepAsk } = conditionManualTexts(step);
+        if (stepAsk) stepInfo += `\n(?) ${escapeConfluenceMacros(stepAsk)}`;
 
         // Add evidence metadata (not environment-specific) to step column
         if (step.evidence) {
@@ -1824,6 +1827,16 @@ ${filteredOperation.rollback.conditions?.length ? `*Conditions*: ${filteredOpera
           }
         }
 
+        const rollbackConditions = conditionManualTexts(rollbackStep, (t) =>
+          resolveVars ? substituteVariables(t, env.variables || {}, {}) : t,
+        );
+        for (const line of [
+          rollbackConditions.condition,
+          rollbackConditions.ask,
+        ]) {
+          if (line)
+            cellContent += `${cellContent ? '\n' : ''}(?) ${escapeConfluenceMacros(line)}`;
+        }
         const rollbackConfirm = confirmLine(rollbackStep.confirm, (t) =>
           resolveVars ? substituteVariables(t, env.variables || {}, {}) : t,
         );
@@ -2025,6 +2038,15 @@ function renderInlineRollback(
       }
     }
 
+    const rbConditions = conditionManualTexts(rb ?? {}, (t) =>
+      resolveVars && (rb.options?.substitute_vars ?? true)
+        ? substituteVariables(t, env.variables || {}, stepVariables)
+        : t,
+    );
+    for (const line of [rbConditions.condition, rbConditions.ask]) {
+      if (line)
+        cellContent += `${cellContent ? '\n' : ''}(?) ${escapeConfluenceMacros(line)}`;
+    }
     const rbConfirm = confirmLine(rb?.confirm, (t) =>
       resolveVars && (rb.options?.substitute_vars ?? true)
         ? substituteVariables(t, env.variables || {}, stepVariables)
@@ -2207,6 +2229,9 @@ function addConfluenceSubStepRows(
       subStepInfo += `\n(flag) Tickets: ${escapeConfluenceMacros(Array.isArray(subStep.ticket) ? subStep.ticket.join(', ') : subStep.ticket)}`;
     if (subStep.if)
       subStepInfo += `\n(?) Condition: ${escapeConfluenceMacros(subStep.if)}`;
+    const { ask: subStepAsk } = conditionManualTexts(subStep);
+    if (subStepAsk)
+      subStepInfo += `\n(?) ${escapeConfluenceMacros(subStepAsk)}`;
 
     // Add evidence metadata (not environment-specific) to step column
     if (subStep.evidence) {

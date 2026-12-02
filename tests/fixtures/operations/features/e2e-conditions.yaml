@@ -1,0 +1,28 @@
+name: E2E Conditions
+version: 1.0.0
+description: e2e fixture for if and ask_if in a sidecar run
+environments:
+  - name: staging
+    description: Staging
+    variables:
+      TIER: standard
+steps:
+  - id: restore
+    name: Restore the cache
+    type: automatic
+    command: echo "RESTORED_E2E_MARK"
+    rollback:
+      - name: Switch traffic back
+        ask_if: The original web-cache is healthy again
+        command: echo "SWITCH_E2E_MARK"
+      - name: Delete the restored copy
+        if: success()
+        command: echo "DELETE_E2E_MARK"
+  - name: Warm the premium tier
+    type: automatic
+    if: "${TIER} == 'premium'"
+    command: echo "WARM_E2E_MARK"
+  - name: Post a status update
+    type: manual
+    ask_if: The incident channel asked for an update
+    command: echo "POST_E2E_MARK"

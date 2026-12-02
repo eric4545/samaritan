@@ -11,6 +11,7 @@ import { evidenceLang } from '../manuals/generator';
 import type {
   RollbackRecord,
   StepApproval,
+  StepConditionAnswer,
   StepConfirmation,
   StepEvidenceRef,
   StepRecord,
@@ -180,7 +181,12 @@ export function renderReport(
   }
   lines.push(`- Steps completed: ${stepsCompleted}/${totalSteps}`);
   if (stepsSkipped > 0) {
-    lines.push(`- Steps skipped: ${stepsSkipped}`);
+    const byCondition = steps.filter(
+      (s) => s.status === 'skipped' && s.skipReason,
+    ).length;
+    lines.push(
+      `- Steps skipped: ${stepsSkipped}${byCondition ? ` (${byCondition} by condition)` : ''}`,
+    );
   }
   if (abortedStep) {
     lines.push(
@@ -194,6 +200,13 @@ export function renderReport(
   if (overridden.length > 0) {
     lines.push(
       `- Verification overridden: ${overridden.map((s) => `Step ${stepNumber(s)}`).join(', ')}`,
+    );
+  }
+
+  const attested = steps.filter((s) => s.condition?.answer);
+  if (attested.length > 0) {
+    lines.push(
+      `- Conditions attested: ${attested.map((s) => `Step ${stepNumber(s)}`).join(', ')}`,
     );
   }
 
@@ -298,7 +311,8 @@ function stepOutcome(step: StepRecord, marks: StepMarks): string {
   if (isRolledBack(step, marks)) return '↩ rolled back';
   if (step.index === marks.abortedIndex) return '🛑 aborted here';
   if (step.status === 'completed') return '✅ completed';
-  if (step.status === 'skipped') return '⏭ skipped';
+  if (step.status === 'skipped')
+    return step.skipReason ? '⏭ skipped (condition)' : '⏭ skipped';
   if (step.status === 'failed') return '❌ failed';
   return '⏳ not finished';
 }
@@ -314,6 +328,9 @@ function stepCheckSummary(step: StepRecord): string {
   }
   if (step.confirmation) {
     parts.push(step.confirmation.by ? '☑️ confirmed' : '❌ not confirmed');
+  }
+  if (step.condition) {
+    parts.push(step.condition.answer ? '❓ attested' : '❓ answered no');
   }
   if (step.approval) {
     parts.push(step.approval.approved ? '✅ approved' : '❌ rejected');
@@ -395,6 +412,20 @@ function renderRollback(
   lines.push(`**Triggered by**: ${rb.triggeredBy}`);
   lines.push('');
   for (const cmd of rb.commands) {
+    if (cmd.skipReason) {
+      const label = cmd.name ? `${cmd.name} — ` : '';
+      const body = !cmd.command
+        ? ''
+        : cmd.instruction
+          ? redact(cmd.command)
+          : `\`${redact(cmd.command)}\``;
+      lines.push(
+        `- ⏭ skipped, condition not met: ${label}${body} (${redact(cmd.skipReason)})`,
+      );
+      if (cmd.condition)
+        lines.push(...renderCondition(cmd.condition, redact, '  '));
+      continue;
+    }
     if (cmd.displayed) {
       const outcome = ROLLBACK_OUTCOMES[cmd.outcome ?? ''] ?? '⚠️ not run';
       const notes = [
@@ -411,6 +442,8 @@ function renderRollback(
       lines.push(
         `- ${outcome}: ${label}${body}${notes.length ? ` (${notes.join(', ')})` : ''}`,
       );
+      if (cmd.condition)
+        lines.push(...renderCondition(cmd.condition, redact, '  '));
       if (cmd.confirmation) {
         lines.push(...renderConfirmation(cmd.confirmation, redact, '  '));
       }
@@ -426,9 +459,11 @@ function renderRollback(
     }
   }
   if (rb.status) {
+    const applicable =
+      typeof rb.total === 'number' ? rb.total - (rb.notApplicable ?? 0) : 0;
     const counts =
       typeof rb.total === 'number'
-        ? ` — ${rb.executed ?? 0}/${rb.total} step(s) confirmed run${rb.skipped ? `, ${rb.skipped} skipped` : ''}`
+        ? ` — ${rb.executed ?? 0}/${applicable} step(s) confirmed run${rb.skipped ? `, ${rb.skipped} skipped` : ''}${rb.notApplicable ? `, ${rb.notApplicable} skipped by condition` : ''}`
         : '';
     lines.push('');
     lines.push(`**Status**: ${rollbackStatusLabel(rb.status)}${counts}`);
@@ -487,6 +522,12 @@ function renderStep(
   if (step.executed_by) {
     lines.push(`**Operator**: ${step.executed_by}`);
   }
+
+  if (step.status === 'skipped' && step.skipReason) {
+    lines.push('');
+    lines.push(`**Skipped**: condition not met — ${redact(step.skipReason)}`);
+  }
+  if (step.condition) lines.push(...renderCondition(step.condition, redact));
 
   for (const cmd of step.commands) {
     lines.push('');
@@ -659,6 +700,25 @@ function renderConfirmation(
   } else if (confirmation.by) {
     lines.push(`${indent}- Result: _(none recorded)_`);
   }
+  return lines;
+}
+
+/**
+ * An `ask_if:` condition: what was asked before the command was shown, the
+ * answer, and who gave it when. `y` reads `✅ HOLDS`, `n`/Enter `⏭ DOES NOT HOLD`.
+ */
+function renderCondition(
+  condition: StepConditionAnswer,
+  redact: Redact,
+  indent = '',
+): string[] {
+  const lines = indent ? [] : [''];
+  const who = condition.by ? ` by ${condition.by}` : '';
+  const state = condition.answer
+    ? `✅ HOLDS — attested${who} at ${formatTs(condition.at)}`
+    : `⏭ DOES NOT HOLD — answered${who} at ${formatTs(condition.at)}`;
+  lines.push(`${indent}**Condition (asked before the command)**: ${state}`);
+  lines.push(`${indent}- Asked: ${redact(condition.condition)}`);
   return lines;
 }
 

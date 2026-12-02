@@ -1,0 +1,83 @@
+name: Conditional Recovery
+version: 1.0.0
+description: |
+  Demonstrates step conditions: `if:` (a fact samaritan can check) and
+  `ask_if:` (a fact only a person can check). Both are decided BEFORE the
+  step's command is shown or offered to [p]/[y]/[!]; a condition that does
+  not hold skips the step, and the reason is recorded in events.jsonl and
+  report.md.
+
+  Run interactively:
+    samaritan run conditional-recovery.yaml --env staging
+
+  The cache is restored into a temporary copy (`web-cache-restored`). The
+  optional recovery tail lives in the same runbook as a rollback with two
+  gated entries:
+    1. Switch traffic back to the original cache: `ask_if:` asks the
+       operator "Does it hold? [y / N]"; Enter (no) skips it.
+    2. Delete the temporary copy: `if: success()` runs only when the entry
+       just before it was actually run.
+
+  `if:` grammar: success() / failure() / always(),
+  steps.<id>.status == 'completed' | 'failed' | 'skipped' | 'pending',
+  ${VAR} == 'x' or env.VAR != 'x', joined with && || ! and parentheses.
+  A condition that does not parse is a validate error; a variable the run
+  does not define stops the run before its first step (pass --var).
+
+environments:
+  - name: staging
+    description: Staging environment
+    variables:
+      NAMESPACE: web-staging
+      TIER: standard
+  - name: production
+    description: Production environment
+    variables:
+      NAMESPACE: web
+      TIER: premium
+
+steps:
+  - id: restore
+    name: Restore the cache into a temporary copy
+    type: automatic
+    phase: flight
+    command: kubectl -n ${NAMESPACE} rollout status deployment/web-cache-restored
+    expect:
+      contains: successfully rolled out
+    rollback:
+      - id: switch-back
+        name: Switch traffic back to the original cache
+        ask_if: The original web-cache is healthy again on the dashboard
+        command: kubectl -n ${NAMESPACE} patch service/web-cache -p '{"spec":{"selector":{"app":"web-cache"}}}'
+        expect:
+          contains: patched
+      - name: Delete the temporary copy
+        if: success()
+        command: kubectl -n ${NAMESPACE} delete deployment/web-cache-restored
+        expect:
+          contains: deleted
+
+  - name: Warm the premium tier
+    type: automatic
+    phase: flight
+    if: "${TIER} == 'premium'"
+    command: kubectl -n ${NAMESPACE} rollout restart deployment/web-cache-warmer
+    expect:
+      contains: restarted
+    rollback:
+      - name: Undo the warmer restart
+        command: kubectl -n ${NAMESPACE} rollout undo deployment/web-cache-warmer
+        expect:
+          contains: rolled back
+
+  - name: Post a status update
+    type: manual
+    phase: postflight
+    ask_if: The incident channel asked for an update
+    instruction: Post the cache status in the incident channel.
+
+  - name: Close the change
+    type: manual
+    phase: postflight
+    if: "steps.restore.status == 'completed'"
+    instruction: Close the change record with the restore time.

@@ -1,0 +1,38 @@
+name: Step Conditions
+version: 1.0.0
+description: if and ask_if on steps, sub-steps and rollback entries
+environments:
+  - name: staging
+    description: Staging
+    variables:
+      TIER: standard
+  - name: production
+    description: Production
+    variables:
+      TIER: premium
+steps:
+  - id: restore
+    name: Restore the cache
+    type: manual
+    command: echo restore web-cache-restored
+    rollback:
+      - id: switch-back
+        name: Switch traffic back
+        ask_if: The original web-cache is healthy again on the ${TIER} dashboard
+        command: echo switch-back web-cache
+      - name: Delete the restored cache
+        if: success()
+        command: echo delete web-cache-restored
+  - name: Warm the premium tier
+    type: manual
+    if: "${TIER} == 'premium'"
+    command: echo warm web-cache
+  - name: Announce
+    type: manual
+    ask_if: The incident channel asked for an update
+    instruction: Post the status update
+    sub_steps:
+      - name: Post the update
+        type: manual
+        if: "steps.restore.status == 'completed'"
+        command: echo post update

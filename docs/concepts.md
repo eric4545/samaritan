@@ -31,7 +31,7 @@ A **step** is one unit of work. Its `type` decides how it is presented:
 | `automatic` | Has a `command:` the operator runs (SAMARITAN shows it; it does not execute it unattended) |
 | `manual` | Has an `instruction:` for a human to follow |
 | `approval` | A gate requiring explicit sign-off before continuing |
-| `conditional` | Runs only when its `if:` condition holds |
+| `conditional` | A label for a gated step. Any step can carry `if:` (checked by samaritan) or `ask_if:` (asked of the operator); see [Conditional Execution](/operation-yaml#conditional-execution) |
 
 Steps can nest (`sub_steps`), repeat (`foreach`), vary by environment
 (`when`/`variants`), depend on each other (`needs`) and carry their own recovery

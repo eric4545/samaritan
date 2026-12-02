@@ -177,5 +177,7 @@ Operator-driven rollback walks the entries one at a time — `↩ Rollback 1/3: 
 
 The run report's **Rollback Events** records what actually happened. Each entry is listed as `✅ run by operator` / `⏭ skipped` / `⛔ not run`, with `pasted into pane`, `Enter sent from samaritan [y]`, and the `verify ✅/❌` result where they apply. The status is `✅ completed` only when every entry was confirmed run. Otherwise it is `⚠️ partial` or `❌ NOT executed`. A rollback that was only shown is never recorded as a success. Commands in the audit log are resolved (`${REGION}` → `us-east-1`), so the log is replayable.
 
+A rollback entry can carry `if:` or `ask_if:` (see [Conditional Execution](/operation-yaml#conditional-execution)). It is decided before the entry's command is shown; an entry whose condition does not hold is listed as `⏭ skipped, condition not met` with the reason, and the status counts only the entries that applied. A rollback with conditions is always operator-driven, also in a non-sidecar run with spawned sessions.
+
 Finishing the last step does not take rollback away. When anything can be rolled back, the run stops on an **All steps done** screen (`↵ finish · r roll back a step · g global rollback`) before it exits.
 
