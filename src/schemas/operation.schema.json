@@ -260,7 +260,7 @@
               },
               "if": {
                 "type": "string",
-                "description": "Run the step only when this holds; otherwise it is skipped and the reason recorded. `success()` / `failure()` (the step just before completed / failed), `always()`, `steps.<id>.status == 'completed'` (or `failed`, `skipped`, `pending`), `${VAR} == 'x'` / `env.VAR != 'x'`, combined with `&&` (and), a double pipe (or), `!` and parentheses; may be wrapped in `${{ }}`. A condition that does not parse, or names an unknown step, is a validate error; an undefined variable stops the run before any step."
+                "description": "Run the step only when this holds; otherwise it is skipped and the reason recorded. `success()` / `failure()` (the step just before completed / failed), `always()`, `steps.<id>.status == 'completed'` (or `failed`, `skipped`, `pending`), `${VAR} == 'x'` / `env.VAR != 'x'`, combined with `&&` (and), a double pipe (or), `!` and parentheses; may be wrapped in a GitHub Actions-style expression marker (a dollar sign and double braces). A condition that does not parse, or names an unknown step, is a validate error; an undefined variable stops the run before any step."
               },
               "ask_if": {
                 "type": "string",

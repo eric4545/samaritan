@@ -444,7 +444,7 @@ steps:
 | `${VAR} == 'x'`, `env.VAR != 'x'` | the variable's value compares so (as text) |
 | `&&`, `||`, `!( … )`, `( … )` | combined |
 
-The whole expression may be wrapped in `${{ … }}`. In a rollback, "the step
+The whole expression may be wrapped in <code v-pre>${{ … }}</code>. In a rollback, "the step
 just before" is the entry before it in the same rollback, and `steps.<id>`
 finds an earlier entry first, then a forward step. Skipping a section (a step
 with `sub_steps`) skips its sub-steps too.
