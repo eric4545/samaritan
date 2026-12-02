@@ -45,6 +45,15 @@ export function buildDryRunPlan(
       `  Step ${label}  ${step.name}  [${step.type ?? 'manual'}]${session}`,
     );
     const scope = mergeStepVariables({ ...builtins, ...vars }, step.variables);
+    // Conditions are decided during the run; the plan says the step is gated.
+    if (step.if !== undefined) {
+      lines.push(`${INDENT}🔀 only if: ${step.if}`);
+    }
+    if (step.ask_if) {
+      lines.push(
+        `${INDENT}❓ only if the operator answers yes: ${resolveVarsSafe(step.ask_if, scope)}`,
+      );
+    }
     const action = step.command ?? (step.script && `bash ${step.script}`);
     if (action) {
       const [first, ...rest] = resolveVarsSafe(action, scope)

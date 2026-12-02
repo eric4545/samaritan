@@ -2,6 +2,7 @@ import { existsSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { Command } from 'commander';
 import { BUILTIN_VARIABLE_NAMES } from '../../lib/builtin-variables';
+import { checkOperationConditions } from '../../lib/condition-check';
 import {
   findDiscardedVerifyKeysInFile,
   formatDiscardedVerifyFinding,
@@ -106,6 +107,7 @@ export class OperationValidator {
       this.validateVariables(operation, result, options);
       this.validateExpectRegex(operation, result, options);
       this.validateExpectShellVars(operation, result);
+      this.validateConditions(operation, filePath, result);
       this.validateCommandLint(operation, filePath, result);
 
       if (options.strict) {
@@ -536,6 +538,22 @@ export class OperationValidator {
     // number that also matches 12/20: both pass without the real output.
     for (const finding of lintExpectMatches(operation)) {
       result.warnings.push(`expect-lint: ${formatExpectMatchFinding(finding)}`);
+    }
+  }
+
+  /** `if:` conditions: syntax, step refs, variables (src/lib/condition-check.ts). */
+  private validateConditions(
+    operation: Operation,
+    filePath: string,
+    result: ValidationResult,
+  ): void {
+    for (const issue of checkOperationConditions(
+      operation,
+      resolve(filePath),
+    )) {
+      (issue.severity === 'error' ? result.errors : result.warnings).push(
+        issue.message,
+      );
     }
   }
 

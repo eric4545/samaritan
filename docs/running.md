@@ -329,6 +329,39 @@ The report shows a confirmed step apart from one that was simply completed:
 
 The gate is asked on the `manual`/sidecar step bar and on an operator-driven rollback entry that declares `confirm:`. It is not asked on `approval` steps (the approval is the assertion) or in a non-sidecar `automatic` run. See `examples/confirm-out-of-band.yaml`.
 
+## Step conditions (`if:` / `ask_if:`): decided before the command is shown
+
+A step with `if:` is checked when the run reaches it. When it does not hold,
+the heading is printed with the reason and nothing else:
+
+```
+[Step 2 · 2/4] MANUAL: Warm the premium tier
+    ⏭  Skipped — condition not met: if: ${TIER} == 'premium' (TIER=standard)
+```
+
+A step with `ask_if:` asks first, before its command or instruction appears:
+
+```
+    ❓ Condition: The incident channel asked for an update
+    Does it hold? [y=yes, run it / N=no, skip it]:
+```
+
+`y` shows the step as usual; Enter or `n` skips it. Rollback entries are gated
+the same way, one entry at a time. The report shows `⏭ skipped (condition)`
+in **Steps at a glance**, the reason under the step, a `Conditions attested`
+summary line and, for `ask_if:`, `Condition (asked before the command): ✅
+HOLDS — attested by <you> at <time>`. A rollback whose entries were skipped by
+condition counts only the entries that applied (`1/1 step(s) confirmed run, 1
+skipped by condition`).
+
+Every `if:` is checked when the run starts, with the run's variables
+(`--var` included): a condition that does not parse, names an unknown step or
+reads an undefined variable stops the run before its first step. The
+`--dry-run` plan prints each condition under its step (`🔀 only if: …`,
+`❓ only if the operator answers yes: …`); the dry run itself evaluates `if:`
+and skips `ask_if:` steps (no one to ask). See
+`examples/conditional-recovery.yaml`.
+
 ## Dry run (`--dry-run`): see every command before the real run
 
 `samaritan run <op> --env <env> --dry-run` runs nothing and sends nothing to a
@@ -388,6 +421,13 @@ samaritan run examples/mock-run-expect.yaml --env staging --mock
 
   `--min-evaluated <n>` fails the run when fewer than `n` steps had their
   `expect` evaluated, for files where some skips are expected.
+
+  Conditions are evaluated against the mock state: an `expect` that passed is
+  `completed`, one that failed `failed`, one with no evidence `skipped`, a
+  step without `expect` `completed`. A step whose `if:` does not hold is
+  listed as `not run, condition false` and is not a skip. An `ask_if:` step
+  cannot be attested without a person: it is skipped with
+  `human-condition:not-attested`, which `--fail-on-skipped` counts.
 
   A passing mock run means the recorded outputs still satisfy the `expect`
   rules. It does not run the commands. Pair it with `samaritan lint` (see

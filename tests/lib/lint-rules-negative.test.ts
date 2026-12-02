@@ -198,6 +198,35 @@ describe('family B: cases that must not fire', () => {
       ),
       s('aws rds delete-db-instance --db-instance-identifier db'),
     ]);
+    // Any gate on the step (or the step a rollback entry is) quiets it.
+    for (const gate of [
+      { if: "${CONFIRMED} == 'yes'" },
+      { ask_if: 'The bucket was emptied and archived' },
+      { confirm: 'Bucket gone from the console?' },
+    ]) {
+      silent('flow/destructive-without-gate', [
+        s('aws s3api delete-bucket --bucket example-bucket', gate),
+      ]);
+    }
+    silent('flow/destructive-without-gate', [
+      s('echo build', {
+        rollback: [
+          {
+            command: 'aws s3api delete-bucket --bucket example-bucket',
+            if: 'success()',
+          },
+        ],
+      }),
+    ]);
+    silent('flow/destructive-without-gate', [s('aws s3api list-buckets')]);
+    const ungated = lint([
+      s('echo build', {
+        rollback: [
+          { command: 'aws s3api delete-bucket --bucket example-bucket' },
+        ],
+      }),
+    ]).find((x) => x.ruleId === 'flow/destructive-without-gate');
+    assert.ok(ungated, 'a rollback entry that deletes data is checked too');
     silent('shell/crontab-mutation', [
       s('crontab -l > /tmp/cron.bak'),
       s('crontab -r'),

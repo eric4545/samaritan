@@ -12,7 +12,8 @@ paths:
 
 `StepContent` is the shared base for both `Step` and `RollbackStep`, holding all
 "what to do / who does it" fields: `command`, `script`, `instruction`, `timeout`,
-`description`, `evidence`, `options`, `session`, `pic`, `reviewer`, `expect`.
+`description`, `evidence`, `options`, `session`, `pic`, `reviewer`, `expect`,
+`confirm`, `ask_if`.
 **Never** add a content/execution field directly to `Step` or `RollbackStep` —
 add it to `StepContent` so both types benefit automatically.
 

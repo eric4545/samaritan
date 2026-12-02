@@ -168,6 +168,13 @@ export interface StepContent {
    * who confirmed, when, and the result they typed. See src/lib/confirm.ts.
    */
   confirm?: ConfirmSpec;
+  /**
+   * A condition only a person can check (a dashboard, another team). The run
+   * asks it BEFORE the step's command is shown: `y` runs the step, `n` or
+   * Enter skips it, and the answer is recorded (`condition_answered`). The
+   * machine counterpart is `if:` (src/lib/condition.ts).
+   */
+  ask_if?: string;
 }
 
 export interface ConfirmConfig {

@@ -15,6 +15,7 @@ export type EventType =
   | 'user_input'
   | 'step_complete'
   | 'step_skip'
+  | 'condition_answered'
   | 'step_failed'
   | 'step_timeout'
   | 'rollback_start'

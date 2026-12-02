@@ -107,6 +107,16 @@ Fixtures: `aggregated-global-rollback.yaml` (top-level); the sub-step jump-link
 case reuses `nested-substep-with-rollback.yaml` with the flag set in-test. Flag
 off → output byte-identical to before (regression-tested).
 
+## Step conditions — one wording, every site
+
+`if:` renders as `Condition: …` and `ask_if:` as `Ask first: … — skip the
+step if not`, from `conditionManualTexts` (`src/lib/condition.ts`): step and
+sub-step cells (Markdown `<br>🔀/❓ <em>…</em>`, ADF `🔀/❓` paragraphs,
+Confluence `(?)`), single-env `> Condition:` / `> ❓ Ask first:`, and every
+rollback-entry helper (before the `confirm` line). The parity test strips
+each format's mark and requires byte-identical output to the same operation
+without conditions (`tests/manuals/step-conditions.test.ts`).
+
 ## `--resolve-vars` must pass step.variables
 
 All generators (`generator.ts` single/multi-env, `adf-generator.ts`,

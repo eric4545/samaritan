@@ -7,6 +7,26 @@ All notable changes to this project are documented here. This project follows
 
 ### Added
 
+- **Step `if:` is evaluated, and `ask_if:` asks a person first.** `if:`
+  was accepted by the schema and printed as "Condition" in every manual, but
+  never evaluated: a conditional step always ran. It is now a small
+  expression language (`success()`, `failure()`, `always()`,
+  `steps.<id>.status == 'completed'`, `${VAR} == 'x'`, `env.VAR`, `&&`
+  `||` `!`, optionally in `${{ }}`), decided before the step's command is
+  shown or offered to `[p]`/`[y]`/`[!]`, on steps and rollback entries. A
+  false condition skips the step (a section: its sub-steps too) and records
+  the expression and the values it read on `step_skip`. The new `ask_if:`
+  asks the operator before the command appears (`Does it hold? [y / N]`,
+  Enter skips) and records the question, the answer and who gave it
+  (`condition_answered`). `report.md` shows `⏭ skipped (condition)`,
+  `❓ attested`, the reason and the answer; a rollback counts only the
+  entries that applied. `--mock` evaluates `if:` against the replayed state
+  and skips `ask_if:` steps as `human-condition:not-attested`; the
+  `--dry-run` plan lists each condition. Manuals show `❓ Ask first: …` next
+  to the existing `🔀 Condition: …`, now on rollback entries too. Opt-in
+  lint rule `flow/destructive-without-gate` flags a data deletion with no
+  `if:`, `ask_if:` or `confirm:`. Example:
+  `examples/conditional-recovery.yaml`.
 - **A team glossary for the words a runbook uses.** `style/terminology`
   (a warning, also in `validate`) flags a term your team replaced, listed
   under `lint.glossary` as wrong term → replacement (`revert: rollback`).
@@ -175,6 +195,14 @@ All notable changes to this project are documented here. This project follows
 
 ### Changed
 
+- **An `if:` that does not parse is now a `validate` error.** Before, any
+  text was accepted and the step ran anyway. Also errors: a `steps.<id>`
+  that names no step or a later one, `=` instead of `==`, a bare `${VAR}`
+  with no comparison, a misspelled step status, and a condition on a
+  rollback entry that has `sub_steps`. A variable no environment defines is
+  a warning in `validate` and stops `run`/`resume`/`--mock` before the first
+  step unless `--var` supplies it. Every `if:` already in `examples/` and the
+  docs keeps working.
 - **Behaviour change: a sub-step runs in its parent's session.** A sub-step
   without `session:` now runs in the session of its nearest ancestor that
   sets one (its own `session:` still wins). Before, it fell back to the run's
@@ -263,10 +291,18 @@ All notable changes to this project are documented here. This project follows
 
 ### Fixed
 
+- **A resumed run's report shows how it ended.** Every `run`/`resume`
+  segment ends with its own `session_end`, and `report.md` read the first:
+  a run aborted, resumed and finished read `Status: 🛑 cancelled` whenever
+  a step had been skipped. The report now takes the last segment's status.
+- **`run --var KEY=VALUE` is applied.** The option was parsed into a field
+  the runner never read, so every `--var` was dropped and the run warned
+  `Unresolved variable(s): … pass --var` about the value it had just been
+  given. `run` (and `run --dry-run`) now layer `--var` over the
+  environment's variables as documented.
 - **A blank `lint.vague_phrases` entry is a config error.** `' '` passed
   the config check and flagged every instruction line with an empty match;
   `lint` now exits `2` naming the entry, as for any other bad config.
-
 - **Every example is lint-clean.** 14 examples and three shared files had
   findings: changes with no check (`expect` added from what the command
   prints), changes with no rollback (a real rollback, or an instruction where

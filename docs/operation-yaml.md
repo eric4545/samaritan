@@ -399,26 +399,67 @@ kubectl rollout status deployment/web-server --timeout=300s
 
 ## Conditional Execution
 
+Two fields gate a step (or a rollback entry). Both are decided **before** the
+step's command is shown or offered to `[p]`/`[y]`/`[!]`; a condition that does
+not hold skips the step and records why.
+
+| Field | Who decides | When it does not hold |
+|---|---|---|
+| `if:` | samaritan, from the run's state and variables | skipped; `step_skip` carries `reason: "if: <expr> (<what it read>)"` |
+| `ask_if:` | the operator: `Does it hold? [y / N]` | Enter or `n` skips; the answer, the question and who answered are recorded (`condition_answered`) |
+
 ```yaml
 steps:
-  - name: Conditional Migration
-    type: conditional
-    if: ${{ env.MIGRATE_DB == 'true' }}
-    command: npm run migrate
+  - id: restore
+    name: Restore the cache into a temporary copy
+    type: automatic
+    command: kubectl -n ${NAMESPACE} rollout status deployment/web-cache-restored
+    rollback:
+      - name: Switch traffic back to the original cache
+        ask_if: The original web-cache is healthy again on the dashboard
+        command: kubectl -n ${NAMESPACE} patch service/web-cache -p '...'
+      - name: Delete the temporary copy
+        if: success()                       # only when the entry before ran
+        command: kubectl -n ${NAMESPACE} delete deployment/web-cache-restored
 
-  - name: Rollback on Failure
+  - name: Warm the premium tier
+    type: automatic
+    if: "${TIER} == 'premium'"
+    command: kubectl -n ${NAMESPACE} rollout restart deployment/web-cache-warmer
+
+  - name: Close the change
     type: manual
-    instruction: |
-      If deployment fails, rollback:
-      ```bash
-      kubectl rollout undo deployment/webapp
-      ```
-
-      Check rollback status:
-      ```bash
-      kubectl rollout status deployment/webapp
-      ```
+    if: "steps.restore.status == 'completed'"
+    instruction: Close the change record.
 ```
+
+`if:` is a small expression language, not a shell:
+
+| Form | True when |
+|---|---|
+| `success()` | the step just before completed (or there is none) |
+| `failure()` | the step just before failed |
+| `always()` | always |
+| `steps.<id>.status == 'completed'` | that earlier step ended so (`completed`, `failed`, `skipped`, `pending`) |
+| `${VAR} == 'x'`, `env.VAR != 'x'` | the variable's value compares so (as text) |
+| `&&`, `||`, `!( … )`, `( … )` | combined |
+
+The whole expression may be wrapped in <code v-pre>${{ … }}</code>. In a rollback, "the step
+just before" is the entry before it in the same rollback, and `steps.<id>`
+finds an earlier entry first, then a forward step. Skipping a section (a step
+with `sub_steps`) skips its sub-steps too.
+
+It fails closed. `validate` rejects a condition that does not parse, a
+`steps.<id>` that names no step or a step that runs later, and a bare value
+(`${FLAG}` alone: compare it). A variable no environment defines is a warning
+in `validate` (a run may pass `--var`) and stops `run`/`resume` before the
+first step. A condition on a rollback entry that has `sub_steps` is an error:
+put it on each sub-step. A rollback with conditions is always operator-driven,
+so each entry can be decided and recorded.
+
+The manuals show both: `🔀 Condition: …` and `❓ Ask first: … — skip the step
+if not` (Confluence `(?)`), on steps, sub-steps and rollback entries.
+See `examples/conditional-recovery.yaml`.
 
 ## Sub-steps and Complex Workflows
 

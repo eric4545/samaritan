@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import type {
   RollbackCommandRecord,
   RollbackRecord,
+  StepConditionAnswer,
   StepConfirmation,
   StepRecord,
   VerificationCheck,
@@ -59,6 +60,9 @@ export function foldEvents(events: SessionEvent[]): {
 
   let currentStep: StepRecord | null = null;
   let currentRollback: RollbackRecord | null = null;
+  // A rollback entry's `ask_if:` answer arrives before the entry's own record
+  // (its `command_displayed`, or its condition skip): hold it until then.
+  let pendingEntryCondition: StepConditionAnswer | undefined;
   // Which run segment (one per `session_start`: the run, then each resume)
   // each step record was started in.
   let segment = 0;
@@ -131,7 +135,11 @@ export function foldEvents(events: SessionEvent[]): {
             name: event.name as string | undefined,
             instruction:
               (event.instruction as boolean | undefined) || undefined,
+            ...(pendingEntryCondition
+              ? { condition: pendingEntryCondition }
+              : {}),
           });
+          pendingEntryCondition = undefined;
         } else if (currentStep) {
           currentStep.commands.push({
             session: event.session as string,
@@ -314,6 +322,25 @@ export function foldEvents(events: SessionEvent[]): {
           rec.status = 'skipped';
         }
         rec.ended_at = event.ts;
+        if (typeof event.reason === 'string' && event.reason) {
+          rec.skipReason = event.reason;
+        }
+        break;
+      }
+
+      case 'condition_answered': {
+        const answer: StepConditionAnswer = {
+          condition: event.condition as string,
+          answer: event.answer === true,
+          by: event.actor as string | undefined,
+          at: event.ts,
+        };
+        if (event.context) {
+          pendingEntryCondition = answer;
+        } else {
+          const rec = stepsByIndex.get(event.step as number);
+          if (rec) rec.condition = answer;
+        }
         break;
       }
 
@@ -342,6 +369,23 @@ export function foldEvents(events: SessionEvent[]): {
       }
 
       case 'rollback_step': {
+        if (typeof event.reason === 'string' && event.reason) {
+          // Skipped by its condition before it was shown: its own record.
+          currentRollback?.commands.push({
+            session: '',
+            command: (event.command as string | undefined) ?? '',
+            name: event.name as string | undefined,
+            instruction:
+              (event.instruction as boolean | undefined) || undefined,
+            outcome: 'skipped',
+            skipReason: event.reason,
+            ...(pendingEntryCondition
+              ? { condition: pendingEntryCondition }
+              : {}),
+          });
+          pendingEntryCondition = undefined;
+          break;
+        }
         const last = currentRollback?.commands.at(-1);
         if (last) {
           last.outcome = event.outcome as RollbackCommandRecord['outcome'];
@@ -358,6 +402,9 @@ export function foldEvents(events: SessionEvent[]): {
             currentRollback.executed = event.executed as number;
             currentRollback.skipped = event.skipped as number;
             currentRollback.total = event.total;
+          }
+          if (typeof event.not_applicable === 'number') {
+            currentRollback.notApplicable = event.not_applicable;
           }
           currentRollback = null;
         }

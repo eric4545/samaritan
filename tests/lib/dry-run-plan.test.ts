@@ -31,6 +31,28 @@ describe('buildDryRunPlan', () => {
     assert.strictEqual(plan.steps, 1);
   });
 
+  it('says a step is gated by if: / ask_if: before its command', () => {
+    const plan = buildDryRunPlan(
+      [
+        {
+          label: '2',
+          step: step('Warm', {
+            if: "${TIER} == 'premium'",
+            ask_if: 'The ${APP} dashboard is green',
+            command: 'echo warm',
+          }),
+        },
+      ],
+      { APP: 'web-server' },
+    );
+    assert.deepStrictEqual(plan.lines, [
+      '  Step 2  Warm  [automatic]',
+      "      🔀 only if: ${TIER} == 'premium'",
+      '      ❓ only if the operator answers yes: The web-server dashboard is green',
+      '      [dry-run] Would execute: echo warm',
+    ]);
+  });
+
   it('names a variable nothing defines, once', () => {
     const plan = buildDryRunPlan(
       [

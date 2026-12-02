@@ -4,6 +4,13 @@ import {
 } from '../evidence/collector';
 import type { EvidenceItem } from '../models/evidence';
 import type { Operation, Step } from '../models/operation';
+import { getBuiltinVariables } from './builtin-variables';
+import {
+  conditionSkipReason,
+  evaluateCondition,
+  parseCondition,
+} from './condition';
+import { mergeStepVariables } from './step-resolution';
 
 /**
  * Execution status for operations and steps
@@ -647,7 +654,8 @@ export class OperationExecutor {
       const stepState = this.state.steps[this.state.currentStepIndex];
 
       // Check if step should be skipped (conditional execution)
-      if (await this.shouldSkipStep(stepState)) {
+      const skipReason = await this.shouldSkipStep(stepState);
+      if (skipReason !== undefined) {
         stepState.status = 'skipped';
         this.state.skippedSteps++;
         this.emitEvent({
@@ -655,7 +663,10 @@ export class OperationExecutor {
           timestamp: new Date(),
           operationId: this.state.operation.id,
           stepId: stepState.step.id,
-          message: `Step skipped: ${stepState.step.name}`,
+          stepIndex: this.state.currentStepIndex,
+          step: stepState.step,
+          reason: skipReason,
+          message: `Step skipped: ${stepState.step.name} (${skipReason})`,
         });
         this.state.currentStepIndex++;
         continue;
@@ -843,22 +854,51 @@ export class OperationExecutor {
   }
 
   /**
-   * Check if step should be skipped based on conditions
+   * Why this step is skipped by its condition, or undefined when it runs.
+   * `if:` is evaluated like the interactive loop does (src/lib/condition.ts):
+   * `success()`/`failure()` read the step just before, `steps.<id>.status`
+   * any step, variables the run's plus the step's own. `ask_if:` needs a
+   * person: no one can answer it here, so the step is skipped, never run.
+   * An expression that cannot be evaluated skips the step too (fail closed).
    */
   private async shouldSkipStep(
     stepState: StepExecutionState,
-  ): Promise<boolean> {
+  ): Promise<string | undefined> {
     const { step } = stepState;
+    const steps = this.state.steps;
+    const index = steps.indexOf(stepState);
+    const asCondition = (status: ExecutionStatus): string =>
+      status === 'completed' || status === 'failed' || status === 'skipped'
+        ? status
+        : 'pending';
 
-    // TODO: Implement conditional logic evaluation
-    // For now, just return false (don't skip)
-    if (step.if) {
-      // Parse and evaluate condition expression
-      // This would involve evaluating expressions like ${{ success() }}
-      return false;
+    if (step.if !== undefined) {
+      const vars = mergeStepVariables(
+        {
+          ...getBuiltinVariables({ startTime: this.state.startTime }),
+          ...this.state.context.variables,
+        },
+        step.variables,
+      );
+      try {
+        const result = evaluateCondition(parseCondition(step.if), {
+          previous:
+            index > 0 ? asCondition(steps[index - 1].status) : undefined,
+          stepStatus: (id) => {
+            const found = steps.find((s) => s.step.id === id);
+            return found ? asCondition(found.status) : undefined;
+          },
+          variable: (name) => vars[name],
+        });
+        if (!result.value) return conditionSkipReason(step.if, result);
+      } catch (error: any) {
+        return `if: ${step.if.trim()} (not evaluated: ${error.message})`;
+      }
     }
-
-    return false;
+    if (step.ask_if) {
+      return `ask_if: ${step.ask_if} — not attested (no operator to ask)`;
+    }
+    return undefined;
   }
 
   /**

@@ -2191,4 +2191,79 @@ describe('sidecar e2e (real tmux)', () => {
       }
     },
   );
+  it(
+    'step conditions: nothing is shown or pasted before ask_if is answered; if: skips; report records both',
+    { skip, timeout: 120_000 },
+    async () => {
+      const ws = workspace('e2e-conditions.yaml');
+      const d = TmuxDriver.create({ split: true });
+      try {
+        const work = d.work as string;
+        d.type(launch(ws.dir, `run ${ws.op} --env staging --attach ${work}`));
+        await d.waitFor('echo "RESTORED_E2E_MARK"', { timeoutMs: 40_000 });
+
+        // [r]: entry 1 asks first. Its command is not on screen, not offered
+        // to [p], and not in the pane.
+        d.key('r');
+        const asking = await d.waitFor('Does it hold?', { timeoutMs: 15_000 });
+        assert.ok(asking.includes('❓ Condition: The original web-cache'));
+        assert.ok(!asking.includes('SWITCH_E2E_MARK'), 'not shown before y');
+        assert.ok(!d.capture(work).includes('SWITCH_E2E_MARK'));
+        d.key('y');
+        await d.waitFor('echo "SWITCH_E2E_MARK"');
+        d.key('p');
+        await d.waitFor('[y] to run it', { timeoutMs: 15_000 });
+        d.key('y');
+        await d.waitFor(/^SWITCH_E2E_MARK\s*$/m, {
+          pane: work,
+          timeoutMs: 15_000,
+        });
+        await sleep(ENTER_DEBOUNCE_MS + 100);
+        d.enter();
+        // Entry 2: `if: success()` holds because entry 1 was run.
+        await d.waitFor('echo "DELETE_E2E_MARK"');
+        await sleep(ENTER_DEBOUNCE_MS + 100);
+        d.enter();
+        await d.waitFor('Rollback complete — 2/2', { timeoutMs: 15_000 });
+
+        // Step 2: `if:` false → skipped with the reason, command never shown.
+        await d.waitFor(
+          "Skipped — condition not met: if: ${TIER} == 'premium' (TIER=standard)",
+        );
+        // Step 3: asked before its command; Enter = no.
+        const step3 = await d.waitFor(
+          /The incident channel asked for an update\n\s*Does it hold\?/,
+        );
+        assert.ok(!step3.includes('POST_E2E_MARK'));
+        await sleep(ENTER_DEBOUNCE_MS + 100);
+        d.enter();
+        await d.waitFor('Condition does not hold — skipped.');
+        await d.waitFor('Report:', { timeoutMs: 20_000 });
+        assert.ok(!d.capture().includes('WARM_E2E_MARK'));
+        assert.ok(!d.capture(work).includes('POST_E2E_MARK'));
+
+        const report = readReport(ws.dir);
+        assert.match(
+          report,
+          /- ✅ run by operator: Switch traffic back — `echo "SWITCH_E2E_MARK"` \(pasted into pane, Enter sent from samaritan `\[y\]`\)\n {2}\*\*Condition \(asked before the command\)\*\*: ✅ HOLDS — attested by \S+/,
+        );
+        assert.match(
+          report,
+          /- ✅ run by operator: Delete the restored copy — `echo "DELETE_E2E_MARK"`/,
+        );
+        assert.match(
+          report,
+          /\| 2 \| Warm the premium tier \| ⏭ skipped \(condition\) \|/,
+        );
+        assert.match(
+          report,
+          /\| 3 \| Post a status update \| ⏭ skipped \(condition\) \| ❓ answered no \|/,
+        );
+        assert.match(report, /- Steps skipped: 2 \(2 by condition\)/);
+      } finally {
+        d.kill();
+        ws.cleanup();
+      }
+    },
+  );
 });
