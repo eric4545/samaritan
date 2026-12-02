@@ -34,6 +34,8 @@ export interface LintConfig {
   aws_create_allowlist: string[];
   /** Team phrases `instruction/vague-decision` flags, besides its built-in ones. */
   vague_phrases: string[];
+  /** Team terminology for `style/terminology`: wrong term → replacement. */
+  glossary: Record<string, string>;
   /** Team tool profiles (`lint.tools`), merged over the built-in ones. */
   tools: ToolProfile[];
   /** File the config came from; undefined for built-in defaults. */
@@ -62,6 +64,7 @@ export function defaultLintConfig(): LintConfig {
     aws_sessions: [],
     aws_create_allowlist: [],
     vague_phrases: [],
+    glossary: {},
     tools: [],
   };
 }
@@ -69,6 +72,12 @@ export function defaultLintConfig(): LintConfig {
 const STRING_LIST = {
   type: 'array',
   items: { type: 'string', minLength: 1 },
+} as const;
+
+/** Literal phrases matched as words: one with no word in it matches every line. */
+const PHRASE_LIST = {
+  type: 'array',
+  items: { type: 'string', pattern: '\\S' },
 } as const;
 
 const OPTION_LIST = {
@@ -161,7 +170,13 @@ const LINT_SCHEMA = {
     known_binaries: STRING_LIST,
     aws_sessions: STRING_LIST,
     aws_create_allowlist: STRING_LIST,
-    vague_phrases: STRING_LIST,
+    vague_phrases: PHRASE_LIST,
+    // A key with no word in it would match every line.
+    glossary: {
+      type: 'object',
+      propertyNames: { pattern: '\\S' },
+      additionalProperties: { type: 'string', minLength: 1 },
+    },
     tools: { type: 'array', items: TOOL },
   },
 } as const;
@@ -339,9 +354,25 @@ function checkSection(
   return lint;
 }
 
+/** A glossary key as matched: case and runs of whitespace do not count. */
+const glossaryTerm = (key: string) =>
+  key.trim().split(/\s+/).join(' ').toLowerCase();
+
+/** `layer`'s glossary over `base`'s: a later key replaces the same term. */
+function mergeGlossary(
+  base: Record<string, string>,
+  layer: Record<string, string> = {},
+): Record<string, string> {
+  const terms = new Set(Object.keys(layer).map(glossaryTerm));
+  const kept = Object.entries(base).filter(
+    ([key]) => !terms.has(glossaryTerm(key)),
+  );
+  return { ...Object.fromEntries(kept), ...layer };
+}
+
 /**
- * Apply `layer` over `base`: rules merge, lists of patterns, vague phrases
- * and tools add up, other lists replace.
+ * Apply `layer` over `base`: rules merge, lists of patterns, vague phrases,
+ * the glossary and tools add up, other lists replace.
  */
 function merge(
   base: LintConfig,
@@ -354,6 +385,7 @@ function merge(
     banned: [...base.banned, ...(layer.banned ?? [])],
     required: [...base.required, ...(layer.required ?? [])],
     vague_phrases: [...base.vague_phrases, ...(layer.vague_phrases ?? [])],
+    glossary: mergeGlossary(base.glossary, layer.glossary),
     tools: [
       ...base.tools,
       ...(layer.tools ?? []).map((t) => toolProfile(t, label)),

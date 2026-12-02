@@ -7,6 +7,13 @@ All notable changes to this project are documented here. This project follows
 
 ### Added
 
+- **A team glossary for the words a runbook uses.** `style/terminology`
+  (a warning, also in `validate`) flags a term your team replaced, listed
+  under `lint.glossary` as wrong term → replacement (`revert: rollback`).
+  It reads step names, instructions and descriptions, including sub-steps,
+  variants and rollback steps, but not commands, expects, fenced blocks or
+  inline code. Whole words, any case. Without a glossary nothing changes.
+  See `docs/linting.md`.
 - **Lint names top-level keys that do nothing.** `tags`, `matrix`,
   `reporting` and `last_executed` are parsed and then used by no manual, run
   or report. `compat/unused-field` now names them with what to use instead
@@ -255,6 +262,10 @@ All notable changes to this project are documented here. This project follows
   put them back in their natural order.
 
 ### Fixed
+
+- **A blank `lint.vague_phrases` entry is a config error.** `' '` passed
+  the config check and flagged every instruction line with an empty match;
+  `lint` now exits `2` naming the entry, as for any other bad config.
 
 - **Every example is lint-clean.** 14 examples and three shared files had
   findings: changes with no check (`expect` added from what the command

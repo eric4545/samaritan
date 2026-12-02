@@ -673,10 +673,11 @@ describe('run command: sidecar verify UX (--attach + tmux)', () => {
     process.platform === 'linux' &&
     spawnSync('tmux', ['-V'], { encoding: 'utf8' }).status === 0;
 
-  // Pre-populate a detached tmux pane with output, then attach samaritan to
-  // it and press [v] to verify. The pane echoes its output shortly after
-  // creation so it's present in the pipe-pane capture by the time samaritan
-  // reaches the [v] prompt (~3s in).
+  // A detached tmux pane prints `paneOutput`; samaritan attaches to it and
+  // [v] verifies. The pane REPEATS the line every 0.2s: [v] judges only what
+  // the pipe captured since the step started, and a single echo at a fixed
+  // time raced the CLI start-up. On a busy runner the echo landed before the
+  // attach, [v] saw "Nothing captured" and FAILed with no `missing:` line.
   function withTmuxPane(
     paneOutput: string,
     run: (target: string) => { stdout: string; stderr: string },
@@ -692,7 +693,7 @@ describe('run command: sidecar verify UX (--attach + tmux)', () => {
       '200',
       '-y',
       '50',
-      `sleep 1.5 && echo '${paneOutput}' && sleep 30`,
+      `while :; do echo '${paneOutput}'; sleep 0.2; done`,
     ]);
     try {
       return run(target);

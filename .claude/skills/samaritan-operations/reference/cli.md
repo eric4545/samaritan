@@ -50,7 +50,12 @@ directory or example ships with this repo today.
   instruction prose (`instruction/vague-decision`: "consider pausing",
   "surface them", "as needed"/"as appropriate"/"if necessary" next to an
   action verb; `instruction` only, fences and inline code skipped; warning,
-  error under strict/all; team phrases in `lint.vague_phrases`), and the
+  error under strict/all; team phrases in `lint.vague_phrases`), team
+  terminology (`style/terminology`: a `lint.glossary` mapping wrong term →
+  replacement, read in step `name`/`instruction`/`description` of every step,
+  sub-step, variant and rollback step; not `command`/`expect`, fences or
+  inline code; whole words, any case; warning, also in validate; silent
+  without a glossary), and the
   existing validate checks under ids (`expect/*`, `deps/*`,
   `steps/duplicate-id`, `vars/*`, `evidence/*`, `rollback/empty`, `style/*`,
   `compat/discarded-verify`, `shell/shellcheck`), plus fields that do
@@ -78,7 +83,9 @@ directory or example ships with this repo today.
   or a local file, relative), `rules` (`off|warning|error`), `banned`
   (`{pattern, message}`), `required` (`{pattern, flags, message}`),
   `protected_branches`, `identities`, `known_binaries`, `aws_sessions`,
-  `aws_create_allowlist`, `vague_phrases` (adds up across `extends`). Unknown keys / rule ids / presets, extends cycles →
+  `aws_create_allowlist`, `vague_phrases` (adds up across `extends`),
+  `glossary` (`{term: replacement}`; adds up, a later key replaces the same
+  term; a non-string value is a config error). Unknown keys / rule ids / presets, extends cycles →
   exit 2.
 - Patterns are parsed like commands: same program, every option anywhere
   (combined short flags expand, `--x=v` splits), assignments by name

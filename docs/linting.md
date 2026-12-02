@@ -44,7 +44,7 @@ keys are added, never removed or renamed.
 
 ## What the rules look at
 
-There are three families of rules, a check on instruction prose, plus the
+There are three families of rules, checks on step prose, plus the
 checks `validate` already did, now under rule ids. The full list, generated from the code, is on
 [Lint rules](/reference/lint-rules).
 
@@ -54,6 +54,7 @@ checks `validate` already did, now under rule ids. The full list, generated from
 | Between steps | The steps in run order, per environment | `flow/forward-var`, `flow/unproduced-capture`, `flow/session-undeclared`, `flow/mutate-without-verify` |
 | `expect` vs the command | The check against the output the command declares | `expect/json-shape`, `expect/contains-vs-matches`, `expect/multiline-contains` |
 | The instruction prose | Each step's `instruction` text, line by line | `instruction/vague-decision` |
+| The team's terms | Each step's `name`, `instruction` and `description`, against `lint.glossary` | `style/terminology` |
 | Existing checks | What `validate` reported before `lint` existed | `expect/invalid-regex`, `deps/cycle`, `steps/duplicate-id`, `vars/undefined` |
 | Fields that do nothing | Keys the parser accepts but nothing reads | `schema/unknown-key`, `compat/unused-field`, `compat/discarded-verify`, `compat/common-variables` (opt-in) |
 
@@ -128,6 +129,49 @@ rollback step is checked like any step. Add your team's phrases with
 `lint.vague_phrases` (literal, case-insensitive, whole words). Silence one
 finding with `# samaritan-lint-disable-next-line instruction/vague-decision`
 above `instruction:`.
+
+### One term per concept: the team glossary
+
+`style/terminology` (tier 3, a warning, also in `validate`, which never changes
+its exit code) flags a word your team has agreed to replace. The vocabulary is
+yours: list each wrong term and its replacement under `lint.glossary`.
+
+```yaml
+lint:
+  glossary:
+    revert: rollback
+    undo: rollback
+    "roll back": rollback
+```
+
+```yaml
+steps:
+  - name: Revert traffic
+    type: manual
+    description: A revert takes one minute.
+    instruction: Run the rollback if 5xx exceeds 1%.
+```
+
+```text
+  8:5   warning  style/terminology  step "Revert traffic": "Revert" → "rollback" (team glossary)
+  10:5  warning  style/terminology  step "Revert traffic" (description): "revert" → "rollback" (team glossary)
+```
+
+When a runbook says "revert the change" in one step and "run the rollback" in
+the next, the operator cannot tell whether those are the same action. The rule
+reads the prose a manual renders: each step's `name`, `instruction` and
+`description`, and the same fields of every sub-step, `variants.<env>` entry
+and rollback step (a step's `rollback` and the operation's `rollback.steps`).
+It does not read `command` or `expect`, `inline code`, or lines inside a
+``` or `~~~` fence, so `git revert HEAD` in a paste block is fine.
+
+A key matches literally, in any case, across any whitespace, as whole words:
+`revert` does not match `reverted`. Add the inflections you want flagged as
+their own keys. The replacement is printed as written, so a longer reason fits
+there (`revert: rollback (revert means git revert only)`). Without a
+`glossary` the rule reports nothing. Silence one finding with
+`# samaritan-lint-disable-next-line style/terminology` above the field, for
+example when the text quotes a vendor UI button.
 
 ### Between steps
 
@@ -255,11 +299,14 @@ lint:
   aws_sessions: [ops]            # flow/aws-local-session
   aws_create_allowlist: [create-topic]   # aws/cli-create-managed
   vague_phrases: [use your judgement]    # instruction/vague-decision
+  glossary:                      # style/terminology: wrong term → replacement
+    revert: rollback
 ```
 
 An unknown key, an unknown rule id or preset, a severity other than `off` /
 `warning` / `error`, an `extends` cycle, or a pattern that is not a single
-command is a config error (`lint` exits `2`).
+command, a `glossary` value that is not text, or a blank `vague_phrases` entry
+or `glossary` key (it would match every line) is a config error (`lint` exits `2`).
 
 ### Presets and `extends`
 
@@ -272,7 +319,8 @@ command is a config error (`lint` exits `2`).
 | `samaritan:all` | Every rule on, the opt-in ones included, at their preset level. |
 | `./path/to/preset.yaml` | A local file, relative to the file naming it: a `lint:` section (or the section itself), which may `extends` further. |
 
-`rules` merge (later wins), `banned`, `required` and `vague_phrases` add up, and the other lists
+`rules` merge (later wins), `banned`, `required` and `vague_phrases` add up,
+`glossary` adds up with a later key replacing the same term (any case), and the other lists
 (`protected_branches`, `identities`, …) are replaced by the later one. Remote
 presets are not supported.
 

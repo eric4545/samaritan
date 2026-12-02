@@ -212,6 +212,23 @@ describe('lint.vague_phrases config', () => {
     );
   });
 
+  it('rejects a blank phrase, which would match every line', () => {
+    // YAML: a space, and a double-quoted "\t" (a real tab).
+    for (const phrase of ["' '", '"\\t"']) {
+      const config = tempFile(
+        'samaritan.config.yaml',
+        `lint:\n  vague_phrases: [${phrase}]\n`,
+      );
+      assert.throws(
+        () => readLintConfig(config, LINT_REGISTRY),
+        (e: unknown) =>
+          e instanceof LintConfigError &&
+          /lint\.vague_phrases\.0/.test(e.message),
+        phrase,
+      );
+    }
+  });
+
   it('rejects an empty phrase', () => {
     const config = tempFile(
       'samaritan.config.yaml',
