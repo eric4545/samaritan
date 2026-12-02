@@ -587,3 +587,38 @@ describe('renderReport — run identity', () => {
     assert.ok(!md.includes('- Environment:'));
   });
 });
+
+describe('renderReport — status of a resumed run', () => {
+  // Each segment (the run, then every `resume`) ends with its own
+  // `session_end`. The report used the FIRST one, so a run aborted, resumed
+  // and finished read "cancelled" whenever a step was skipped (the
+  // all-completed promotion hid it otherwise). Seen in a real tmux walk.
+  it('takes the status from the last segment', () => {
+    const md = render([
+      ev({ type: 'session_start', op: 'op.yaml', total_steps: 2 }),
+      ev({ type: 'step_start', step: 0, name: 'Deploy web-server' }),
+      ev({ type: 'step_complete', step: 0 }),
+      ev({ type: 'step_start', step: 1, name: 'Announce' }),
+      ev({ type: 'session_end', status: 'cancelled' }),
+      ev({ type: 'session_start', op: 'op.yaml', total_steps: 2 }),
+      ev({ type: 'step_start', step: 1, name: 'Announce' }),
+      ev({ type: 'step_skip', step: 1, name: 'Announce' }),
+      ev({ type: 'session_end', status: 'completed' }),
+    ]);
+    assert.match(md, /Status: ✅ completed/);
+    assert.ok(!md.includes('Aborted at'), md);
+  });
+
+  it('a run aborted again after a resume still reads cancelled', () => {
+    const md = render([
+      ev({ type: 'session_start', op: 'op.yaml', total_steps: 2 }),
+      ev({ type: 'step_start', step: 0, name: 'Deploy web-server' }),
+      ev({ type: 'session_end', status: 'cancelled' }),
+      ev({ type: 'session_start', op: 'op.yaml', total_steps: 2 }),
+      ev({ type: 'step_start', step: 0, name: 'Deploy web-server' }),
+      ev({ type: 'session_end', status: 'cancelled' }),
+    ]);
+    assert.match(md, /Status: 🛑 cancelled/);
+    assert.match(md, /Aborted at Step 1: Deploy web-server/);
+  });
+});

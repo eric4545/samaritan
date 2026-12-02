@@ -256,6 +256,10 @@ All notable changes to this project are documented here. This project follows
 
 ### Fixed
 
+- **A resumed run's report shows how it ended.** Every `run`/`resume`
+  segment ends with its own `session_end`, and `report.md` read the first:
+  a run aborted, resumed and finished read `Status: 🛑 cancelled` whenever
+  a step had been skipped. The report now takes the last segment's status.
 - **`run --var KEY=VALUE` is applied.** The option was parsed into a field
   the runner never read, so every `--var` was dropped and the run warned
   `Unresolved variable(s): … pass --var` about the value it had just been

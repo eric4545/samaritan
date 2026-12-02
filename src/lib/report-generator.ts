@@ -76,7 +76,11 @@ export function renderReport(
   options: ReportOptions = {},
 ): string {
   const sessionStart = events.find((e) => e.type === 'session_start');
-  const sessionEnd = events.find((e) => e.type === 'session_end');
+  // Each segment (the run, then every `resume`) ends with its own
+  // `session_end`: the latest one is how the run ended.
+  const sessionEnd = [...events]
+    .reverse()
+    .find((e) => e.type === 'session_end');
 
   const sessionId = events[0]?.session_id ?? 'unknown';
   const opFile = (sessionStart?.op as string) ?? 'unknown';
