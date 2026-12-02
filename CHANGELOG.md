@@ -256,6 +256,11 @@ All notable changes to this project are documented here. This project follows
 
 ### Fixed
 
+- **`run --var KEY=VALUE` is applied.** The option was parsed into a field
+  the runner never read, so every `--var` was dropped and the run warned
+  `Unresolved variable(s): … pass --var` about the value it had just been
+  given. `run` (and `run --dry-run`) now layer `--var` over the
+  environment's variables as documented.
 - **Every example is lint-clean.** 14 examples and three shared files had
   findings: changes with no check (`expect` added from what the command
   prints), changes with no rollback (a real rollback, or an instruction where

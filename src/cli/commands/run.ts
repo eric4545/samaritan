@@ -227,6 +227,8 @@ interface RunOptions {
   mode?: ExecutionMode;
   attach?: string;
   variables?: string[];
+  /** `--var KEY=VALUE` (Commander names the option `var`). */
+  var?: string[];
   verbose?: boolean;
   continueOnError?: boolean;
   report?: string;
@@ -526,7 +528,12 @@ class OperationRunner {
       );
     }
 
-    const additionalVars = this.parseVariables(options.variables || []);
+    // `--var` arrives as `options.var`; reading only `variables` dropped
+    // every `--var` a run was given.
+    const additionalVars = this.parseVariables([
+      ...(options.variables ?? []),
+      ...(options.var ?? []),
+    ]);
 
     // Merge common + env-specific + CLI overrides into resolved variable set
     const resolvedVars: Record<string, any> = {
