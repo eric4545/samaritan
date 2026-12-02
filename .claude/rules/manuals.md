@@ -67,6 +67,16 @@ siblings). Each per-format rollback site routes through ONE recursive helper
 Don't re-copy a rollback renderer — extend the shared one. See
 `.claude/rules/parser-and-schema.md` for the full rollback-parity contract.
 
+**`when:` at every rollback level.** Each of those per-environment helpers
+starts with `rollbackAppliesToEnv(rb, env)` (`src/lib/rollback.ts`): an entry
+for other environments is `-` / empty in that cell, and the sub-step loops
+skip one WITHOUT renumbering (`↳ 2` stays `↳ 2`, `Rollback.2` stays
+`Rollback.2`), as `when:`-hidden steps keep the others' numbers. The single-env
+manual filters inline entries the same way and folds
+`scopeStepRollbacksToEnv(steps, env)` into its Rollback Plan. Before, a
+nested sub-step's `when:` (and in `--env`, a top-level entry's) was ignored
+in all four formats. Tests: `tests/manuals/rollback-nested-when.test.ts`.
+
 ## `aggregate_step_rollbacks` centralizes rollbacks + emits jump-links/anchors
 
 When `operation.rollback?.aggregate_step_rollbacks` is true, every generator

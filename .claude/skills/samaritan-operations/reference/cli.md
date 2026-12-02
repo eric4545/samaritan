@@ -57,7 +57,8 @@ directory or example ships with this repo today.
   nothing: `schema/unknown-key` (a top-level key samaritan does not read,
   with a did-you-mean; `x-…` keys allowed; warning, shown by `validate`),
   `compat/unused-field` (step `retry`, `manual_override`,
-  `manual_instructions`, `approval` keys but `required`, and the top-level
+  `manual_instructions`, `approval` keys but `required` (and `allow_skip` on a
+  `type: approval` step), and the top-level
   `tags`/`matrix`/`reporting`/`last_executed`; warning, shown by
   `validate`) and opt-in `compat/common-variables` (strict/all).
 - Exit `0` = no error-severity findings, `1` = errors or more warnings than
@@ -239,7 +240,7 @@ Per manual/sidecar step:
 - First sidecar bar with `[p]` and a pane prints a one-time `ℹ️  Flow: p … → y … → ↵ …` legend (`sidecarFlowLegend`)
 - `[b]` back — go back to an earlier step and re-run from there (resets it + later steps to pending; audit log keeps the prior attempt); not offered on the first step. With steps in between, it first asks `Re-run only "<picked>", then come back to "<current>"? [y / n=rewind]`: `y` resets only the picked step and returns to the current one after it, leaving the in-between steps' status untouched (events `rerun` / `rerun_return`); `n` = the rewind
 - `[j]` jump — jump **forward** to a later step; the current step through the target are recorded as **skipped** (⏭) in the report, execution resumes at the target; not offered on the last step. Startup equivalent: `run --from-step <step>`
-- `[r]` rollback — run *this step's* `rollback`, stay on the step. Sidecar/manual rollback is operator-driven per entry: `↵` done — I ran it · `p` paste into pane (no Enter) · `c` copy · `v` verify its `expect` · `s` skip · `a` abort rollback; commands are `${VAR}`-resolved and the report records completed / partial / NOT executed (never an assumed success). Only non-sidecar spawn-own `sessions:` runs send rollback commands via tmux. When this step has no rollback of its own, offers the **nearest upstream** step's rollback instead (needs chain first, else document order; only completed steps qualify).
+- `[r]` rollback — run *this step's* `rollback`, then the run moves on (the step is left not done; the report marks it `↩ rolled back`). The entries are **walked as steps** by the same loop: `[↩ Rollback 1.2 · 3/5]` headings with section labels, `when:` at every level (other environments' entries left out, siblings keep their numbers), `script:` entries, and every gate and key a step has (`type: approval`, `evidence.required` + `[e]`, `confirm:`, `[v]`, `[p]`/`[y]`/`[!]`, `[b]`/`[j]`, `--pic`, `needs:`). An entry has no `[r]`/`[g]`; `q` (or `a`) aborts the rest of the rollback. An entry with no `type:` is `manual`; `type: automatic` gets the `↵ send` bar in a non-sidecar spawned-tmux run — samaritan never sends a rollback command without a key. The report lists each entry with its number, outcome (completed / partial / NOT executed overall, never an assumed success), approval, verify checklist, notes and evidence. When this step has no rollback of its own, offers the **nearest upstream** step's rollback instead (needs chain first, else document order; only completed steps qualify).
 - `[g]` global rollback — only when the operation declares a top-level `rollback:`. Previews + runs the consolidated recovery (explicit `rollback.steps` + every **completed** step's rollback in reverse step order — each step's own entries in authored order — when `aggregate_step_rollbacks: true`; ordered by reverse-topological order when `needs` are present) after a single-key `y`, then aborts the operation. After the last step an **All steps done** screen still offers `r`/`g` before the run exits
 - `q` / `quit` / `Ctrl+C` — **aborts** the operation, persists session as `paused` (resumable) and prints a resume hint (`Ctrl+C` saves too — it no longer hard-quits without saving)
 
@@ -275,6 +276,7 @@ or in non-sidecar `automatic` runs.
 Each `run`/`resume` writes a black box beside the operation at
 `<op-dir>/.samaritan-runs/<id>/`:
 - `events.jsonl` — append-only event stream
+- `approval` steps fail closed: `approve`+Enter passes; `reject`+Enter **stops the run** (`run_stopped` event, session paused, `resume` asks again; report `Stopped at Step N: … — approval rejected`, outcome `⛔ rejected — run stopped`); `s` skips only with `approval.allow_skip: true`; anything else (bare Enter, typo) asks again; `r`/`g` need Enter on this bar and return to the same approval. Same gate on a `type: approval` rollback entry (reject stops the run too)
 - `report.md` — always-on (always Markdown; HTML via `run --report-format html` or `report --format html`) per-step verification ledger + approval trail; terminal-escape noise is cleaned from captured output and operator-local path prefixes (home `→ ~`, run dir, operation dir) are stripped so it's safe to share. Counts only genuinely completed steps (`Steps completed: N/total`, where total leaves out steps whose `when:` names other environments); an aborted/cancelled run flags where it stopped — an `Aborted at step N: <name>` summary line plus a `🛑 (aborted here — in progress)` marker on the in-progress step's heading
 
 `.samaritan-runs/` is gitignored (force-add to commit a run). Sessions also

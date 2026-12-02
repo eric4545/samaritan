@@ -168,6 +168,34 @@ All notable changes to this project are documented here. This project follows
 
 ### Changed
 
+- **Approval steps fail closed.** `reject` on a `type: approval` step used
+  to skip it and run the next step; a bare Enter or any other input skipped
+  it too. Now `reject` stops the run (saved: `resume` asks for the approval
+  again; the report says `Stopped at Step N — approval rejected`), `s`
+  skips only a step with the new `approval.allow_skip: true`, and anything
+  else asks again. `r` and `g` need Enter on the approval bar (so `reject`
+  can be typed on a terminal, where `r` used to fire the rollback on the
+  first letter) and come back to the same approval instead of moving past
+  it. Migration: a procedure that skipped an approval on purpose sets
+  `approval: { allow_skip: true }` on that step.
+- **A rollback entry is walked as a step.** `[r]`, `[g]` and the
+  nearest-upstream rollback run their entries through the run's step loop,
+  so everything a step does, an entry does: `type: approval`,
+  `evidence.required`, `[e]`/`[n]`/`[x]`, `[v]` and `[!]`, `[b]`/`[j]`,
+  `--pic` focus, `needs:`, `script:` entries (they were dropped), section
+  labels (`[↩ Rollback 1.2 · 3/5]`, grouping entries were dropped), and
+  `when:` on nested sub-steps (it was ignored). An entry has no `[r]`/`[g]`;
+  `q` (or `a`) aborts the rollback. The report lists each entry with its
+  number, approval, verify checklist, notes and evidence, and rollback
+  approvals join the Approval Trail. `rollback_start` / `rollback_step` /
+  `rollback_complete` are still emitted; the entry's own events carry
+  `context` and `index`. Older logs render as before.
+- **samaritan no longer sends rollback commands by itself.** A non-sidecar
+  run with spawned `sessions:` sent every rollback command with Enter and
+  recorded `success`, with no gate of any kind. An entry with no `type:` is
+  now `manual`, as a step's short form is; give it `type: automatic` for the
+  `↵ send` bar (one key per command, like an automatic step).
+
 - **Behaviour change: a sub-step runs in its parent's session.** A sub-step
   without `session:` now runs in the session of its nearest ancestor that
   sets one (its own `session:` still wins). Before, it fell back to the run's
@@ -255,6 +283,22 @@ All notable changes to this project are documented here. This project follows
   put them back in their natural order.
 
 ### Fixed
+
+- **`when:` on a nested rollback sub-step was ignored** by the run and every
+  manual: `generate manual --env staging` showed a production-only sub-step,
+  and the multi-environment table showed it in the staging row. A top-level
+  rollback entry's `when:` was ignored by the `--env` manuals too. Each
+  format now leaves such an entry out of the other environments, and the
+  others keep their authored numbers.
+- **A run with an `evidence.required` step ended `paused`.** The step was
+  completed after `[e]`, but the executor's own evidence check (which never
+  sees the run's evidence) left it `waiting`, so the run printed `Operation
+  paused — manual interaction required` and `report.md` said `paused`. The
+  run's evidence gate is the one that applies now.
+- **`validate` warned on a valid rollback group.** An entry with only
+  `sub_steps:` (or only `script:`) read `rollback defined but no command or
+  instruction specified`, and only the first entry was checked. Every entry
+  is checked now, and a group, script, expect or approval counts.
 
 - **Every example is lint-clean.** 14 examples and three shared files had
   findings: changes with no check (`expect` added from what the command

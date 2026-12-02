@@ -465,8 +465,11 @@ describe('sidecar e2e (real tmux)', () => {
         // The rollback entry sets no `session:`; it inherits `app` from its
         // step. Before, the sidecar rollback bar offered no [p] at all.
         d.key('r');
-        await d.waitFor('Rollback 1/1', { timeoutMs: 15_000 });
-        await d.waitFor('p paste into pane', { timeoutMs: 15_000 });
+        // Walked as a step: the step bar's keys, numbered like a step.
+        await d.waitFor('[↩ Rollback 1 · 1/1] MANUAL: Undo in app pane', {
+          timeoutMs: 15_000,
+        });
+        await d.waitFor('p paste', { timeoutMs: 15_000 });
         d.key('p');
         await d.waitFor('undo E2E_RBS_UNDO', {
           pane: appPane,
@@ -481,7 +484,7 @@ describe('sidecar e2e (real tmux)', () => {
           pane: appPane,
           timeoutMs: 15_000,
         });
-        d.enter(); // ↵ done — I ran it
+        d.enter(); // ↵ done
         await d.waitFor('Rollback complete', { timeoutMs: 15_000 });
         // The only step was rolled back: the run ends and writes its log.
         await d.waitFor('Execution Summary', { timeoutMs: 15_000 });
@@ -495,7 +498,7 @@ describe('sidecar e2e (real tmux)', () => {
           .map((l) => JSON.parse(l));
         const shown = events.find(
           (e) =>
-            e.type === 'command_displayed' &&
+            e.type === 'step_start' &&
             e.context === 'rollback' &&
             e.command === 'echo "undo E2E_RBS_UNDO"',
         );
@@ -972,7 +975,9 @@ describe('sidecar e2e (real tmux)', () => {
         d.key('g');
         await d.waitFor('Run global rollback and abort the operation?');
         d.key('y');
-        await d.waitFor('Rollback 1/2: Restore traffic', { timeoutMs: 15_000 });
+        await d.waitFor('[↩ Rollback 1 · 1/2] MANUAL: Restore traffic', {
+          timeoutMs: 15_000,
+        });
 
         // [p] pastes the ${MARK}-resolved command WITHOUT running it.
         d.key('p');
@@ -989,10 +994,10 @@ describe('sidecar e2e (real tmux)', () => {
           pane: work,
           timeoutMs: 15_000,
         });
-        d.enter(); // ↵ done — I ran it
+        d.enter(); // ↵ done
 
-        // Entry 2/2 (aggregated step rollback): paste, run, [v] its expect.
-        await d.waitFor('Rollback 2/2', { timeoutMs: 15_000 });
+        // Entry 2 (aggregated step rollback): paste, run, [v] its expect.
+        await d.waitFor('[↩ Rollback 2 · 2/2]', { timeoutMs: 15_000 });
         d.key('p');
         await d.waitFor('echo "UNDO_DEPLOY E2E_RB_MARK"', {
           pane: work,
@@ -1014,7 +1019,7 @@ describe('sidecar e2e (real tmux)', () => {
         const report = readReport(ws.dir);
         assert.ok(
           report.includes(
-            '- ✅ run by operator: Restore traffic — `echo "GLOBAL_RESTORE E2E_RB_MARK"` (pasted into pane)',
+            '- ✅ run by operator: 1 Restore traffic — `echo "GLOBAL_RESTORE E2E_RB_MARK"` (pasted into pane)',
           ),
           report,
         );
@@ -1062,7 +1067,9 @@ describe('sidecar e2e (real tmux)', () => {
         d.key('r');
         await d.waitFor('Roll back which step?');
         d.type('1');
-        await d.waitFor('Rollback 1/1: Undo deploy', { timeoutMs: 15_000 });
+        await d.waitFor('[↩ Rollback 1 · 1/1] MANUAL: Undo deploy', {
+          timeoutMs: 15_000,
+        });
         d.key('s'); // skip it → rollback NOT complete
         await d.waitFor(
           'Rollback NOT complete — 0/1 step(s) confirmed run, 1 skipped',
@@ -1153,7 +1160,9 @@ describe('sidecar e2e (real tmux)', () => {
         d.key('r');
         await d.waitFor('Roll back which step?');
         d.type('1');
-        await d.waitFor('Rollback 1/1: Undo deploy', { timeoutMs: 15_000 });
+        await d.waitFor('[↩ Rollback 1 · 1/1] MANUAL: Undo deploy', {
+          timeoutMs: 15_000,
+        });
         d.key('p');
         await d.waitFor('[y] to run it', { timeoutMs: 15_000 });
         d.key('y');
@@ -1659,6 +1668,12 @@ describe('sidecar e2e (real tmux)', () => {
         await evidenceRecorded(d, 3);
         d.type('approve');
         await d.waitFor('Rationale (optional)');
+        d.enter();
+        // Both steps completed (the evidence-required one used to stay
+        // `waiting`), so the one with a rollback is offered on the
+        // completion screen: finish from there.
+        await d.waitFor('All steps done.', { timeoutMs: 20_000 });
+        await sleep(ENTER_DEBOUNCE_MS + 100);
         d.enter();
         await d.waitFor('Report:', { timeoutMs: 20_000 });
 
@@ -2185,6 +2200,48 @@ describe('sidecar e2e (real tmux)', () => {
         );
         const report = readReport(ws.dir);
         assert.ok(report.includes('Steps completed: 5/5'), report);
+      } finally {
+        d.kill();
+        ws.cleanup();
+      }
+    },
+  );
+  it(
+    'approval bar on a TTY: ↵ is not a decision, reject is typeable and stops the run',
+    { skip, timeout: 120_000 },
+    async () => {
+      const ws = workspace('e2e-approval.yaml');
+      const d = TmuxDriver.create();
+      try {
+        d.type(launch(ws.dir, `run ${ws.op} --env staging --mode manual`));
+        await d.waitFor('APPROVAL: Change window approval', {
+          timeoutMs: 40_000,
+        });
+        await d.waitFor('reject (stops the run)', { timeoutMs: 15_000 });
+        // A bare Enter used to skip the approval and run the next step.
+        d.enter();
+        await d.waitFor('Not a decision: type approve or reject', {
+          timeoutMs: 15_000,
+        });
+        // `r` used to fire rollback on the first letter of `reject`.
+        d.type('reject');
+        await d.waitFor('Rationale (optional)', { timeoutMs: 15_000 });
+        d.type('window closed');
+        await d.waitFor('Approval rejected at Step 1: Change window approval', {
+          timeoutMs: 15_000,
+        });
+        await d.waitFor('Run aborted', { timeoutMs: 15_000 });
+        const screen = d.capture();
+        assert.ok(
+          !screen.includes('E2E_APPROVAL_DESTRUCTIVE'),
+          'the step after a rejected approval never shows',
+        );
+        assert.ok(!screen.includes('Initiating rollback'), screen);
+        const report = readReport(ws.dir);
+        assert.match(
+          report,
+          /- Stopped at Step 1: Change window approval — approval rejected/,
+        );
       } finally {
         d.kill();
         ws.cleanup();

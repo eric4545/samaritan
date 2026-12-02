@@ -98,9 +98,19 @@ steps:
     instruction: |
       Request approval from manager@example.com before proceeding.
       Document approval in evidence.
+
+  - name: QA sign-off
+    type: approval
+    instruction: QA signs off, or skip it when QA is not on shift.
+    approval:
+      allow_skip: true   # `s` may skip it; without this only approve / reject
 ```
 
 > **Note:** Steps with `phase: preflight` are recommended for pre-execution validation checks.
+
+An `approval` step fails closed in a run: `reject` stops the run (resumable),
+and skipping it needs `approval.allow_skip: true`. See
+[Approval steps](./running.md#approval-steps).
 
 ### Short forms
 

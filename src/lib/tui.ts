@@ -1,4 +1,4 @@
-import type { ExpectConfig, RollbackStep, Step } from '../models/operation';
+import type { ExpectConfig, Step } from '../models/operation';
 import {
   type AssertResult,
   assertOutput,
@@ -40,20 +40,13 @@ export interface StepControllerOptions {
 }
 
 /**
- * Flatten a rollback step list (depth-first) so nested `sub_steps` are included
- * in execution order. Used by the global-rollback runner and the no-tmux
- * display path, both of which need the full command sequence, not just the
- * top-level steps.
+ * Marks an event as belonging to a rollback entry: `index` is the entry's
+ * position in the rollback being walked, `context` which rollback (`[r]`,
+ * nearest-upstream, `[g]`). Spread into the event; omitted for forward steps.
  */
-export function flattenRollbackSteps(steps: RollbackStep[]): RollbackStep[] {
-  const out: RollbackStep[] = [];
-  for (const rb of steps) {
-    out.push(rb);
-    if (rb.sub_steps && rb.sub_steps.length > 0) {
-      out.push(...flattenRollbackSteps(rb.sub_steps));
-    }
-  }
-  return out;
+export interface RollbackEventTag {
+  index?: number;
+  context?: string;
 }
 
 export class StepController {
@@ -101,10 +94,16 @@ export class StepController {
     sessionName: string,
     command: string,
     _stepIndex: number,
+    tag?: RollbackEventTag,
   ): Promise<void> {
     const { logger, tmux, autoExec } = this.opts;
 
-    logger.emit({ type: 'command_sent', session: sessionName, command });
+    logger.emit({
+      type: 'command_sent',
+      session: sessionName,
+      command,
+      ...tag,
+    });
 
     if (tmux) {
       tmux.send(sessionName, command, autoExec);
@@ -114,6 +113,7 @@ export class StepController {
   async runVerify(
     step: Step,
     stepIndex: number,
+    tag?: RollbackEventTag,
   ): Promise<{
     state: StepState;
     assertResult?: ReturnType<typeof assertOutput>;
@@ -137,6 +137,7 @@ export class StepController {
       type: 'command_sent',
       session: sessionName,
       command,
+      ...tag,
     });
 
     const offset = tmux.currentOffset(sessionName);
@@ -148,6 +149,7 @@ export class StepController {
       type: 'pane_captured',
       session: sessionName,
       output,
+      ...tag,
     });
 
     if (!isSSH && step.expect) {
@@ -157,6 +159,7 @@ export class StepController {
         output,
         command,
         tmux.promptLine?.(sessionName),
+        tag,
       );
 
       // expect.retry: poll for eventual consistency. On a failed assertion,
@@ -185,6 +188,7 @@ export class StepController {
             type: 'pane_captured',
             session: sessionName,
             output: latest,
+            ...tag,
           });
           assertResult = this.verifyOutput(
             step,
@@ -192,6 +196,7 @@ export class StepController {
             latest,
             command,
             tmux.promptLine?.(sessionName),
+            tag,
           ).assertResult;
           attempt += 1;
         }
@@ -222,10 +227,9 @@ export class StepController {
     // The pane's current prompt line (cursor line). When given, the trailing
     // prompt is stripped exactly; otherwise a prompt-sigil heuristic is used.
     promptLine?: string,
-    // Rollback context ('rollback' | 'global' | 'nearest') when verifying a
-    // rollback command — the event then folds into the rollback record, not
-    // the forward step's verification.
-    context?: string,
+    // Set when verifying a rollback entry: the event then folds into that
+    // entry of the open rollback record, not the forward step.
+    tag?: RollbackEventTag,
   ): {
     assertResult?: ReturnType<typeof assertOutput>;
     detailed?: ReturnType<typeof assertOutputDetailed>;
@@ -260,7 +264,7 @@ export class StepController {
       expected: result.expected,
       assertion_type: result.type,
       output: checkedOutput,
-      ...(context ? { context } : {}),
+      ...tag,
       checks: detailed.checks.map((c) => ({
         pass: c.pass,
         type: c.type,
@@ -270,125 +274,6 @@ export class StepController {
     });
 
     return { assertResult: result, detailed };
-  }
-
-  async rollback(
-    step: Step,
-    stepIndex: number,
-    triggeredBy: string,
-  ): Promise<void> {
-    const { logger, tmux } = this.opts;
-
-    logger.emit({
-      type: 'rollback_start',
-      step: stepIndex,
-      triggered_by: triggeredBy,
-    });
-
-    const rollbackSteps = step.rollback ?? [];
-
-    for (const rb of rollbackSteps) {
-      const sessionName = rb.session ?? step.session ?? 'default';
-
-      if (!tmux) {
-        // Nothing can deliver it: record it as displayed, never as sent.
-        logger.emit({
-          type: 'command_displayed',
-          session: sessionName,
-          command: rb.command,
-          context: 'rollback',
-        });
-        continue;
-      }
-
-      logger.emit({
-        type: 'command_sent',
-        session: sessionName,
-        command: rb.command,
-        context: 'rollback',
-      });
-      tmux.send(sessionName, rb.command);
-      // Wait for operator to confirm each rollback step
-      await tmux.waitForPrompt(sessionName, 60_000);
-      const output = tmux.readOutput(sessionName, 0);
-      logger.emit({
-        type: 'pane_captured',
-        session: sessionName,
-        output,
-        context: 'rollback',
-      });
-    }
-
-    logger.emit({
-      type: 'rollback_complete',
-      step: stepIndex,
-      // Without tmux nothing was sent — never report a success that didn't happen.
-      status: tmux ? 'success' : 'not_executed',
-    });
-  }
-
-  /**
-   * Run an arbitrary list of rollback steps (e.g. the aggregated global
-   * rollback) rather than a single step's `rollback`. Unlike `rollback()`, this
-   * flattens nested `sub_steps` so the whole recovery is sent, and tags the
-   * audit events with `context` (defaults to 'global'). Steps with no `command`
-   * (instruction-only) are recorded but not sent to tmux.
-   */
-  async runRollbackSteps(
-    steps: RollbackStep[],
-    stepIndex: number,
-    triggeredBy: string,
-    context = 'global',
-  ): Promise<void> {
-    const { logger, tmux } = this.opts;
-
-    logger.emit({
-      type: 'rollback_start',
-      step: stepIndex,
-      triggered_by: triggeredBy,
-      context,
-    });
-
-    for (const rb of flattenRollbackSteps(steps)) {
-      if (!rb.command) continue;
-      const sessionName = rb.session ?? 'default';
-
-      if (!tmux) {
-        // Nothing can deliver it: record it as displayed, never as sent.
-        logger.emit({
-          type: 'command_displayed',
-          session: sessionName,
-          command: rb.command,
-          context,
-        });
-        continue;
-      }
-
-      logger.emit({
-        type: 'command_sent',
-        session: sessionName,
-        command: rb.command,
-        context,
-      });
-      tmux.send(sessionName, rb.command);
-      await tmux.waitForPrompt(sessionName, 60_000);
-      const output = tmux.readOutput(sessionName, 0);
-      logger.emit({
-        type: 'pane_captured',
-        session: sessionName,
-        output,
-        context,
-      });
-    }
-
-    logger.emit({
-      type: 'rollback_complete',
-      step: stepIndex,
-      // Without tmux nothing was sent — never report a success that didn't
-      // happen (the run loop drives operator rollbacks itself; see run.ts).
-      status: tmux ? 'success' : 'not_executed',
-      context,
-    });
   }
 
   async waitForCompletion(
@@ -405,8 +290,8 @@ export class StepController {
     );
   }
 
-  completeStep(stepIndex: number): void {
-    this.opts.logger.emit({ type: 'step_complete', step: stepIndex });
+  completeStep(stepIndex: number, tag?: RollbackEventTag): void {
+    this.opts.logger.emit({ type: 'step_complete', step: stepIndex, ...tag });
   }
 
   failStep(stepIndex: number, reason: string): void {

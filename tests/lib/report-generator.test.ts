@@ -587,3 +587,73 @@ describe('renderReport — run identity', () => {
     assert.ok(!md.includes('- Environment:'));
   });
 });
+
+describe('renderReport — approvals that stop the run', () => {
+  const rejected = [
+    ev({ type: 'session_start', op: 'op.yaml', total_steps: 2 }),
+    ev({ type: 'step_start', step: 0, label: '1', name: 'Change window' }),
+    ev({ type: 'user_input', action: 'rejected', step: 0, actor: 'alice' }),
+    ev({ type: 'run_stopped', reason: 'approval_rejected', step: 0 }),
+    ev({ type: 'session_end', status: 'cancelled' }),
+  ];
+
+  it('says where the run stopped and why', () => {
+    const md = render(rejected);
+    assert.match(
+      md,
+      /^- Stopped at Step 1: Change window — approval rejected$/m,
+    );
+    assert.match(md, /\| 1 \| Change window \| ⛔ rejected — run stopped \|/);
+    assert.doesNotMatch(md, /Aborted at/);
+  });
+
+  it('a later segment aborted with q reads aborted, not rejected', () => {
+    const md = render([
+      ...rejected,
+      ev({ type: 'session_start', op: 'op.yaml', total_steps: 2 }),
+      ev({ type: 'step_start', step: 0, label: '1', name: 'Change window' }),
+      ev({ type: 'user_input', action: 'approved', step: 0, actor: 'alice' }),
+      ev({ type: 'step_complete', step: 0 }),
+      ev({ type: 'step_start', step: 1, label: '2', name: 'Deploy' }),
+      ev({ type: 'session_end', status: 'cancelled' }),
+    ]);
+    assert.match(md, /^- Aborted at Step 2: Deploy$/m);
+    assert.doesNotMatch(md, /approval rejected/);
+  });
+
+  it("a rollback entry's multi-line evidence stays inside its fence", () => {
+    const md = render([
+      ev({ type: 'session_start', op: 'op.yaml' }),
+      ev({ type: 'step_start', step: 0, label: '1', name: 'Deploy' }),
+      ev({ type: 'rollback_start', step: 0, context: 'rollback' }),
+      ev({
+        type: 'step_start',
+        step: 0,
+        index: 0,
+        context: 'rollback',
+        label: '1',
+        name: 'Collect',
+        command: 'bash collect.sh',
+      }),
+      ev({
+        type: 'evidence_captured',
+        step: 0,
+        index: 0,
+        context: 'rollback',
+        evidence_type: 'command_output',
+        content: 'line one\nline two',
+      }),
+      ev({ type: 'step_complete', step: 0, index: 0, context: 'rollback' }),
+      ev({
+        type: 'rollback_complete',
+        step: 0,
+        context: 'rollback',
+        status: 'completed',
+      }),
+    ]);
+    assert.match(
+      md,
+      /- ✅ run by operator: 1 Collect — `bash collect\.sh`\n\n {2}\*\*Evidence\*\*: command_output\n\n {2}```bash\n {2}line one\n {2}line two\n {2}```/,
+    );
+  });
+});

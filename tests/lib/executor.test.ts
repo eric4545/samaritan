@@ -188,6 +188,25 @@ describe('Operation Executor', () => {
     assert.ok(state.endTime);
   });
 
+  it('an evidence-required step confirmed interactively completes', async () => {
+    // The run loop gates evidence itself and stores it on the session; the
+    // collector here never sees it. A step the operator completed after [e]
+    // was left `waiting` and the run ended `paused` (seen in a real run).
+    const context = ExecutorUtils.createContext(
+      'test-op-1',
+      'test',
+      {},
+      'test-user',
+    );
+    const executor = createExecutor(testOperation, context);
+    executor.startInteractive();
+    const result = await executor.executeStepManually(2, 'confirmed');
+    assert.strictEqual(result.status, 'completed');
+    const state = executor.getState();
+    assert.strictEqual(state.steps[2].status, 'completed');
+    assert.strictEqual(state.waitingSteps, 0);
+  });
+
   it('should add evidence to steps', () => {
     const context = ExecutorUtils.createContext(
       'test-op-1',

@@ -626,8 +626,12 @@
               },
               "approval": {
                 "type": "object",
-                "description": "Only `required` is read (by `validate`). Other keys are linted by `compat/unused-field`.",
+                "description": "Read by `validate` (`required`) and by the run's approval bar (`allow_skip`). Other keys are linted by `compat/unused-field`.",
                 "properties": {
+                  "allow_skip": {
+                    "description": "Let the operator skip this `type: approval` step with `s`. Default false: an approval is a gate, so it is approved or rejected (reject stops the run); skipping is refused unless this is true. The report shows a skipped approval as skipped, never as approved.",
+                    "type": "boolean"
+                  },
                   "required": {
                     "description": "Read only by `validate`, which warns when an `emergency: true` operation sets it. The approval prompt in a run comes from `type: approval`, not from this.",
                     "type": "boolean"

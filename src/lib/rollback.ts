@@ -22,19 +22,47 @@ export function hasRollbackContent(
 }
 
 /**
- * Filter a rollback step list to only those applicable to the target
- * environment. A rollback step with no `when` (or an empty `when` list)
- * applies to all environments. Generic so callers that pass
- * `EffectiveRollbackStep[]` get back `EffectiveRollbackStep[]` without
- * losing the extended type.
+ * Filter a rollback step list to the entries that apply to the target
+ * environment, at EVERY level: a `when:` on a nested sub-step is honored like
+ * one on a top-level entry. An entry with no `when` (or an empty list)
+ * applies to all environments. A grouping entry whose sub-steps all belong to
+ * other environments, with no content of its own, is dropped too. Entries
+ * nothing was filtered from are returned as they are (not copied), so their
+ * provenance survives. Generic so `EffectiveRollbackStep[]` stays that type.
  */
 export function filterRollbackByEnv<T extends RollbackStep>(
   rollback: T[],
   targetEnv: string,
 ): T[] {
-  return rollback.filter(
-    (rb) => !rb.when || rb.when.length === 0 || rb.when.includes(targetEnv),
-  );
+  return rollback.flatMap((rb): T[] => {
+    if (!rollbackAppliesToEnv(rb, targetEnv)) return [];
+    if (!rb.sub_steps || rb.sub_steps.length === 0) return [rb];
+    const subSteps = filterRollbackByEnv(rb.sub_steps, targetEnv);
+    if (
+      subSteps.length === rb.sub_steps.length &&
+      subSteps.every((sub, i) => sub === rb.sub_steps?.[i])
+    )
+      return [rb];
+    if (subSteps.length === 0 && !hasOwnRollbackContent(rb)) return [];
+    return [{ ...rb, sub_steps: subSteps }];
+  });
+}
+
+/**
+ * Whether a rollback entry's OWN `when:` includes `targetEnv` (no `when`, or
+ * an empty list, = every environment). Renderers check it per entry and skip
+ * one that does not apply, so its siblings keep their authored numbers.
+ */
+export function rollbackAppliesToEnv(
+  rb: RollbackStep,
+  targetEnv: string,
+): boolean {
+  return !rb.when || rb.when.length === 0 || rb.when.includes(targetEnv);
+}
+
+/** A rollback entry's own body, not counting its sub-steps. */
+function hasOwnRollbackContent(rb: RollbackStep): boolean {
+  return !!(rb.command || rb.instruction || rb.script || rb.expect != null);
 }
 
 /**
@@ -50,9 +78,7 @@ export function filterRollbackStepsForEnvironment(
   targetEnv: string,
 ): RollbackStep[] {
   return steps
-    .filter(
-      (rb) => !rb.when || rb.when.length === 0 || rb.when.includes(targetEnv),
-    )
+    .filter((rb) => rollbackAppliesToEnv(rb, targetEnv))
     .map((rb) => {
       if (!rb.sub_steps || rb.sub_steps.length === 0) return rb;
       return {
@@ -60,6 +86,29 @@ export function filterRollbackStepsForEnvironment(
         sub_steps: filterRollbackStepsForEnvironment(rb.sub_steps, targetEnv),
       };
     });
+}
+
+/**
+ * Steps (and their sub-steps) with every `rollback` list narrowed to the
+ * entries for `targetEnv` (`filterRollbackByEnv`): what a single-environment
+ * manual folds into its aggregated Rollback Plan.
+ */
+export function scopeStepRollbacksToEnv(
+  steps: Step[],
+  targetEnv: string,
+): Step[] {
+  return steps.map((step) => {
+    if (!step.rollback && !step.sub_steps) return step;
+    return {
+      ...step,
+      ...(step.rollback
+        ? { rollback: filterRollbackByEnv(step.rollback, targetEnv) }
+        : {}),
+      ...(step.sub_steps
+        ? { sub_steps: scopeStepRollbacksToEnv(step.sub_steps, targetEnv) }
+        : {}),
+    };
+  });
 }
 
 /**

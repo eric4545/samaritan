@@ -21,6 +21,7 @@ import {
 import { LintRuleError, lintOperation } from '../../lib/lint/engine';
 import { LINT_REGISTRY } from '../../lib/lint/rules';
 import { formatRegexFinding, lintOperationRegex } from '../../lib/regex-lint';
+import { hasRollbackContent } from '../../lib/rollback';
 import {
   formatFinding,
   isShellcheckAvailable,
@@ -336,15 +337,16 @@ export class OperationValidator {
         );
       }
 
-      // Rollback validation — warn if the first rollback step has neither command nor instruction
-      if (step.rollback && step.rollback.length > 0) {
-        const rb = step.rollback[0];
-        if (!rb.command && !rb.instruction) {
+      // Rollback validation — warn on an entry that gives the operator
+      // nothing to do. A grouping entry (sub-steps), a script, an expect or
+      // an approval gate is something to do.
+      (step.rollback ?? []).forEach((rb, k) => {
+        if (rb.type !== 'approval' && !hasRollbackContent(rb)) {
           result.warnings.push(
-            `Step ${i + 1} (${step.name}): rollback defined but no command or instruction specified`,
+            `Step ${i + 1} (${step.name}): rollback entry ${k + 1} has no command, script, instruction or sub-steps`,
           );
         }
-      }
+      });
     }
   }
 

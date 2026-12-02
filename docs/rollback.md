@@ -31,9 +31,10 @@ A step-level rollback step is structurally **just like a normal step**: it may a
               contains: rolled back
 ```
 
-After rolling back step N, SAMARITAN offers to walk back previous steps too.
-
-If no `rollback:` is defined, the operator is prompted to intervene manually.
+After `[r]`, the step stays not done (the report marks it `↩ rolled back`)
+and the run moves on to the next step. A step with no `rollback:` of its own
+is offered the nearest earlier completed step's rollback (its `needs:`
+first, else document order); with none anywhere, `[r]` says so.
 
 ### Operation-level rollback
 
@@ -155,27 +156,47 @@ no `p` paste was offered in a spawned run.
 
 ## Running a rollback
 
-How `[r]` / `[g]` deliver rollback commands depends on the run mode:
+`[r]`, `[g]` and the nearest-upstream fallback walk the rollback's entries
+**through the same step loop as the run's steps**. A rollback entry is a step:
+whatever the same YAML does on a step, it does on a rollback entry.
 
-| Run | Delivery |
-|---|---|
-| `sidecar` (default) — `--attach`, `[t]`, or spawn-own `sessions:` | **Operator-driven**, like a forward step (below) |
-| `manual` with no tmux | **Operator-driven**, without `[p]`/`[v]` |
-| non-sidecar with spawn-own `sessions:` | samaritan sends each command to its tmux session (with Enter) and waits for the prompt |
+- **Numbers and sections.** Entries are numbered like steps, sub-steps
+  included (`[↩ Rollback 1.2 · 3/5]`, `Section : Rollback 1: Restore
+  traffic`). An entry with `sub_steps` is a section heading, not work.
+- **`when:` at every level.** An entry or nested sub-step for other
+  environments is left out. The others keep their numbers, as in the
+  manuals.
+- **Type.** An entry with no `type:` is `manual`, as a step's short form is.
+  `type: approval` gates the rollback (below). `type: automatic` gets the
+  `↵ send` bar in a non-sidecar run with spawned `sessions:`.
+- **Gates.** `type: approval`, `evidence: { required: true }`, `confirm:`,
+  `expect` with `[v]` (and `[y]`'s guarded Enter + verify), the stray-Enter
+  and un-run-paste guards: all apply, with the same keys as a step.
+- **`script:`** entries are shown with the script's content and `bash
+  <path>` to paste or copy, like a script step.
+- **Keys.** The step bar's keys (`↵ p y ! v e n x c t b j s ?`), minus
+  rollback: an entry has no `[r]`/`[g]`. `q` (or `a`) aborts the rest of the
+  rollback and returns to the run.
+- **Nothing is sent without a key.** samaritan never sends a rollback
+  command by itself: in a non-sidecar run with spawned `sessions:`, a
+  `type: automatic` entry waits for `↵ send`, like an automatic step.
 
-Operator-driven rollback walks the entries one at a time — `↩ Rollback 1/3: <name>`, then the instruction and the `${VAR}`-resolved command:
+A rejected approval inside a rollback stops the **run**, as one in the run
+does: the recovery the operator was walking needs a decision first. See
+[Approval steps](./running.md#approval-steps).
 
-| Key | Action |
-|---|---|
-| `↵` | done — I ran it |
-| `p` | paste into the attached pane (bracketed paste, **no Enter** — same as the forward `[p]`, including its refusal while an earlier paste is still un-run on the pane's input line) |
-| `y` | after `p`: samaritan presses Enter in the pane, only while the pane still holds that paste unrun (same guard as the forward [`[y]`](./running.md)), then waits for it to finish and verifies the entry's `expect` |
-| `c` | copy the command |
-| `v` | verify the entry's `expect` against the pane output since it was shown |
-| `s` | skip this entry |
-| `a` | abort the rest of the rollback |
-
-The run report's **Rollback Events** records what actually happened. Each entry is listed as `✅ run by operator` / `⏭ skipped` / `⛔ not run`, with `pasted into pane`, `Enter sent from samaritan [y]`, and the `verify ✅/❌` result where they apply. The status is `✅ completed` only when every entry was confirmed run. Otherwise it is `⚠️ partial` or `❌ NOT executed`. A rollback that was only shown is never recorded as a success. Commands in the audit log are resolved (`${REGION}` → `us-east-1`), so the log is replayable.
+The run report's **Rollback Events** records what happened, one line per
+entry with its number: `✅ run by operator` / `✅ approved` / `⏭ skipped` /
+`⛔ not run (rollback aborted)` / `❌ approval rejected — run stopped`, with
+`pasted into pane`, `Enter sent from samaritan [y]`, `sent from samaritan`
+and `verify ✅/❌`. Under the line: the approval, the verify checklist, the
+`confirm:` answer, notes and evidence, as a step shows them. A section shows
+as `▸ 1 Restore traffic`. The status is `✅ completed` only when every entry
+was confirmed run. Otherwise it is `⚠️ partial` or `❌ NOT executed`.
+Rollback approvals are listed in the **Approval Trail** too. Commands in the
+audit log are resolved (`${REGION}` → `us-east-1`), so the log is
+replayable.
 
 Finishing the last step does not take rollback away. When anything can be rolled back, the run stops on an **All steps done** screen (`↵ finish · r roll back a step · g global rollback`) before it exits.
 
+See `examples/rollback-with-gates.yaml`.
