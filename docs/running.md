@@ -631,6 +631,7 @@ verify:
 | `all_lines_match: "regex"` | every non-empty line matches pattern |
 | `any_line_matches: "regex"` | at least one line matches pattern (regex sibling of `any_line_contains`) |
 | `no_line_matches: "Error\|FATAL"` | no line matches pattern (regex sibling of `no_line_contains`) |
+| `lines_match: ['status: <word>']` | each template matches one whole line ([line templates](#line-templates-lines-match)) |
 | `line_count: 3` | exactly N non-empty lines |
 | `line_count_gte: 1` | at least N non-empty lines |
 | `numeric_gte: 80` | first number in output ≥ value |
@@ -667,6 +668,74 @@ verify:
 > including `rollback.steps`: an uncompilable pattern is a hard **error**,
 > and an obviously catastrophic (ReDoS-prone) pattern such as `(a+)+` is a
 > **warning** (promoted to an error under `--strict`).
+
+### Line templates (`lines_match`)
+
+A regex is strict but unreadable in a manual, and a `contains` can pass on
+the echoed command line. `lines_match` checks the **shape** of what the
+command printed, in plain text that the manual prints as you wrote it:
+
+```yaml
+expect:
+  lines_match:
+    - 'restore group id: ${CLUSTER}-restore-<timestamp>'
+    - 'security groups: <aws-sg-id-list>'
+```
+
+The manual shows `- [ ] a line matches: restore group id:
+web-cache-restore-<timestamp>`; the check compiles the same text to one
+anchored pattern, `^(?:restore\s+group\s+id:\s+web-cache-restore-(?:[0-9]{12,14}))$`.
+The template is the source and the pattern is derived from it, so the two can
+never disagree. The pattern appears only when a check fails (on the `[v]`
+screen and in `report.md`), under the template.
+
+- **Each template must match one whole output line**, in any order. Leading
+  and trailing whitespace on the line (indentation, `\r`) is ignored; a run
+  of spaces in the template matches any run of spaces or tabs.
+- **Text is literal.** `10.0.0.1` and `sg-abc (old)` need no escaping.
+- **`<name>` is a placeholder** from the fixed catalog below. An unknown name
+  (`<timestmp>`) or a `<` that starts no placeholder is an error when the file
+  is parsed, so `validate`, `lint`, `generate manual` and `run` all stop and
+  list the known names. Write a literal `<` as `\<`.
+- **`${VAR}` resolves first**, like every other `expect` field; a value that
+  holds `<` stays literal text.
+- **There is no wildcard placeholder** (`<any>`, `<text>`) by design: a
+  wildcard would let the echoed command line or an error message that quotes
+  your filter satisfy the check again. When the catalog has no fitting name,
+  use `any_line_matches` with a regex.
+
+Because the template is anchored, `$ echo "restore group id: ..."` (the
+echoed command line) cannot satisfy it: a line has to start with the
+template's text and the placeholder has to match a real value.
+
+| Placeholder | Matches | Example |
+|---|---|---|
+| `<word>` | one token: letters, digits, `_`, `-` | `web-cache` |
+| `<identifier>` | a token that may also hold `.`, `:`, `/` | `web-server.v2:blue` |
+| `<number>` | an integer or decimal, optionally negative | `-12.5` |
+| `<timestamp>` | a compact date-time: 12 to 14 digits | `202601011130` |
+| `<date>` | `YYYY-MM-DD` | `2026-01-01` |
+| `<time>` | `HH:MM:SS` | `11:30:00` |
+| `<epoch-seconds>` / `<epoch-millis>` | 10 / 13 digits | `1767225600` |
+| `<uuid>` | a lowercase canonical UUID | `123e4567-e89b-12d3-a456-426614174000` |
+| `<ipv4>` | an IPv4 address, octets 0-255 | `192.0.2.10` |
+| `<cidr>` | an IPv4 address with a prefix length 0-32 | `198.51.100.0/24` |
+| `<port>` | 1-65535 | `8443` |
+| `<path>` | no whitespace, at least one `/` | `deploy/template.yaml` |
+| `<hostname>` | DNS labels separated by `.` | `web.example.com` |
+| `<aws-account-id>` | 12 digits | `123456789012` |
+| `<aws-region>` | an AWS region | `us-east-1`, `us-gov-west-1` |
+| `<aws-arn>` | an ARN; the account is empty (S3) or 12 digits | `arn:aws:iam::123456789012:role/web-server` |
+| `<aws-sg-id>` / `<aws-sg-id-list>` | one / one or more security group ids (`,` or `, `) | `sg-0123abcd, sg-89abcdef` |
+| `<aws-instance-id>`, `<aws-ami-id>`, `<aws-vpc-id>`, `<aws-subnet-id>`, `<aws-volume-id>` | `i-`, `ami-`, `vpc-`, `subnet-`, `vol-` + 8-17 hex | `i-0123456789abcdef0` |
+| `<aws-hosted-zone-id>` | a Route 53 hosted zone id | `Z0123456789ABCDEFGHIJ` |
+
+Example: `examples/expect-lines-match.yaml` (`run --mock` replays it).
+
+> **Checks that pass on the echo, after `${VAR}`**: `validate` and `lint`
+> (`expect/token-from-command`) also warn when a `contains` value appears in
+> the command only once `${VAR}` is resolved (`Values=${APP}` with
+> `contains: web-server`), naming the environments where it does.
 
 ### Retryable verification (`expect.retry`)
 

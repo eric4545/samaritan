@@ -568,6 +568,9 @@ function renderVerification(step: StepRecord, redact: Redact): string[] {
     lines.push(
       ...renderCheck(icon, type, check.expected, check.actual, redact),
     );
+    // A failed `lines_match` template: the pattern it compiled to, as detail.
+    if (!check.pass && check.pattern)
+      lines.push(`  pattern: ${inlineCode(redact(check.pattern))}`);
   }
   const output = v.output ? redact(cleanTerminalOutput(v.output)).trim() : '';
   if (output) {
@@ -745,6 +748,14 @@ function renderEvidenceBlock(
   }
 
   return lines;
+}
+
+/** An inline code span that a backtick in `text` cannot end early. */
+function inlineCode(text: string): string {
+  const runs = text.match(/`+/g) ?? [];
+  const fence = '`'.repeat(Math.max(0, ...runs.map((r) => r.length)) + 1);
+  const pad = text.startsWith('`') || text.endsWith('`') ? ' ' : '';
+  return `${fence}${pad}${text}${pad}${fence}`;
 }
 
 /** A fence longer than any backtick run in the body, so it cannot end early. */

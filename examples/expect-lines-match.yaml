@@ -1,0 +1,55 @@
+# `expect.lines_match`: check the SHAPE of a value the command printed, in
+# plain text the manual prints as written.
+#
+#   samaritan generate manual examples/expect-lines-match.yaml --env staging
+#   samaritan run examples/expect-lines-match.yaml --env staging --mock
+#
+# Each template must match one whole output line (leading/trailing whitespace
+# ignored; a run of spaces in the template matches spaces or tabs). Text is
+# literal; `<name>` is a placeholder from a fixed catalog (`<word>`,
+# `<timestamp>`, `<hostname>`, `<port>`, `<aws-sg-id-list>`, ...). Each
+# template compiles to one anchored pattern, so the echoed command line can
+# never satisfy it, and an unknown placeholder stops validate / generate / run.
+name: Check the restored web-cache
+version: 1.0.0
+description: Read back a cache restore and check the ids it reports
+
+environments:
+  - name: staging
+    description: Staging
+    variables:
+      CLUSTER: web-cache
+      REGION: us-east-1
+
+steps:
+  - name: Read the latest restore
+    command: curl -fsS https://backup.example.com/api/restores/${CLUSTER}/latest
+    expect:
+      # ${CLUSTER} resolves first. `<timestamp>` needs 12 to 14 digits: a
+      # restore that never got its id stamped fails.
+      lines_match:
+        - 'restore group id: ${CLUSTER}-restore-<timestamp>'
+        - 'status: completed'
+    evidence:
+      types: [command_output]
+      results:
+        staging:
+          - type: command_output
+            content: |
+              restore group id: web-cache-restore-202601011130
+              status: completed
+
+  - name: Check the endpoint
+    command: >-
+      aws elasticache describe-replication-groups --no-cli-pager --region ${REGION}
+      --replication-group-id ${CLUSTER} --output text
+      --query 'ReplicationGroups[0].[Status,NodeGroups[0].PrimaryEndpoint.Address]'
+    expect:
+      lines_match:
+        - 'available <hostname>'
+    evidence:
+      types: [command_output]
+      results:
+        staging:
+          - type: command_output
+            content: "available\tweb-cache.example.com\n"

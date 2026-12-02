@@ -12,6 +12,8 @@ export interface VerificationCheck {
   actual?: string;
   expected?: string;
   type?: string;
+  /** `lines_match`: the anchored pattern the template (`expected`) compiles to. */
+  pattern?: string;
 }
 
 /** An operator's decision to accept a failed verification (`o` override). */

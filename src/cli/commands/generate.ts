@@ -36,6 +36,7 @@ import {
 } from '../../manuals/postmortem-shared';
 import type { Step } from '../../models/operation';
 import {
+  describeParseError,
   parseOperation,
   parseOperationForGroup,
 } from '../../operations/parser';
@@ -1625,7 +1626,7 @@ ${filteredOperation.environments
                     effectiveStep.variables,
                   )
                 : effectiveStep.expect;
-            const parts = renderExpectParts(resolvedExpect);
+            const parts = renderExpectParts(resolvedExpect, 'confluence');
             if (parts.length > 0) {
               const sep = cellContent ? '\n' : '';
               cellContent += `${sep}*Expected:*`;
@@ -1832,7 +1833,7 @@ ${filteredOperation.rollback.conditions?.length ? `*Conditions*: ${filteredOpera
                   {},
                 )
               : rollbackStep.expect;
-          const parts = renderExpectParts(resolvedExpect);
+          const parts = renderExpectParts(resolvedExpect, 'confluence');
           if (parts.length > 0) {
             const sep = cellContent ? '\n' : '';
             cellContent += `${sep}*Expected:*`;
@@ -2033,7 +2034,7 @@ function renderInlineRollback(
         resolveVars && (rb.options?.substitute_vars ?? true)
           ? substituteExpectVars(rb.expect, env.variables || {}, stepVariables)
           : rb.expect;
-      const parts = renderExpectParts(resolvedExpect);
+      const parts = renderExpectParts(resolvedExpect, 'confluence');
       if (parts.length > 0) {
         const sep = cellContent ? '\n' : '';
         cellContent += `${sep}*Expected:*`;
@@ -2349,7 +2350,7 @@ function addConfluenceSubStepRows(
                 effectiveSubStep.variables,
               )
             : effectiveSubStep.expect;
-        const parts = renderExpectParts(resolvedExpect);
+        const parts = renderExpectParts(resolvedExpect, 'confluence');
         if (parts.length > 0) {
           const sep = cellContent ? '\n' : '';
           cellContent += `${sep}*Expected:*`;
@@ -2496,7 +2497,9 @@ generateCommand
       const generator = new DocumentationGenerator();
       await generator.generateManual(operation, options);
     } catch (error: any) {
-      console.error(`❌ Failed to generate manual: ${error.message}`);
+      console.error(
+        `❌ Failed to generate manual: ${describeParseError(error)}`,
+      );
       process.exit(1);
     }
   });

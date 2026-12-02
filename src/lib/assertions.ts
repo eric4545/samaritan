@@ -1,4 +1,9 @@
 import type { ExpectConfig } from '../models/operation';
+import {
+  LineTemplateError,
+  lineTemplatePattern,
+  matchingLine,
+} from './line-templates';
 
 /**
  * ${VAR} substitution can resolve a bare-shorthand expect (e.g. "${COUNT}")
@@ -269,6 +274,11 @@ export interface AssertResult {
    * `not contains "..."` text.
    */
   needle?: string;
+  /**
+   * For `lines_match`: the anchored pattern the template (`expected`)
+   * compiles to. Secondary detail on a failure; the template stays primary.
+   */
+  pattern?: string;
 }
 
 /**
@@ -405,6 +415,10 @@ function buildChecks(output: string, expect: ExpectConfig): AssertResult[] {
     });
   }
 
+  for (const template of expect.lines_match ?? []) {
+    checks.push(lineTemplateCheck(template, lines, trimmed));
+  }
+
   if (expect.line_count !== undefined) {
     checks.push({
       pass: lines.length === expect.line_count,
@@ -455,6 +469,37 @@ function buildChecks(output: string, expect: ExpectConfig): AssertResult[] {
   }
 
   return checks;
+}
+
+/**
+ * One `lines_match` template: passes when a whole (trimmed) output line
+ * matches its anchored pattern. A template that does not compile (an unknown
+ * placeholder reaching here through a path that skipped the parse-time check)
+ * fails, naming the problem, instead of throwing mid-run.
+ */
+function lineTemplateCheck(
+  template: string,
+  lines: string[],
+  actual: string,
+): AssertResult {
+  try {
+    const pattern = lineTemplatePattern(template);
+    return {
+      pass: matchingLine(new RegExp(pattern), lines) !== undefined,
+      actual,
+      expected: template,
+      type: 'lines_match',
+      pattern,
+    };
+  } catch (error) {
+    if (!(error instanceof LineTemplateError)) throw error;
+    return {
+      pass: false,
+      actual,
+      expected: `valid template (${error.message}): ${template}`,
+      type: 'lines_match',
+    };
+  }
 }
 
 export function assertOutput(
@@ -605,17 +650,47 @@ function resolveSimpleJsonPath(obj: unknown, path: string): unknown {
 }
 
 /**
+ * Where `renderExpectParts` text goes. Only a `lines_match` template is
+ * formatted per target: its `<placeholder>`s would be swallowed as HTML tags
+ * by Markdown, and `-text-` is strikethrough in Confluence wiki markup.
+ */
+export type ExpectTextFormat =
+  | 'plain'
+  | 'markdown'
+  | 'markdown-table'
+  | 'confluence';
+
+function quoteTemplate(template: string, format: ExpectTextFormat): string {
+  if (format === 'markdown' || format === 'markdown-table') {
+    // A code span (a longer fence when the template holds backticks); in a
+    // table cell `|` is escaped so the cell does not end there.
+    const text =
+      format === 'markdown-table' ? template.replace(/\|/g, '\\|') : template;
+    const runs = text.match(/`+/g) ?? [];
+    const fence = '`'.repeat(Math.max(0, ...runs.map((r) => r.length)) + 1);
+    const pad = text.startsWith('`') || text.endsWith('`') ? ' ' : '';
+    return `${fence}${pad}${text}${pad}${fence}`;
+  }
+  if (format === 'confluence') {
+    // Monospace, every wiki-markup character escaped so it prints as typed.
+    return `{{${template.replace(/[\\{}[\]|*_+^~!#-]/g, '\\$&')}}}`;
+  }
+  return template;
+}
+
+/**
  * Returns all active assertion fields as human-readable strings.
  * Used by generators to render bullet lists of checks.
  */
 export function renderExpectParts(
   expect: ExpectConfig | ExpectConfig[] | string | undefined,
+  format: ExpectTextFormat = 'plain',
 ): string[] {
   if (expect === undefined || expect === null) return [];
   if (typeof expect === 'string') return [expect];
   if (isPrimitiveExpectShorthand(expect)) return [String(expect)];
   if (Array.isArray(expect)) {
-    return expect.flatMap((e) => renderExpectParts(e)).filter(Boolean);
+    return expect.flatMap((e) => renderExpectParts(e, format)).filter(Boolean);
   }
   const parts: string[] = [];
   if (expect.jsonpath !== undefined) {
@@ -660,6 +735,9 @@ export function renderExpectParts(
     parts.push(`any line matches: ${expect.any_line_matches}`);
   if (expect.no_line_matches !== undefined)
     parts.push(`no line matches: ${expect.no_line_matches}`);
+  // The authored template, verbatim: it IS the check (the pattern is derived).
+  for (const template of expect.lines_match ?? [])
+    parts.push(`a line matches: ${quoteTemplate(template, format)}`);
   if (expect.line_count !== undefined)
     parts.push(`exactly ${expect.line_count} line(s)`);
   if (expect.line_count_gte !== undefined)

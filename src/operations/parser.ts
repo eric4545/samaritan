@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import yaml from 'js-yaml';
 import { BUILTIN_VARIABLE_NAMES } from '../lib/builtin-variables';
+import { operationLineTemplateErrors } from '../lib/line-templates';
 import {
   fetchRemoteTemplate,
   isRemoteTemplate,
@@ -201,6 +202,21 @@ export class OperationParseError extends Error {
     this.name = 'OperationParseError';
     this.errors = errors;
   }
+}
+
+/**
+ * An error's message plus, for an `OperationParseError`, each collected error
+ * (`field: message`) on its own indented line, so `run` and `generate` say
+ * what to fix instead of only "Operation validation failed".
+ */
+export function describeParseError(error: unknown): string {
+  const message = String((error as Error)?.message ?? error);
+  if (!(error instanceof OperationParseError) || error.errors.length === 0)
+    return message;
+  const details = error.errors
+    .map((e) => `   ${e.field}: ${e.message}`)
+    .filter((line) => !message.includes(line.trim()));
+  return details.length ? `${message}\n${details.join('\n')}` : message;
 }
 
 /**
@@ -1613,6 +1629,16 @@ export async function parseOperation(
     }
     // In a full implementation, you'd resolve and merge the marketplace operation
   }
+
+  // `expect.lines_match` templates: an unknown placeholder or stray `<` is an
+  // error here, on the parse every command shares (after `uses:`, foreach and
+  // rollback expansion, so imported steps are checked too).
+  errors.push(
+    ...operationLineTemplateErrors({
+      steps,
+      rollback: { steps: operationRollbackSteps },
+    }),
+  );
 
   // Throw all collected errors if any
   if (errors.length > 0) {

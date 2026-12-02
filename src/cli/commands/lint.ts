@@ -49,6 +49,16 @@ export async function lintFile(
     throw error;
   }
 
+  // The headline alone ("Operation validation failed") does not say what to
+  // fix: name the first error too.
+  const parseFailure = (error: unknown): string => {
+    const headline = String((error as Error).message).split('\n')[0];
+    const first = (error as { errors?: { message?: string }[] }).errors?.[0];
+    return first?.message && !headline.includes(first.message)
+      ? `${headline}: ${first.message}`
+      : headline;
+  };
+
   let operation: Awaited<ReturnType<typeof parseOperation>>;
   try {
     operation = await parseOperation(file);
@@ -62,7 +72,7 @@ export async function lintFile(
       config: config.source,
       fatal: missing
         ? `file not found: ${file}`
-        : `cannot parse: ${String((error as Error).message).split('\n')[0]}`,
+        : `cannot parse: ${parseFailure(error)}`,
     };
   }
 

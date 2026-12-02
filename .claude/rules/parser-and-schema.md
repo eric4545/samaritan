@@ -262,3 +262,14 @@ AND `run-manifest.schema.json`. What the schema cannot see is linted by
 `lintEvidenceResults` (`src/lib/evidence-lint.ts`, warnings from `validate`):
 a `results` key that is no environment, a missing `file`, a non-URL `link`,
 an image type with inline `content`.
+
+## `expect.lines_match` templates are checked on every parse
+
+`parseOperation` collects `operationLineTemplateErrors` (`src/lib/line-templates.ts`,
+via `walkOperationSteps`: steps, sub-steps, `variants.<env>`, step rollbacks,
+`rollback.steps`) AFTER `uses:`/foreach/rollback expansion and throws them as
+`OperationParseError`s, so `validate`, `lint`, `generate` and `run` all stop on
+an unknown placeholder. The schema only says "array of strings": the catalog
+is code (`LINE_PLACEHOLDERS`), fixed, no team extensions, no wildcard.
+`run`/`generate` print each collected error under the headline via
+`describeParseError`; `lint` names the first one in its `fatal` line.

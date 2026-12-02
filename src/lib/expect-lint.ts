@@ -4,7 +4,8 @@ import type {
   RollbackStep,
   Step,
 } from '../models/operation';
-import { EXPECT_STRING_FIELDS } from './step-resolution';
+import { EXPECT_STRING_FIELDS, substituteVariables } from './step-resolution';
+import { isStepInScope } from './step-scope';
 
 // A bare `$NAME` (not `${NAME}`): a shell variable reference.
 const SHELL_VAR_RE = /\$([A-Za-z_][A-Za-z0-9_]*)/g;
@@ -46,7 +47,10 @@ function lintExpect(
   if (typeof expect !== 'object') return [];
   if (Array.isArray(expect))
     return expect.flatMap((e) => lintExpect(e, stepName, isDefined));
-  return EXPECT_STRING_FIELDS.flatMap((field) => pick(field, expect[field]));
+  return [
+    ...EXPECT_STRING_FIELDS.flatMap((field) => pick(field, expect[field])),
+    ...(expect.lines_match ?? []).flatMap((t) => pick('lines_match', t)),
+  ];
 }
 
 /**
@@ -104,6 +108,19 @@ export interface ExpectMatchFinding {
   field: string;
   value: string;
   kind: 'self-match' | 'bare-number';
+  /**
+   * Self-match only after `${VAR}` substitution: the environments whose
+   * resolved command contains the (resolved) value. Absent when the authored
+   * command already contains it.
+   */
+  environments?: string[];
+}
+
+/** A step's command with `${VAR}` resolved for one environment. */
+interface ResolvedCommand {
+  env: string;
+  command: string;
+  resolve: (text: string) => string;
 }
 
 // Positive substring checks: the only ones an echoed command can satisfy.
@@ -114,6 +131,7 @@ function lintExpectValues(
   expect: ExpectConfig | ExpectConfig[] | string | number | boolean | undefined,
   stepName: string,
   command: string | undefined,
+  resolved: ResolvedCommand[] = [],
 ): ExpectMatchFinding[] {
   if (expect === undefined || expect === null) return [];
   const check = (field: string, raw: unknown): ExpectMatchFinding[] => {
@@ -122,6 +140,16 @@ function lintExpectValues(
     if (!value.trim()) return [];
     if (command?.includes(value))
       return [{ stepName, field, value, kind: 'self-match' }];
+    // The run verifies against the RESOLVED command's echo: `contains: web`
+    // with `Values=${APP}` (APP=web) passes on the echoed filter alone.
+    const environments = resolved
+      .filter((r) => {
+        const v = r.resolve(value);
+        return v.trim() !== '' && r.command.includes(v);
+      })
+      .map((r) => r.env);
+    if (environments.length > 0)
+      return [{ stepName, field, value, kind: 'self-match', environments }];
     if (BARE_NUMBER_RE.test(value.trim()))
       return [{ stepName, field, value, kind: 'bare-number' }];
     return [];
@@ -130,8 +158,34 @@ function lintExpectValues(
     return check('contains', expect);
   if (typeof expect !== 'object') return [];
   if (Array.isArray(expect))
-    return expect.flatMap((e) => lintExpectValues(e, stepName, command));
+    return expect.flatMap((e) =>
+      lintExpectValues(e, stepName, command, resolved),
+    );
   return SUBSTRING_FIELDS.flatMap((field) => check(field, expect[field]));
+}
+
+/**
+ * The step's command per environment it runs in, with `${VAR}` resolved the
+ * way the run resolves it (common + environment + step variables). Only for
+ * commands that reference a variable: otherwise it is the authored text.
+ */
+function resolvedCommands(
+  operation: Operation,
+  step: Step | RollbackStep,
+): ResolvedCommand[] {
+  const command = step.command;
+  if (!command?.includes('${')) return [];
+  return (operation.environments ?? [])
+    .filter((env) => isStepInScope(step, [env.name]))
+    .map((env) => {
+      const vars = {
+        ...(operation.common_variables ?? {}),
+        ...(env.variables ?? {}),
+      };
+      const resolve = (text: string): string =>
+        substituteVariables(text, vars, step.variables);
+      return { env: env.name, command: resolve(command), resolve };
+    });
 }
 
 /**
@@ -148,6 +202,7 @@ export function lintExpectMatches(operation: Operation): ExpectMatchFinding[] {
           step.expect,
           step.name ?? '(rollback)',
           step.command,
+          resolvedCommands(operation, step),
         ),
       );
       visit(step.sub_steps);
@@ -160,6 +215,8 @@ export function lintExpectMatches(operation: Operation): ExpectMatchFinding[] {
 }
 
 export function formatExpectMatchFinding(f: ExpectMatchFinding): string {
+  if (f.kind === 'self-match' && f.environments)
+    return `step "${f.stepName}" (expect.${f.field}): "${f.value}" appears in the step's command once \${VAR} is resolved (${f.environments.join(', ')}), so it can match the echoed command line instead of the output. Expect something only the output contains (lines_match with a placeholder checks the shape of a returned value).`;
   if (f.kind === 'self-match')
     return `step "${f.stepName}" (expect.${f.field}): "${f.value}" also appears in the step's command, so it can match the echoed command line instead of the output. Expect something only the output contains.`;
   return `step "${f.stepName}" (expect.${f.field}): ${f.value} is a substring check, so it also matches ${f.value}0, 1${f.value} or a timestamp. Use matches: '\\b${f.value}\\b' or equals: '${f.value}'.`;

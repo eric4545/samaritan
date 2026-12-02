@@ -149,3 +149,12 @@ Rollback Plan) still use the filtered list (`filterScopedSteps` /
 dropping a step scoped to an undeclared env, the HTML `--env` manual
 renumbered from 1, and ADF `--env` printed a left-out step's rollback.
 Tests: `tests/manuals/when-scope-gaps.test.ts`.
+
+## `renderExpectParts(expect, format)` — pass the target format
+
+`lines_match` templates hold `<placeholder>`s: raw in Markdown they are HTML
+tags (swallowed), and `-text-` is strikethrough in Confluence wiki. Markdown
+call sites pass `'markdown'` (lists) or `'markdown-table'` (table cells: `|`
+escaped), Confluence `'confluence'` (`{{…}}`, wiki characters escaped), ADF
+and the run loop keep the `'plain'` default. Only `lines_match` uses the
+format; the compiled pattern never appears in a manual.

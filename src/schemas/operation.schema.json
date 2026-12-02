@@ -1001,6 +1001,12 @@
           "description": "No non-empty line matches this regular expression.",
           "type": "string"
         },
+        "lines_match": {
+          "description": "Each template must match one whole output line (leading and trailing whitespace ignored). Plain text with named placeholders such as `<word>`, `<timestamp>`, `<ipv4>`, `<aws-sg-id-list>`; the manual prints the template, the check compiles it to one anchored pattern. An unknown placeholder is a parse error; a literal `<` is written `\\<`.",
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "minLength": 1 }
+        },
         "line_count": {
           "description": "The output has exactly this many non-empty lines.",
           "type": "number",

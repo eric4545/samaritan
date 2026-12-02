@@ -59,6 +59,10 @@
     "valid": true,
     "errors": 0
   },
+  "examples/expect-lines-match.yaml": {
+    "valid": true,
+    "errors": 0
+  },
   "examples/expect-retry.yaml": {
     "valid": true,
     "errors": 0

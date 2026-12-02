@@ -525,7 +525,13 @@ only what follows. Anchoring on first-plus-identical-repeats (NOT the last match
 is what stops a real RESULT line that merely *ends with* a short command — e.g.
 `file.ls` after `ls` — from being dropped as if it were the echo. No-op fallback
 when no command is passed or no echo is found (never makes a working capture
-worse). `verifyOutput` also returns `detailed` (`assertOutputDetailed()` —
+worse). `lines_match` checks (`src/lib/line-templates.ts`) carry `AssertResult.pattern`
+(the compiled anchored pattern): `renderVerifyOutcome` prints `no line
+matches: <template>` + `pattern:` on FAIL and highlights the matched line on
+PASS; the `assert_result` event's `checks[].pattern` → `VerificationCheck.pattern`
+→ report `pattern:` line (failures only). `${VAR}` in a template goes through
+`substituteTemplateLiterals` (values stay literal) in `interpolateExpect`
+and `substituteExpectVars`. `verifyOutput` also returns `detailed` (`assertOutputDetailed()` —
 evaluates ALL checks, no short-circuit; `assertOutput` still short-circuits).
 `verifyManualOutput` loops on `[v]` via `renderVerifyOutcome(detailed, expect,
 {expand})` (PASS/FAIL header, per-check checklist, highlighted output tail

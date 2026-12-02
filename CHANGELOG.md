@@ -7,6 +7,27 @@ All notable changes to this project are documented here. This project follows
 
 ### Added
 
+- **`expect.lines_match`: checks a manual reader can read.** A regex check
+  printed as raw regex in the manual (or, for `matches`, mangled: `\d{12}`
+  read as `12`), so checks were deleted for readability; a `contains` could
+  pass on the echoed command line. Each `lines_match` template is plain text
+  with placeholders from a fixed catalog (`<word>`, `<timestamp>`, `<ipv4>`,
+  `<hostname>`, `<port>`, `<aws-sg-id-list>`, …) and must match one whole
+  output line. The manual prints the template as written; the run compiles it
+  to one anchored pattern, so the echoed command cannot satisfy it, and a
+  failed check shows the pattern under the template on the `[v]` screen and
+  in `report.md`. An unknown placeholder (`<timestmp>`) or a stray `<` stops
+  `validate`, `lint`, `generate manual` and `run` when the file is parsed. No
+  wildcard placeholder, by design. Example: `examples/expect-lines-match.yaml`.
+- **`expect/token-from-command` sees `${VAR}`.** `contains: web-server` with
+  `--filters Values=${APP}` (APP=web-server) passed on the echoed filter and
+  was not reported, because the check compared the command before
+  substitution. It now also compares the command resolved for each
+  environment the step runs in, and names them.
+- **`run` and `generate` say which field failed to parse.** They printed only
+  "Operation validation failed"; they now list each error under it, and
+  `lint`'s `cannot parse:` line names the first one.
+
 - **A manual explains the step numbers it skips.** A staging manual whose
   first step is production-only started at "Step 2" with nothing saying why.
   Every manual (`--env` or not; Markdown, HTML, Confluence, ADF) now lists

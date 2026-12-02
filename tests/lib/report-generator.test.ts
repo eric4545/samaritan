@@ -587,3 +587,49 @@ describe('renderReport — run identity', () => {
     assert.ok(!md.includes('- Environment:'));
   });
 });
+
+describe('renderReport — lines_match checks', () => {
+  it('shows the template, and the pattern it compiled to only on a failure', () => {
+    const template = 'restore id: <word>-restore-<timestamp>';
+    const pattern =
+      '^(?:restore\\s+id:\\s+(?:[A-Za-z0-9][A-Za-z0-9_-]*)-restore-(?:[0-9]{12,14}))$';
+    const md = render([
+      ev({ type: 'session_start', op: 'op.yaml', total_steps: 2 }),
+      ev({ type: 'step_start', step: 0, name: 'Restore' }),
+      ev({
+        type: 'assert_result',
+        step: 0,
+        pass: false,
+        output: 'restore id: web-cache-restore',
+        checks: [
+          { pass: false, type: 'lines_match', expected: template, pattern },
+        ],
+      }),
+      ev({ type: 'step_complete', step: 0 }),
+      ev({ type: 'step_start', step: 1, name: 'Status' }),
+      ev({
+        type: 'assert_result',
+        step: 1,
+        pass: true,
+        output: 'status: ready',
+        checks: [
+          {
+            pass: true,
+            type: 'lines_match',
+            expected: 'status: <word>',
+            pattern: '^(?:status:\\s+(?:[A-Za-z0-9][A-Za-z0-9_-]*))$',
+          },
+        ],
+      }),
+      ev({ type: 'step_complete', step: 1 }),
+      ev({ type: 'session_end', status: 'completed' }),
+    ]);
+    assert.ok(
+      md.includes(`- ❌ (lines_match) — expected: \`${template}\``),
+      md,
+    );
+    assert.ok(md.includes(`  pattern: \`${pattern}\``), md);
+    assert.ok(md.includes('- ✅ (lines_match) — expected: `status: <word>`'));
+    assert.ok(!md.includes('pattern: `^(?:status'), 'no pattern on a pass');
+  });
+});

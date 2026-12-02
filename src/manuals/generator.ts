@@ -539,7 +539,7 @@ function renderRollbackCellMarkdown(
       resolveVariables && substituteVars
         ? substituteExpectVars(rb.expect, env.variables || {}, stepVariables)
         : rb.expect;
-    const parts = renderExpectParts(resolvedExpect);
+    const parts = renderExpectParts(resolvedExpect, 'markdown-table');
     if (parts.length > 0) {
       const sep = cellContent ? '<br>' : '';
       cellContent += `${sep}_Expected:_`;
@@ -886,7 +886,7 @@ function generateStepRow(
               effectiveStep.variables,
             )
           : effectiveStep.expect;
-      const parts = renderExpectParts(resolvedExpect);
+      const parts = renderExpectParts(resolvedExpect, 'markdown-table');
       if (parts.length > 0) {
         const sep = cellContent ? '<br>' : '';
         cellContent += `${sep}_Expected:_`;
@@ -1222,7 +1222,7 @@ function generateSubStepRow(
               effectiveStep.variables,
             )
           : effectiveStep.expect;
-      const parts = renderExpectParts(resolvedExpect);
+      const parts = renderExpectParts(resolvedExpect, 'markdown-table');
       if (parts.length > 0) {
         const sep = cellContent ? '<br>' : '';
         cellContent += `${sep}_Expected:_`;
@@ -2047,7 +2047,7 @@ export function generateSingleEnvManual(
               effectiveStep.variables,
             )
           : effectiveStep.expect;
-      const parts = renderExpectParts(resolvedExpect);
+      const parts = renderExpectParts(resolvedExpect, 'markdown');
       if (parts.length > 0) {
         lines.push('**Expected:**');
         for (const p of parts) lines.push(`- [ ] ${p}`);
@@ -2206,7 +2206,7 @@ export function generateSingleEnvManual(
       const resolvedExpect = resolve
         ? substituteExpectVars(rb.expect, envVars, stepVariables)
         : rb.expect;
-      const parts = renderExpectParts(resolvedExpect);
+      const parts = renderExpectParts(resolvedExpect, 'markdown');
       if (parts.length > 0) {
         lines.push('**Expected:**');
         for (const p of parts) lines.push(`- [ ] ${p}`);

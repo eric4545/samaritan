@@ -1,5 +1,6 @@
 import type { ExpectConfig, Step } from '../models/operation';
 import { isPrimitiveExpectShorthand } from './assertions';
+import { substituteTemplateLiterals } from './line-templates';
 import { resolveVariableChains } from './variable-resolver';
 
 /** Escape regex metacharacters so a string can be matched literally. */
@@ -232,6 +233,15 @@ export function substituteExpectVars(
       ...result.retry,
       while: substituteVariables(result.retry.while, envVars, stepVars),
     };
+  }
+  // lines_match is a LIST of templates; a substituted value stays literal
+  // text (a `<` in it does not become a placeholder).
+  if (result.lines_match) {
+    result.lines_match = result.lines_match.map((t) =>
+      substituteTemplateLiterals(t, (text) =>
+        substituteVariables(text, envVars, stepVars),
+      ),
+    );
   }
   return result;
 }

@@ -11,6 +11,7 @@ import {
   stripTrailingPrompt,
 } from './assertions';
 import type { EventLogger } from './event-logger';
+import { substituteTemplateLiterals } from './line-templates';
 import { extractRetryConfig, parseInterval, shouldRetry } from './retry-assert';
 import type { SessionState } from './session-state';
 import type { TmuxSession } from './tmux-session';
@@ -265,6 +266,7 @@ export class StepController {
         pass: c.pass,
         type: c.type,
         expected: c.expected,
+        ...(c.pattern ? { pattern: c.pattern } : {}),
         ...(c.actual !== checkedOutput ? { actual: c.actual } : {}),
       })),
     });
@@ -459,6 +461,13 @@ export function interpolateExpect(
       ...result.retry,
       while: state.interpolate(result.retry.while),
     };
+  }
+  // lines_match is a LIST of templates; an interpolated value stays literal
+  // text (a `<` in it does not become a placeholder).
+  if (result.lines_match) {
+    result.lines_match = result.lines_match.map((t) =>
+      substituteTemplateLiterals(t, (text) => state.interpolate(text)),
+    );
   }
   return result;
 }
@@ -774,6 +783,30 @@ function firstLineRegexSpan(
 }
 
 /**
+ * Span of the first line of `actual` whose TRIMMED text matches an anchored
+ * `lines_match` pattern (the check compares trimmed lines), covering the
+ * trimmed text.
+ */
+function wholeLineSpan(
+  actual: string,
+  pattern: string,
+  color: typeof GREEN | typeof RED,
+): HighlightSpan[] {
+  const re = compileRegex(pattern);
+  if (!re) return [];
+  let offset = 0;
+  for (const line of actual.split('\n')) {
+    const text = line.trim();
+    if (text && re.test(text)) {
+      const start = offset + line.indexOf(text);
+      return [{ start, end: start + text.length, color }];
+    }
+    offset += line.length + 1;
+  }
+  return [];
+}
+
+/**
  * Compute highlight spans for a single check against the unstyled `actual`
  * output:
  * - passing `contains` / `any_line_contains` / `matches`: GREEN+INVERSE
@@ -805,6 +838,9 @@ function highlightSpansForCheck(
     }
     if (check.type === 'any_line_matches') {
       return firstLineRegexSpan(actual, check.expected, GREEN);
+    }
+    if (check.type === 'lines_match' && check.pattern) {
+      return wholeLineSpan(actual, check.pattern, GREEN);
     }
     return [];
   }
@@ -961,6 +997,15 @@ export function renderVerifyOutcome(
         check.type === 'any_line_matches'
       ) {
         styledLines.push(`${DIM}${RED}missing: ${check.expected}${RESET}`);
+      }
+      // A template failed: no line has its shape. The template stays the
+      // headline (it is what the manual shows); the pattern is the detail.
+      if (check.type === 'lines_match') {
+        styledLines.push(
+          `${DIM}${RED}no line matches: ${check.expected}${RESET}`,
+        );
+        if (check.pattern)
+          styledLines.push(`${DIM}  pattern: ${check.pattern}${RESET}`);
       }
     }
 
