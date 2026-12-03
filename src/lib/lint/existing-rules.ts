@@ -112,6 +112,7 @@ function unusedFields(step: {
   manual_override?: unknown;
   manual_instructions?: unknown;
   approval?: object;
+  type?: string;
 }): Array<[field: string, message: string]> {
   const found: Array<[string, string]> = [];
   if (step.retry !== undefined) {
@@ -140,13 +141,17 @@ function unusedFields(step: {
   }
   for (const key of Object.keys(step.approval ?? {})) {
     if (key === 'required') continue;
+    // Read by the run's approval bar, which only a `type: approval` step has.
+    if (key === 'allow_skip' && step.type === 'approval') continue;
     found.push([
       'approval',
       key === 'approvers'
         ? '`approval.approvers` is not shown or enforced. Name the approver in `reviewer:` or the `instruction:`.'
         : key === 'timeout'
           ? '`approval.timeout` is not enforced. Remove it, or say the deadline in the `instruction:`.'
-          : `\`approval.${key}\` is not read: only \`approval.required\` is. Remove it, or say it in the \`instruction:\`.`,
+          : key === 'allow_skip'
+            ? '`approval.allow_skip` is read only on a `type: approval` step (it lets `s` skip the approval). Remove it here.'
+            : `\`approval.${key}\` is not read: only \`approval.required\` is (and \`allow_skip\` on a \`type: approval\` step). Remove it, or say it in the \`instruction:\`.`,
     ]);
   }
   return found;
@@ -532,7 +537,7 @@ export const EXISTING_RULES: OperationRule[] = [
     defaultSeverity: 'warning',
     inValidate: 'warning',
     description:
-      'A field the parser accepts but nothing reads: step `retry`, `env`, `manual_override`, `manual_instructions`, any `approval` key but `required`; top-level `tags`, `matrix`, `reporting`, `last_executed`.',
+      'A field the parser accepts but nothing reads: step `retry`, `env`, `manual_override`, `manual_instructions`, any `approval` key but `required` (and `allow_skip` on a `type: approval` step); top-level `tags`, `matrix`, `reporting`, `last_executed`.',
     check: (ctx) => [
       ...ctx.all.flatMap((info) =>
         unusedFields(info.step).map(([field, message]) => ({

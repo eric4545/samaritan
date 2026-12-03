@@ -1,0 +1,21 @@
+name: E2E Approval Gate
+version: 1.0.0
+description: >-
+  Fixture for the real-tmux e2e of the approval bar: a TTY reads single
+  keys, so `reject` must be typeable (r must not fire rollback on its first
+  letter), a bare Enter must not pass the gate, and reject stops the run.
+
+environments:
+  - name: staging
+    description: Staging environment
+
+steps:
+  - name: Change window approval
+    type: approval
+    instruction: Confirm the change window OPS-0000 is open
+    rollback:
+      - name: Close the window
+        command: echo "E2E_APPROVAL_UNDO"
+  - name: Delete old data
+    type: automatic
+    command: echo "E2E_APPROVAL_DESTRUCTIVE"

@@ -31,7 +31,7 @@ import {
 } from '../lib/global-rollback';
 import { indexToLetters } from '../lib/letter-sequence';
 import { groupByPhase } from '../lib/phase-grouping';
-import { hasRollbackContent } from '../lib/rollback';
+import { hasRollbackContent, rollbackAppliesToEnv } from '../lib/rollback';
 import { withInheritedSessions } from '../lib/session-inheritance';
 import {
   mergeStepVariant,
@@ -105,7 +105,7 @@ function rollbackJumpParagraph(anchorId: string, label: string): any {
  * skipped during recursion.
  */
 function buildRollbackCellNodes(
-  rb: RollbackStep,
+  authored: RollbackStep,
   env: Environment,
   resolveVariables: boolean | undefined,
   operationDir: string | undefined,
@@ -113,6 +113,12 @@ function buildRollbackCellNodes(
   includeSubsteps: boolean,
   bare = false,
 ): any[] {
+  // `when:` at every level: an entry for other environments has nothing in
+  // this environment's cell (a nested one is skipped by the recursion below,
+  // keeping its siblings' numbers).
+  const rb = authored;
+  if (!rollbackAppliesToEnv(rb, env.name))
+    return bare ? [] : [paragraph(text('-'))];
   const cellContent: any[] = [];
   const substituteVars = rb.options?.substitute_vars ?? true;
   const showCommandSeparately = rb.options?.show_command_separately ?? false;

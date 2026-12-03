@@ -113,7 +113,15 @@ nothing, use `expect.retry`), `rollback`,
 
 Accepted but unused (lint `compat/unused-field`, schema `deprecated`):
 step `retry`, step `env` (never passed to the command; use `sessions.<name>.env`), `manual_override`, `manual_instructions`, every `approval` key
-but `required` (use `reviewer:` for the approver). `common_variables:` is the
+but `required` and, on a `type: approval` step, `allow_skip` (use `reviewer:` for the approver).
+
+`type: approval` fails closed in a run: `approve` passes, `reject` stops the
+run (resumable: `resume` asks again), `s` skips only with
+`approval: { allow_skip: true }`, anything else asks again. A rollback entry
+with `type: approval` is the same gate. A rollback entry with no `type:` is
+`manual` (like a step's short form); rollback entries are walked by the same
+step loop as steps, so every field above behaves on them as on a step,
+`when:` on nested sub-steps included. Example: `examples/rollback-with-gates.yaml`. `common_variables:` is the
 older name of `variables:` (opt-in `compat/common-variables`).
 
 Expanded by `src/operations/shorthand.ts` before parsing, so manuals,

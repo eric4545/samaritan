@@ -136,6 +136,10 @@ export const FIXTURES = {
   globalRollbackSubsteps:
     'tests/fixtures/operations/features/global-rollback-substeps.yaml',
 
+  // `when:` on rollback entries at every level (nested sub-steps included)
+  rollbackNestedWhen:
+    'tests/fixtures/operations/features/rollback-nested-when.yaml',
+
   // Step-level rollback (Step.rollback) whose rollback step nests sub_steps
   stepRollbackSubsteps:
     'tests/fixtures/operations/features/step-rollback-substeps.yaml',

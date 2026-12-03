@@ -9,11 +9,13 @@ import {
 } from 'node:path';
 import { evidenceLang } from '../manuals/generator';
 import type {
+  RollbackCommandRecord,
   RollbackRecord,
   StepApproval,
   StepConfirmation,
   StepEvidenceRef,
   StepRecord,
+  StepVerification,
 } from '../models/step-record';
 import { cleanTerminalOutput, stripControlChars } from './assertions';
 import { escapeTableText } from './markdown-table';
@@ -138,6 +140,14 @@ export function renderReport(
     ? [...steps].reverse().find((s) => s.status === 'pending' && s.started_at)
     : undefined;
   const abortedIndex = abortedStep?.index;
+  // A run stopped by a decision (an approval rejected), not by `q`.
+  // Only this segment's (after the last `session_start`): a run stopped by a
+  // rejection, resumed, then aborted with `q` was aborted, not rejected.
+  const lastStart = events.map((e) => e.type).lastIndexOf('session_start');
+  const stopped = events
+    .slice(Math.max(0, lastStart))
+    .find((e) => e.type === 'run_stopped');
+  const rejectedInRollback = !!stopped?.context;
 
   // If the operator pressed Ctrl+C AFTER all steps completed (e.g. during the
   // session-end confirmation), every step is done even though session_end says
@@ -178,7 +188,11 @@ export function renderReport(
   if (stepsSkipped > 0) {
     lines.push(`- Steps skipped: ${stepsSkipped}`);
   }
-  if (abortedStep) {
+  if (abortedStep && stopped) {
+    lines.push(
+      `- Stopped at Step ${stepNumber(abortedStep)}: ${abortedStep.name} — approval rejected${rejectedInRollback ? ' in its rollback' : ''}`,
+    );
+  } else if (abortedStep) {
     lines.push(
       `- Aborted at Step ${stepNumber(abortedStep)}: ${abortedStep.name}`,
     );
@@ -224,7 +238,11 @@ export function renderReport(
       )
       .map((rb) => rb.step),
   );
-  const marks: StepMarks = { abortedIndex, rolledBack };
+  const marks: StepMarks = {
+    abortedIndex,
+    rolledBack,
+    stoppedByRejection: !!stopped,
+  };
   lines.push(...renderStepOverview(steps, marks));
 
   for (const step of steps) {
@@ -233,20 +251,37 @@ export function renderReport(
 
   // Approval Trail — aggregates every step-level approve/reject decision so
   // the change-management gate is auditable in one place.
-  const approved = steps.flatMap((s) =>
-    s.approval ? [{ step: s, approval: s.approval }] : [],
-  );
+  // Rollback entries are approved (or rejected) on the same bar as steps.
+  const stepNumberOf = (index: number): string =>
+    stepNumber(steps.find((s) => s.index === index) ?? { index });
+  const approved = [
+    ...steps.flatMap((s) =>
+      s.approval
+        ? [{ what: `Step ${stepNumber(s)}: ${s.name}`, approval: s.approval }]
+        : [],
+    ),
+    ...rollbacks.flatMap((rb) =>
+      rb.commands.flatMap((c) =>
+        c.approval
+          ? [
+              {
+                what: `Rollback ${c.label ?? ''} of Step ${stepNumberOf(rb.step)}: ${c.name ?? ''}`,
+                approval: c.approval,
+              },
+            ]
+          : [],
+      ),
+    ),
+  ];
   lines.push('## Approval Trail');
   lines.push('');
   if (approved.length === 0) {
     lines.push('_(none)_');
   } else {
-    for (const { step, approval } of approved) {
+    for (const { what, approval } of approved) {
       const decision = approval.approved ? '✅ approved' : '❌ rejected';
       const who = `${approval.approver} at ${formatTs(approval.timestamp)}`;
-      lines.push(
-        `- **Step ${stepNumber(step)}: ${step.name}** — ${decision} by ${who}`,
-      );
+      lines.push(`- **${what}** — ${decision} by ${who}`);
       if (approval.rationale)
         lines.push(`  - Rationale: ${approval.rationale}`);
     }
@@ -262,13 +297,7 @@ export function renderReport(
   } else {
     for (const rb of rollbacks)
       lines.push(
-        ...renderRollback(
-          rb,
-          redact,
-          stepNumber(
-            steps.find((s) => s.index === rb.step) ?? { index: rb.step },
-          ),
-        ),
+        ...renderRollback(rb, redact, stepNumberOf(rb.step), href, embedImage),
       );
   }
 
@@ -284,6 +313,8 @@ export function renderReport(
 interface StepMarks {
   abortedIndex?: number;
   rolledBack: ReadonlySet<number>;
+  /** The run stopped at `abortedIndex` because an approval was rejected. */
+  stoppedByRejection?: boolean;
 }
 
 const isRolledBack = (step: StepRecord, marks: StepMarks): boolean =>
@@ -292,6 +323,10 @@ const isRolledBack = (step: StepRecord, marks: StepMarks): boolean =>
 /** One-word outcome per step for the overview table. */
 function stepOutcome(step: StepRecord, marks: StepMarks): string {
   if (isRolledBack(step, marks)) return '↩ rolled back';
+  if (step.index === marks.abortedIndex && marks.stoppedByRejection)
+    return step.approval?.approved === false
+      ? '⛔ rejected — run stopped'
+      : '⛔ run stopped (rollback approval rejected)';
   if (step.index === marks.abortedIndex) return '🛑 aborted here';
   if (step.status === 'completed') return '✅ completed';
   if (step.status === 'skipped') return '⏭ skipped';
@@ -361,6 +396,7 @@ const ROLLBACK_OUTCOMES: Record<string, string> = {
   executed: '✅ run by operator',
   skipped: '⏭ skipped',
   aborted: '⛔ not run (rollback aborted)',
+  rejected: '❌ approval rejected — run stopped',
 };
 
 /**
@@ -382,6 +418,8 @@ function renderRollback(
   rb: RollbackRecord,
   redact: Redact,
   stepNum: string,
+  href: Redact,
+  embedImage?: EmbedImage,
 ): string[] {
   const lines: string[] = [];
   const title = ROLLBACK_TITLES[rb.context ?? ''];
@@ -391,6 +429,11 @@ function renderRollback(
   lines.push(`**Triggered by**: ${rb.triggeredBy}`);
   lines.push('');
   for (const cmd of rb.commands) {
+    // Walked by the step loop (one record per entry, with a label).
+    if (cmd.label !== undefined) {
+      lines.push(...renderRollbackEntry(cmd, redact, href, embedImage));
+      continue;
+    }
     if (cmd.displayed) {
       const outcome = ROLLBACK_OUTCOMES[cmd.outcome ?? ''] ?? '⚠️ not run';
       const notes = [
@@ -433,6 +476,73 @@ function renderRollback(
   return lines;
 }
 
+/**
+ * One entry of a rollback walked by the step loop: its outcome line (as
+ * before), then what a step would show under it — approval, verify,
+ * confirmation, notes, evidence, the output of a command samaritan sent.
+ * A grouping entry (with sub-steps) is a heading line only.
+ */
+function renderRollbackEntry(
+  cmd: RollbackCommandRecord,
+  redact: Redact,
+  href: Redact,
+  embedImage?: EmbedImage,
+): string[] {
+  const title = [cmd.label, cmd.name].filter(Boolean).join(' ');
+  if (cmd.section) return [`- ▸ ${title}`];
+  const outcome =
+    cmd.outcome === 'executed' && cmd.approval?.approved
+      ? '✅ approved'
+      : (ROLLBACK_OUTCOMES[cmd.outcome ?? ''] ?? '⚠️ not run');
+  const flags = [
+    ...(cmd.sent ? ['sent from samaritan'] : []),
+    ...(cmd.pasted ? ['pasted into pane'] : []),
+    ...(cmd.enterSent ? [ENTER_SENT_NOTE] : []),
+    ...(cmd.verified === undefined
+      ? []
+      : [cmd.verified ? 'verify ✅' : 'verify ❌']),
+  ];
+  const body = !cmd.command
+    ? ''
+    : cmd.instruction
+      ? ` — ${redact(cmd.command)}`
+      : ` — \`${redact(cmd.command)}\``;
+  const lines = [
+    `- ${outcome}: ${title}${body}${flags.length ? ` (${flags.join(', ')})` : ''}`,
+  ];
+  // Details nest under the entry's bullet.
+  // Every line, also inside a multi-line body: a fence only nests when its
+  // content is indented with it.
+  const nest = (block: string[]) => {
+    for (const line of block.flatMap((l) => l.split('\n')))
+      lines.push(line ? `  ${line}` : '');
+  };
+  if (cmd.approval) {
+    const a = cmd.approval;
+    lines.push(
+      `  - Approval: ${a.approved ? '✅ approved' : '❌ rejected'} by ${a.approver} at ${formatTs(a.timestamp)}${a.rationale ? ` — ${a.rationale}` : ''}`,
+    );
+  }
+  if (cmd.verification) nest(renderVerificationOf(cmd.verification, redact));
+  if (cmd.confirmation) {
+    lines.push(...renderConfirmation(cmd.confirmation, redact, '  '));
+  }
+  for (const note of cmd.notes ?? [])
+    lines.push(`  - Note: ${note.replace(/\n/g, '\n    ')}`);
+  for (const evidence of cmd.evidence ?? []) {
+    lines.push('');
+    nest(renderEvidenceBlock(evidence, redact, href, embedImage));
+  }
+  if (cmd.sent && cmd.output) {
+    const output = redact(cleanTerminalOutput(cmd.output)).trim();
+    const fence = codeFence(output);
+    lines.push('', `  ${fence}`);
+    for (const line of output.split('\n')) lines.push(`  ${line}`);
+    lines.push(`  ${fence}`);
+  }
+  return lines;
+}
+
 function rollbackStatusLabel(status: string): string {
   if (status === 'completed' || status === 'success') return `✅ ${status}`;
   if (status === 'partial') return '⚠️ partial';
@@ -463,7 +573,9 @@ function renderStep(
   // report makes the stop point obvious instead of looking like a clean step.
   const abortedSuffix =
     step.index === marks.abortedIndex && !rolledBackSuffix
-      ? ' 🛑 (aborted here — in progress)'
+      ? marks.stoppedByRejection
+        ? ' ⛔ (approval rejected — the run stopped here)'
+        : ' 🛑 (aborted here — in progress)'
       : '';
   lines.push(
     `## Step ${stepNum}: ${step.name}${skippedSuffix}${overriddenSuffix}${rolledBackSuffix}${abortedSuffix}`,
@@ -548,7 +660,13 @@ function renderStep(
  * why. An overridden failure reads `⚠️ OVERRIDDEN`, never a bare `❌ FAIL`.
  */
 function renderVerification(step: StepRecord, redact: Redact): string[] {
-  const v = step.verification;
+  return renderVerificationOf(step.verification, redact);
+}
+
+function renderVerificationOf(
+  v: StepVerification | undefined,
+  redact: Redact,
+): string[] {
   if (!v || (v.checks.length === 0 && !v.override)) return [];
   const lines: string[] = [''];
   const state = v.pass ? '✅ PASS' : v.override ? '⚠️ OVERRIDDEN' : '❌ FAIL';

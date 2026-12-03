@@ -789,8 +789,16 @@ export class OperationExecutor {
           result.status = 'completed';
       }
 
-      // Handle evidence collection
-      if (step.evidence?.required && stepState.evidenceCollector) {
+      // Handle evidence collection. A step the operator completed in the
+      // interactive loop (`userInput`) passed THAT loop's evidence gate
+      // (`needsEvidenceGate`, off with --no-require-evidence); its evidence
+      // is stored on the session, never in this collector, which would
+      // otherwise leave the step `waiting` and the run `paused`.
+      if (
+        step.evidence?.required &&
+        stepState.evidenceCollector &&
+        userInput === undefined
+      ) {
         this.emitEvent({
           type: 'evidence_required',
           timestamp: new Date(),

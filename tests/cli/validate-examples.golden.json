@@ -119,6 +119,10 @@
     "valid": true,
     "errors": 0
   },
+  "examples/rollback-with-gates.yaml": {
+    "valid": true,
+    "errors": 0
+  },
   "examples/rollback-with-substeps.yaml": {
     "valid": true,
     "errors": 0

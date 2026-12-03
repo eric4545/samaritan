@@ -117,7 +117,9 @@ export function interruptedStepRecap(
   let from = -1;
   for (let k = events.length - 1; k >= 0; k--) {
     const e = events[k];
-    if (e.step !== index) continue;
+    // A rollback's entries carry the step that triggered it as `step`:
+    // their start / end is not the step's.
+    if (e.step !== index || e.context) continue;
     if (STEP_END.has(e.type)) break;
     if (e.type === 'step_start') from = k;
   }
@@ -133,7 +135,7 @@ export function interruptedStepRecap(
 
   let current: number | undefined = index;
   for (const e of events.slice(from + 1)) {
-    if (e.type === 'step_start' || e.type === 'step_skip') {
+    if ((e.type === 'step_start' || e.type === 'step_skip') && !e.context) {
       current = e.step as number;
       continue;
     }

@@ -10,7 +10,7 @@ import { createGenerationMetadata } from '../../lib/git-metadata';
 import { buildEffectiveRollback } from '../../lib/global-rollback';
 import { indexToLetters } from '../../lib/letter-sequence';
 import { groupByPhase } from '../../lib/phase-grouping';
-import { hasRollbackContent } from '../../lib/rollback';
+import { hasRollbackContent, rollbackAppliesToEnv } from '../../lib/rollback';
 import { withInheritedSessions } from '../../lib/session-inheritance';
 import {
   mergeStepVariant,
@@ -1733,10 +1733,17 @@ ${filteredOperation.rollback.conditions?.length ? `*Conditions*: ${filteredOpera
 || Step || ${filteredOperation.environments.map((e: any) => `${e.name} ||`).join(' ')}
 `;
 
-    const buildRollbackCells = (rollbackStep: any): string[] => {
+    const buildRollbackCells = (authoredStep: any): string[] => {
       const rollbackCells: string[] = [];
 
       filteredOperation.environments.forEach((env: any) => {
+        // `when:` at every level: an entry for other environments has
+        // nothing in this environment's cell.
+        const rollbackStep = authoredStep;
+        if (!rollbackAppliesToEnv(rollbackStep, env.name)) {
+          rollbackCells.push('-');
+          return;
+        }
         let cellContent = '';
 
         // Get rollback options (defaults)
@@ -1956,7 +1963,12 @@ function renderInlineRollback(
   // Build one rollback step's cell content for an env, recursing into nested
   // sub_steps (rendered inline within the same cell). `bare` skips the fallback
   // dash so empty sub-steps are omitted.
-  const buildCell = (rb: any, env: any, bare = false): string => {
+  const buildCell = (authored: any, env: any, bare = false): string => {
+    // `when:` at every level: an entry for other environments has nothing in
+    // this environment's cell (a nested one is skipped by the recursion,
+    // keeping its siblings' numbers).
+    const rb = authored;
+    if (!rollbackAppliesToEnv(rb, env.name)) return bare ? '' : '-';
     let cellContent = '';
 
     const substituteVars = rb?.options?.substitute_vars ?? true;

@@ -100,26 +100,49 @@ export interface StepRecord {
   failedReason?: string;
 }
 
+/**
+ * One entry of a rollback. A rollback is walked by the same step loop as the
+ * run's steps, so an entry records what a step does (verify, approval,
+ * evidence, notes). Logs written before that have only the command fields.
+ */
 export interface RollbackCommandRecord {
   session: string;
   command: string;
   output?: string;
   /** Rollback entry name (e.g. `↩ Rollback for "Deploy"`). */
   name?: string;
+  /** The entry's number in the rollback (`2`, `1.1`), as the run showed it. */
+  label?: string;
+  /** Its position in the rollback's flat list (events carry it as `index`). */
+  index?: number;
+  /** A grouping entry (it has sub-steps): a heading, not work. */
+  section?: boolean;
   /** `confirm:` gate asserted for this rollback entry (who, with what result). */
   confirmation?: StepConfirmation;
   /** Shown to the operator (operator-driven) rather than sent by samaritan. */
   displayed?: boolean;
+  /** Sent to its tmux pane by samaritan (↵ send, spawned session). */
+  sent?: boolean;
   /** An instruction-only entry (no command). */
   instruction?: boolean;
   /** Pasted into the attached pane with `[p]` (never with Enter). */
   pasted?: boolean;
   /** Enter pressed in the pane by samaritan (`[y]`, after a guarded `[p]`). */
   enterSent?: boolean;
-  /** The operator's answer: ran it (`executed`), `skipped`, or `aborted`. */
-  outcome?: 'executed' | 'skipped' | 'aborted';
+  /**
+   * The operator's answer: ran it (`executed`), `skipped`, `aborted` (the
+   * rollback stopped here), or `rejected` (its approval was rejected: the
+   * run stopped).
+   */
+  outcome?: 'executed' | 'skipped' | 'aborted' | 'rejected';
   /** Result of `[v]` against this entry's `expect`, when verified. */
   verified?: boolean;
+  /** The latest verify's checklist, as a step records it. */
+  verification?: StepVerification;
+  /** A `type: approval` entry's decision. */
+  approval?: StepApproval;
+  notes?: string[];
+  evidence?: StepEvidenceRef[];
 }
 
 export interface RollbackRecord {

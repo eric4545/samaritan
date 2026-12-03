@@ -75,6 +75,11 @@ them:
 3. **Renderers** — see `.claude/rules/manuals.md` (iterate all entries, route
    through the one shared per-format helper).
 
+**Run-time parity is structural too:** the run walks a rollback's entries
+with the SAME step loop as steps (`walkSteps`, see `.claude/rules/run-loop.md`),
+so a field that works on a step works on a rollback entry without new code.
+Never add a rollback-only execution path.
+
 **`foreach`/`matrix` and `uses`/`with` on rollback steps expand at PARSE TIME**,
 exactly like a normal step, via `expandForeachItem()` + `expandRollbackForeach()`
 and `resolveRollbackReferences()`. The uses-loading core (circular guard,

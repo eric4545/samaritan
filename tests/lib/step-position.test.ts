@@ -246,3 +246,18 @@ describe('renderStepPickerRows — ids', () => {
     ]);
   });
 });
+
+describe('a rollback walked as steps', () => {
+  it('describeStepPosition and stepRef name it a Rollback', () => {
+    const position = describeStepPosition(STEPS, 2, 'Rollback');
+    assert.strictEqual(position.heading, '[↩ Rollback 2.1 · 3/6]');
+    assert.strictEqual(position.parent, 'Rollback 2: deploy');
+    assert.strictEqual(position.next, 'Rollback 2.2: review-upload');
+    assert.strictEqual(stepRef(STEPS, 0, 'Rollback'), 'Rollback 1: prep');
+    // The default stays a Step.
+    assert.strictEqual(
+      describeStepPosition(STEPS, 2).heading,
+      '[Step 2.1 · 3/6]',
+    );
+  });
+});

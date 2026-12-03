@@ -26,6 +26,8 @@ import { groupByPhase } from '../lib/phase-grouping';
 import {
   filterRollbackStepsForEnvironment,
   hasRollbackContent,
+  rollbackAppliesToEnv,
+  scopeStepRollbacksToEnv,
 } from '../lib/rollback';
 import { withInheritedSessions } from '../lib/session-inheritance';
 import {
@@ -471,13 +473,18 @@ function rollbackEntryLabel(
  * operation-level (global) rollback rendering.
  */
 function renderRollbackCellMarkdown(
-  rb: RollbackStep,
+  authored: RollbackStep,
   env: Environment,
   resolveVariables: boolean,
   operationDir?: string,
   stepVariables?: Record<string, any>,
   includeSubsteps = false,
 ): string {
+  // `when:` at every level: an entry for other environments has nothing in
+  // this environment's cell (a nested one is skipped by the recursion below,
+  // keeping its siblings' numbers).
+  const rb = authored;
+  if (!rollbackAppliesToEnv(rb, env.name)) return '-';
   let cellContent = '';
 
   const substituteVars = rb.options?.substitute_vars ?? true;
@@ -2043,8 +2050,10 @@ export function generateSingleEnvManual(
     // operation-level plan, so a step-level rollback's own sub_steps render too.
     // Renders EVERY entry (foreach-expanded or hand-authored siblings); the
     // renderer puts each rollback step's own name in its heading.
+    // Only the entries whose `when:` includes this environment (nested ones
+    // are skipped by renderRollbackStepSingleEnv), as the run walks them.
     const inlineRollbacks = (effectiveStep.rollback ?? []).filter(
-      hasRollbackContent,
+      (rb) => hasRollbackContent(rb) && rollbackAppliesToEnv(rb, targetEnv),
     );
     if (aggregateRollbacks && inlineRollbacks.length > 0) {
       // Collapse the inline block to a jump-link into the bottom Rollback Plan.
@@ -2187,7 +2196,10 @@ export function generateSingleEnvManual(
       }
     }
 
+    // A sub-step for other environments is left out; the others keep their
+    // authored numbers (as sub-steps of a step do).
     rb.sub_steps?.forEach((sub, subIndex) => {
+      if (!rollbackAppliesToEnv(sub, targetEnv)) return;
       renderRollbackStepSingleEnv(
         sub,
         `${label}.${subIndex + 1}`,
@@ -2231,7 +2243,10 @@ export function generateSingleEnvManual(
   // Also filter explicit rollback.steps by targetEnv so when-gated entries in
   // the top-level plan do not leak into manuals for non-matching environments.
   const globalRollback = workingOperation.rollback;
-  const stepsForRollback = filterStepsForEnvironments(allSteps, [targetEnv]);
+  const stepsForRollback = scopeStepRollbacksToEnv(
+    filterStepsForEnvironments(allSteps, [targetEnv]),
+    targetEnv,
+  );
   const filteredGlobalRollback = globalRollback
     ? {
         ...globalRollback,

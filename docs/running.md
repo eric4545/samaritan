@@ -96,7 +96,7 @@ Each step heading uses the **same number as the single-environment manual** (`ge
 | `automatic` (tmux-backed, non-sidecar) | `▶  Send to tmux?` | `Enter`=send, `s`=skip, `r`=rollback, `g`=global rollback, `q`=quit |
 | `automatic` (prompt-only, non-sidecar) | `▶  Execute?` | `Enter`=confirm, `s`=skip, `r`=rollback, `g`=global rollback, `q`=quit |
 | `manual` | `✋ Mark done` | Same compact bar: `Enter`/notes=confirm, `v`=verify, `p`/`y`/`t` (sidecar), `s`=skip, `r`=rollback, `?`=more (`n`=note, `e`=evidence, `b`=back, `j`=jump, `g`=global rollback, `q`/`abort`=quit) |
-| `approval` | `⚡ approve/reject` | `approve`, `reject`, `r`=rollback, `g`=global rollback, `skip` |
+| `approval` | `approve↵ · reject↵ (stops the run)` | `approve`+`Enter`, `reject`+`Enter`, `e`=evidence, `n`=note, `r`+`Enter`=rollback, `g`+`Enter`=global rollback, `s`=skip (only with `approval.allow_skip: true`), `q`=quit. See [Approval steps](#approval-steps) |
 
 **The step bar is compact.** It shows the keys of the usual flow (`[!]` → `↵`, or `[p]` → `[y]` → `↵` to look before it runs, and `[v]`), plus `[s]`, `[r]` and `[?] more`. `[t]` is shown while no pane is attached, and `[e]` while a step's required evidence is missing. The first time the bar offers `[p]` with a pane attached, one line spells the flow out: `ℹ️  Flow: p pastes the command into the pane → y runs it (verify follows) → ↵ marks the step done. ? lists more keys.` `?` prints the rest once (copy, note, evidence, back, jump, global rollback, abort…). **Every key works whether it is shown or not**, so `n`, `e`, `b` and `j` need no `?` first.
 
@@ -110,6 +110,28 @@ Two guards keep a stray Enter from completing a step on a TTY:
 
 - **Keys typed after an action key in one burst are discarded.** Typing `v⏎` quickly runs `[v]` only; the Enter does not mark the step done.
 - **A second `↵` within 400 ms of one that was acted on, with no other key in between, is ignored**, with `↩ Enter ignored: pressed twice within 400 ms`. A double press on the step you just finished never completes the step that opened next. Press `↵` again to confirm.
+
+## Approval steps
+
+A `type: approval` step is a gate, and a gate that cannot tell never passes:
+
+- **`approve`** (type the word, then Enter) completes the step and the run
+  goes on. With `evidence: { required: true }` it waits for `[e]` first.
+- **`reject`** stops the run. Nothing after the step runs. The report says
+  `Stopped at Step N: … — approval rejected`, the step's outcome is
+  `⛔ rejected — run stopped`, and the session is saved: `samaritan resume`
+  asks for the approval again.
+- **`s` skip** works only on a step that allows it, `approval: { allow_skip:
+  true }`; the report shows it skipped, never approved. Without it, `s` is
+  refused.
+- **Anything else** (a bare Enter, a typo) is not a decision: the bar asks
+  again.
+- **`r` / `g`** (then Enter) roll back and come back to the same approval:
+  it is still undecided, so the run does not move past it. `r` needs Enter
+  here so that `reject` can be typed.
+
+A `type: approval` entry in a rollback is the same gate: `approve`
+continues the rollback; `reject` stops the run.
 
 Before each step, samaritan prints `Expected: <criteria>` up front (e.g. `Expected: contains: Running, does not contain: CrashLoopBackOff`) so you know what `[v]` will check before you run anything.
 

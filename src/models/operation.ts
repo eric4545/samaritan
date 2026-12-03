@@ -91,7 +91,12 @@ export interface RetryConfig {
 }
 
 export interface ApprovalConfig {
-  required: boolean;
+  required?: boolean;
+  /**
+   * `type: approval` only: `s` may skip the approval. Default false — an
+   * approval is approved or rejected (reject stops the run).
+   */
+  allow_skip?: boolean;
   approvers?: string[];
   jira?: {
     project: string;
