@@ -397,6 +397,34 @@ describe('family C and style: cases that must not fire', () => {
       }),
     ]);
   });
+  it('style/terminology: agreed term, inflections, code, command, expect', () => {
+    silent(
+      'style/terminology',
+      [
+        s('git revert --no-edit HEAD', {
+          name: 'Run the rollback',
+          description: 'The change was reverted before; `revert` is git only.',
+          instruction:
+            'Paste:\n```\ngit revert HEAD\n```\nThen run the rollback.',
+          expect: { contains: 'revert' },
+        }),
+      ],
+      {},
+      { glossary: { revert: 'rollback' } },
+    );
+    assert.ok(
+      fired(
+        'style/terminology',
+        lint(
+          [s('x', { name: 'Revert it' })],
+          {},
+          {
+            glossary: { revert: 'rollback' },
+          },
+        ),
+      ),
+    );
+  });
 });
 
 describe('compat/unused-field: only fields nothing reads', () => {
