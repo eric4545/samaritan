@@ -172,8 +172,8 @@ whatever the same YAML does on a step, it does on a rollback entry.
 - **Gates.** `type: approval`, `evidence: { required: true }`, `confirm:`,
   `expect` with `[v]` (and `[y]`'s guarded Enter + verify), the stray-Enter
   and un-run-paste guards: all apply, with the same keys as a step.
-- **`script:`** entries are shown with the script's content and `bash
-  <path>` to paste or copy, like a script step.
+- **`script:`** entries are shown with the script's content and
+  `bash <path>` to paste or copy, like a script step.
 - **Keys.** The step bar's keys (`↵ p y ! v e n x c t b j s ?`), minus
   rollback: an entry has no `[r]`/`[g]`. `q` (or `a`) aborts the rest of the
   rollback and returns to the run.

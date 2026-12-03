@@ -45,7 +45,11 @@ then hangs forever. Integration tests for these flows should stick to
 single-prompt interactions (e.g. `'q\n'` or `'abort\n'`); **never** chain
 `'t\ntarget\n'`. For unavoidable multi-question flows use the sleep-delimited
 `bash -c` piping technique (`runSequenced` helper). See the `[x] remove evidence`
-tests in `tests/cli/run.test.ts`.
+tests in `tests/cli/run.test.ts`. A fixed lead `sleep` races the CLI's
+start-up on a slow runner (two answers land in one chunk, the second is
+lost: seen on CI). Prefer answering only when the CLI waits at a prompt —
+`runSequenced` in `tests/cli/approval-gate.test.ts` writes the next line once
+stdout ends with `> ` / `: ` and stays there 150 ms.
 
 `Ctrl+C`-saves tests spawn `node --import tsx` (so SIGINT hits our process, not a
 shim) and assert the session persists as `paused`.

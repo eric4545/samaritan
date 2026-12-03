@@ -1,5 +1,5 @@
 import assert from 'node:assert';
-import { spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import {
   mkdtempSync,
   readdirSync,
@@ -14,22 +14,51 @@ import { afterEach, beforeEach, describe, it } from 'node:test';
 const CLI = join(process.cwd(), 'node_modules/.bin/tsx');
 const INDEX = join(process.cwd(), 'src/cli/index.ts');
 
-function shQuote(value: string): string {
-  return `'${value.replace(/'/g, "'\\''")}'`;
-}
-
-/** One answer per prompt, a second apart (readline drops batched lines). */
-function runSequenced(args: string[], inputs: string[], home: string): string {
-  const piped = inputs
-    .map((line) => `printf ${shQuote(`${line}\\n`)}`)
-    .join('; sleep 1; ');
-  const cmd = `(sleep 1; ${piped}; sleep 1) | timeout 60 ${shQuote(CLI)} ${shQuote(INDEX)} ${args.map(shQuote).join(' ')}`;
-  const result = spawnSync('bash', ['-c', cmd], {
-    encoding: 'utf8',
-    timeout: 90_000,
-    env: { ...process.env, HOME: home, NO_COLOR: '1' },
+/**
+ * One answer per prompt, sent only once the CLI is waiting at it (its output
+ * ends at a `> ` / `: ` prompt and stays there for a moment). Piped readline
+ * drops lines that arrive in one chunk, and a fixed delay raced the CLI's
+ * start-up on a slow CI runner: two answers landed together and the second
+ * was lost. Resolves with everything the CLI printed.
+ */
+function runSequenced(
+  args: string[],
+  inputs: string[],
+  home: string,
+): Promise<string> {
+  return new Promise((resolve) => {
+    const child = spawn(CLI, [INDEX, ...args], {
+      env: { ...process.env, HOME: home, NO_COLOR: '1' },
+    });
+    let out = '';
+    let next = 0;
+    let settle: NodeJS.Timeout | undefined;
+    const answerWhenWaiting = () => {
+      clearTimeout(settle);
+      if (!/[>:] $/.test(out)) return;
+      settle = setTimeout(() => {
+        if (next < inputs.length) {
+          child.stdin.write(`${inputs[next]}\n`);
+          next += 1;
+        } else {
+          child.stdin.end();
+        }
+      }, 150);
+    };
+    child.stdout.on('data', (chunk) => {
+      out += chunk.toString();
+      answerWhenWaiting();
+    });
+    child.stderr.on('data', (chunk) => {
+      out += chunk.toString();
+    });
+    const kill = setTimeout(() => child.kill('SIGKILL'), 60_000);
+    child.on('close', () => {
+      clearTimeout(kill);
+      clearTimeout(settle);
+      resolve(out);
+    });
   });
-  return `${result.stdout}${result.stderr}`;
 }
 
 type Event = Record<string, any>;
@@ -133,10 +162,10 @@ describe('approval steps fail closed', () => {
     rmSync(home, { recursive: true, force: true });
   });
 
-  it('reject stops the run; resume asks again and approve continues', () => {
+  it('reject stops the run; resume asks again and approve continues', async () => {
     op = join(dir, 'approval.yaml');
     writeFileSync(op, APPROVAL_OP);
-    const out = runSequenced(
+    const out = await runSequenced(
       ['run', op, '--env', 'staging', '--mode', 'manual'],
       ['reject', 'window is closed'],
       home,
@@ -166,7 +195,7 @@ describe('approval steps fail closed', () => {
       /\| 1 \| Change window approval \| ⛔ rejected — run stopped \| ❌ rejected \|/,
     );
 
-    const resumed = runSequenced(
+    const resumed = await runSequenced(
       ['resume', first.id],
       ['approve', 'window open now', ''],
       home,
@@ -182,10 +211,10 @@ describe('approval steps fail closed', () => {
     );
   });
 
-  it('a bare Enter or a typo is not a decision: nothing moves', () => {
+  it('a bare Enter or a typo is not a decision: nothing moves', async () => {
     op = join(dir, 'approval.yaml');
     writeFileSync(op, APPROVAL_OP);
-    const out = runSequenced(
+    const out = await runSequenced(
       ['run', op, '--env', 'staging', '--mode', 'manual'],
       ['', 'aprove', 'q'],
       home,
@@ -197,10 +226,10 @@ describe('approval steps fail closed', () => {
     assert.ok(!events.some((e) => e.step === 1));
   });
 
-  it('s is refused unless approval.allow_skip; with it the report says skipped', () => {
+  it('s is refused unless approval.allow_skip; with it the report says skipped', async () => {
     op = join(dir, 'approval.yaml');
     writeFileSync(op, APPROVAL_OP);
-    const refused = runSequenced(
+    const refused = await runSequenced(
       ['run', op, '--env', 'staging', '--mode', 'manual'],
       ['s', 'q'],
       home,
@@ -211,7 +240,7 @@ describe('approval steps fail closed', () => {
     rmSync(join(dir, '.samaritan-runs'), { recursive: true, force: true });
     const skippable = join(dir, 'skippable.yaml');
     writeFileSync(skippable, SKIPPABLE_OP);
-    const out = runSequenced(
+    const out = await runSequenced(
       ['run', skippable, '--env', 'staging', '--mode', 'manual'],
       ['s', ''],
       home,
@@ -223,10 +252,10 @@ describe('approval steps fail closed', () => {
     assert.doesNotMatch(report, /QA sign-off\*\* — ✅ approved/);
   });
 
-  it('r on the approval bar comes back to the same approval', () => {
+  it('r on the approval bar comes back to the same approval', async () => {
     op = join(dir, 'approval.yaml');
     writeFileSync(op, APPROVAL_OP);
-    const out = runSequenced(
+    const out = await runSequenced(
       ['run', op, '--env', 'staging', '--mode', 'manual'],
       ['r', 'q'],
       home,
@@ -254,8 +283,8 @@ describe('a rollback entry is walked as a step', () => {
     rmSync(home, { recursive: true, force: true });
   });
 
-  it('labels, nested when, script, evidence gate and an approval that stops the run', () => {
-    const out = runSequenced(
+  it('labels, nested when, script, evidence gate and an approval that stops the run', async () => {
+    const out = await runSequenced(
       ['run', op, '--env', 'staging', '--mode', 'manual'],
       // Step 1: r. Entry 1.2: ↵. Entry 2 (evidence required): ↵ refused,
       // e + text + description, ↵. Entry 3 (approval): reject + rationale.
@@ -342,8 +371,8 @@ describe('a rollback entry is walked as a step', () => {
     );
   });
 
-  it('r and g are refused on an entry; q aborts only the rollback', () => {
-    const out = runSequenced(
+  it('r and g are refused on an entry; q aborts only the rollback', async () => {
+    const out = await runSequenced(
       ['run', op, '--env', 'staging', '--mode', 'manual'],
       // Step 1: r. Entry 1.2: r (refused), q (abort rollback). Step 2: ↵.
       ['r', 'r', 'q', ''],
