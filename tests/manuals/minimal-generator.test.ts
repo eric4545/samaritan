@@ -199,4 +199,82 @@ steps:
     );
     assert.ok(!md.includes('production only'));
   });
+
+  describe('code blocks in description and instruction', () => {
+    const yaml = `
+name: t
+environments: [{ name: staging, description: s, variables: { NS: web-staging } }]
+steps:
+  - name: Desc starts with fence
+    description: |
+      \`\`\`bash
+      kubectl get pods
+      \`\`\`
+    command: echo a
+  - name: Desc text then fence
+    description: |
+      Check the pods first:
+      \`\`\`bash
+      kubectl get pods -n \${NS}
+      \`\`\`
+      Look for Running.
+    command: echo b
+  - name: Instruction with fence
+    instruction: |
+      Run this on the bastion:
+      \`\`\`bash
+      kubectl rollout restart deployment/web-server -n \${NS}
+      \`\`\`
+      Then wait 2 minutes.
+  - name: Rollback instruction with fence
+    command: echo c
+    rollback:
+      - instruction: |
+          Undo:
+          ~~~sh
+          kubectl rollout undo deployment/web-server -n \${NS}
+          ~~~
+`;
+
+    it('never writes a fence marker anywhere', async () => {
+      const md = generateMinimalManual(await parseYaml(yaml), 'staging');
+      assert.ok(!md.includes('```'), md);
+      assert.ok(!md.includes('~~~'), md);
+    });
+
+    it('a description that is only a code block falls back to the name; its code is kept', async () => {
+      const md = generateMinimalManual(await parseYaml(yaml), 'staging');
+      assert.ok(
+        md.includes('# Desc starts with fence\nkubectl get pods\necho a\n'),
+        md,
+      );
+    });
+
+    it('heading is the first prose line; code in the description is kept as raw lines', async () => {
+      const md = generateMinimalManual(await parseYaml(yaml), 'staging');
+      assert.ok(
+        md.includes(
+          '# Check the pods first:\nkubectl get pods -n web-staging\necho b\n',
+        ),
+        md,
+      );
+      assert.ok(!md.includes('Look for Running.'), 'later prose is dropped');
+    });
+
+    it('instruction code blocks lose their fences, keep their lines (step and rollback)', async () => {
+      const md = generateMinimalManual(await parseYaml(yaml), 'staging');
+      assert.ok(
+        md.includes(
+          'Run this on the bastion:\nkubectl rollout restart deployment/web-server -n web-staging\nThen wait 2 minutes.',
+        ),
+        md,
+      );
+      assert.ok(
+        md.includes(
+          '### rollback\nUndo:\nkubectl rollout undo deployment/web-server -n web-staging',
+        ),
+        md,
+      );
+    });
+  });
 });

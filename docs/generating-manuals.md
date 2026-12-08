@@ -257,8 +257,9 @@ kubectl rollout status deployment/web-server -n web-staging --timeout=300s
 
 | Part of a step | Renders as |
 |---|---|
-| Heading | `#` + the first line of the description, or the name. Sub-steps use `##` |
-| `command` / `instruction` | The raw lines. Variables are always resolved (`substitute_vars: false` keeps them literal) |
+| Heading | `#` + the first line of the description outside a code block, or the name. Sub-steps use `##` |
+| Code block in the description | Its lines, raw, under the heading. Other description prose is left out |
+| `command` / `instruction` | The raw lines, with ```` ``` ```` / `~~~` fence lines removed. Variables are always resolved (`substitute_vars: false` keeps them literal) |
 | `script` | One line: `bash <path>` |
 | `expect` | One `### expect <check>` line per check |
 | `confirm` | `### confirm <question>` |

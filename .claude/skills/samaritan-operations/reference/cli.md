@@ -161,9 +161,10 @@ directory or example ships with this repo today.
 - `--resolve-vars` — substitute `${VAR}` against the selected env's variables at
   generation time.
 - `--minimal` — a third Markdown layout (`src/manuals/minimal-generator.ts`):
-  one environment, a one-line `#` heading per step (first line of the
-  description, else the name; sub-steps `##`), the raw command lines with
-  variables always resolved, one `### expect <check>` line per check,
+  one environment, a one-line `#` heading per step (first description line
+  outside a code block, else the name; sub-steps `##`; a description's code
+  block lines follow raw), the raw instruction/command lines with fence lines
+  removed and variables always resolved, one `### expect <check>` line per check,
   `### confirm`, `### rollback` + raw rollback commands, a final `# rollback`
   for explicit `rollback.steps`. A `script:` step is the line `bash <path>`.
   No fences, tables, front matter, step numbers, PIC or evidence. Needs

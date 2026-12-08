@@ -48,9 +48,12 @@ export function generateMinimalManual(
     const resolveContent = resolveWith(s.variables, substitute);
     const lines: string[] = [];
 
-    lines.push(
-      `${depth === 0 ? '#' : '##'} ${oneLine(resolveText(s.description || s.name))}`,
-    );
+    // The heading is the description's first prose line; a code block in the
+    // description is content, so its lines follow the heading raw.
+    const desc = splitDescription(resolveText(s.description ?? ''));
+    const heading = desc.heading || oneLine(resolveText(s.name));
+    lines.push(`${depth === 0 ? '#' : '##'} ${heading}`);
+    lines.push(...desc.code);
     pushBody(lines, s, resolveContent);
 
     if (s.expect != null) {
@@ -118,31 +121,50 @@ function pushBody(
   resolve: (text: string) => string,
 ): void {
   if (s.instruction) lines.push(...rawLines(resolve(s.instruction)));
-  if (s.command) lines.push(...rawLines(stripFence(resolve(s.command))));
+  if (s.command) lines.push(...rawLines(resolve(s.command)));
   // One runnable line: inlining the file would turn its `# comments` into
   // headings.
   if (s.script) lines.push(`bash ${s.script}`);
 }
 
-/** Trimmed lines with no leading/trailing blank lines. */
+/** A Markdown fence marker line: ```lang, ``` or ~~~. */
+const FENCE = /^\s*(```|~~~)/;
+
+/**
+ * The lines of an instruction or command, raw: fence marker lines dropped
+ * (the code inside them kept) and no leading or trailing blank lines.
+ */
 function rawLines(text: string): string[] {
-  return text
-    .replace(/^\s*\n/, '')
-    .trimEnd()
-    .split('\n');
+  return trimBlankLines(text.split('\n').filter((l) => !FENCE.test(l)));
 }
 
-/** Drop an authored ```lang … ``` fence around a command. */
-function stripFence(text: string): string {
-  const lines = text.trim().split('\n');
-  if (
-    lines.length >= 2 &&
-    /^```/.test(lines[0]) &&
-    /^```\s*$/.test(lines[lines.length - 1])
-  ) {
-    return lines.slice(1, -1).join('\n');
+function trimBlankLines(lines: string[]): string[] {
+  let start = 0;
+  let end = lines.length;
+  while (start < end && lines[start].trim() === '') start++;
+  while (end > start && lines[end - 1].trim() === '') end--;
+  return lines.slice(start, end).map((l) => l.trimEnd());
+}
+
+/**
+ * Split a description into its heading (the first non-empty line outside any
+ * code block) and the lines of its code blocks. Other prose is dropped: the
+ * heading stays one line.
+ */
+function splitDescription(text: string): { heading: string; code: string[] } {
+  let inFence = false;
+  let heading = '';
+  const code: string[] = [];
+  for (const line of text.split('\n')) {
+    if (FENCE.test(line)) {
+      inFence = !inFence;
+    } else if (inFence) {
+      code.push(line);
+    } else if (!heading && line.trim()) {
+      heading = line.trim();
+    }
   }
-  return text;
+  return { heading, code: trimBlankLines(code) };
 }
 
 /** First non-empty line, trimmed: headings and expect lines stay one line. */
