@@ -156,9 +156,19 @@ directory or example ships with this repo today.
 ### generate manual / confluence
 - `--env <name>` — single-environment heading format. Omitting it produces the
   multi-environment table format. These are two distinct rendering paths.
-- `--output <path>` — write to file (defaults to stdout for Markdown).
+- `--output <path>` — write to file (default:
+  `manuals/<file>[-<env>]-manual.md`).
 - `--resolve-vars` — substitute `${VAR}` against the selected env's variables at
   generation time.
+- `--minimal` — a third Markdown layout (`src/manuals/minimal-generator.ts`):
+  one environment, a one-line `#` heading per step (first line of the
+  description, else the name; sub-steps `##`), the raw command lines with
+  variables always resolved, one `### expect <check>` line per check,
+  `### confirm`, `### rollback` + raw rollback commands, a final `# rollback`
+  for explicit `rollback.steps`. A `script:` step is the line `bash <path>`.
+  No fences, tables, front matter, step numbers, PIC or evidence. Needs
+  `--env` or `--all-envs` unless the file has one environment; refused with
+  `-f` other than markdown, `--gantt` or `--run`.
 
 ### generate postmortem / postmortem from-run
 - `generate postmortem <file>` renders a **postmortem / incident report (RCA)** —

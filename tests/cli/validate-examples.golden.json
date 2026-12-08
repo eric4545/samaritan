@@ -79,6 +79,10 @@
     "valid": true,
     "errors": 0
   },
+  "examples/minimal-manual.yaml": {
+    "valid": true,
+    "errors": 0
+  },
   "examples/mock-run-expect.yaml": {
     "valid": true,
     "errors": 0

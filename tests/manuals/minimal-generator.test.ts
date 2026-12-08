@@ -1,0 +1,202 @@
+import assert from 'node:assert';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { after, describe, it } from 'node:test';
+import { generateMinimalManual } from '../../src/manuals/minimal-generator';
+import { parseOperation } from '../../src/operations/parser';
+
+const dir = mkdtempSync(join(tmpdir(), 'sam-minimal-'));
+after(() => rmSync(dir, { recursive: true, force: true }));
+
+async function parseYaml(yaml: string) {
+  const file = join(dir, `op-${Math.random().toString(36).slice(2)}.yaml`);
+  writeFileSync(file, `version: 1.0.0\n${yaml}`);
+  return parseOperation(file);
+}
+
+describe('generate manual --minimal (generateMinimalManual)', () => {
+  it('renders the example exactly: heading, raw command, expect, rollback', async () => {
+    const op = await parseOperation('examples/minimal-manual.yaml');
+    assert.strictEqual(
+      generateMinimalManual(op, 'staging'),
+      [
+        '# Confirm the pods are running before the restart.',
+        'kubectl get pods -n web-staging -l app=web-server',
+        '### expect contains: Running',
+        '',
+        '# Restart deployment',
+        'kubectl rollout restart deployment/web-server -n web-staging',
+        '### rollback',
+        'kubectl rollout undo deployment/web-server -n web-staging',
+        '',
+        '# Verify the restart',
+        '',
+        '## Wait for the rollout',
+        'kubectl rollout status deployment/web-server -n web-staging --timeout=300s',
+        '### expect contains: successfully rolled out',
+        '',
+        '## Check ready replicas',
+        "kubectl get deployment web-server -n web-staging -o jsonpath='{.status.readyReplicas}'",
+        '### expect equals 2',
+        '',
+      ].join('\n'),
+    );
+  });
+
+  it('has no code fences, tables, front matter, labels or step numbers', async () => {
+    const op = await parseOperation('examples/deployment.yaml');
+    const md = generateMinimalManual(op, 'production');
+    for (const banned of [
+      '```',
+      '| ---',
+      '---\n',
+      '**',
+      'Step 1',
+      '- [ ]',
+      '🔄',
+    ]) {
+      assert.ok(!md.includes(banned), `output contains ${banned}`);
+    }
+  });
+
+  it('keeps only the selected environment: `when:` steps for others drop out', async () => {
+    const op = await parseOperation('examples/minimal-manual.yaml');
+    assert.ok(
+      !generateMinimalManual(op, 'staging').includes('Announce'),
+      'production-only step hidden in staging',
+    );
+    assert.ok(
+      generateMinimalManual(op, 'production').includes(
+        '# Announce in the production channel\nPost "web-server restarted" in the release channel.',
+      ),
+      'production-only step and its instruction shown in production',
+    );
+  });
+
+  it('heading is the first line of the description, else the name', async () => {
+    const op = await parseYaml(`
+name: t
+environments: [{ name: staging, description: s }]
+steps:
+  - name: Named only
+    command: echo a
+  - name: Has description
+    description: |
+      First line wins.
+      Second line is dropped.
+    command: echo b
+`);
+    const md = generateMinimalManual(op, 'staging');
+    assert.ok(md.includes('# Named only\necho a'));
+    assert.ok(md.includes('# First line wins.\necho b'));
+    assert.ok(!md.includes('Second line'));
+  });
+
+  it('multi-line commands stay raw lines; an authored fence is stripped', async () => {
+    const op = await parseYaml(`
+name: t
+environments: [{ name: staging, description: s }]
+steps:
+  - name: Multi
+    command: |
+      kubectl get pods \\
+        -n web
+  - name: Fenced
+    command: |
+      \`\`\`bash
+      echo fenced
+      \`\`\`
+`);
+    const md = generateMinimalManual(op, 'staging');
+    assert.ok(md.includes('# Multi\nkubectl get pods \\\n  -n web\n'));
+    assert.ok(md.includes('# Fenced\necho fenced'));
+    assert.ok(!md.includes('```'));
+  });
+
+  it('one `### expect` line per check; multi-line checks stay one line', async () => {
+    const op = await parseYaml(`
+name: t
+environments: [{ name: staging, description: s }]
+steps:
+  - name: Array expect
+    command: curl -s https://example.com/health
+    expect:
+      - contains: ok
+      - not_contains: error
+`);
+    const md = generateMinimalManual(op, 'staging');
+    assert.ok(
+      md.includes(
+        '### expect contains: ok\n### expect does not contain: error',
+      ),
+      md,
+    );
+  });
+
+  it('a script step is one runnable line, not the inlined file', async () => {
+    const op = await parseOperation('examples/deployment-with-scripts.yaml');
+    const md = generateMinimalManual(op, 'staging');
+    assert.ok(md.includes('bash ./scripts/deploy.sh'), md);
+    assert.ok(!md.includes('#!/bin/bash'));
+  });
+
+  it('honours substitute_vars: false and step variables', async () => {
+    const op = await parseYaml(`
+name: t
+environments: [{ name: staging, description: s, variables: { HOST: staging.example.com } }]
+steps:
+  - name: Resolved
+    variables: { PORT: 8080 }
+    command: curl http://\${HOST}:\${PORT}/
+  - name: Literal
+    options: { substitute_vars: false }
+    command: echo \${HOST}
+`);
+    const md = generateMinimalManual(op, 'staging');
+    assert.ok(md.includes('curl http://staging.example.com:8080/'), md);
+    assert.ok(md.includes('echo ${HOST}'), md);
+  });
+
+  it('operation-level rollback steps go under a final `# rollback`', async () => {
+    const op = await parseYaml(`
+name: t
+environments: [{ name: staging, description: s }, { name: production, description: p }]
+steps:
+  - name: Deploy
+    command: kubectl apply -f deploy.yaml
+rollback:
+  steps:
+    - command: kubectl rollout undo deployment/web-server
+    - command: echo production only
+      when: [production]
+`);
+    const md = generateMinimalManual(op, 'staging');
+    assert.ok(
+      md.endsWith('# rollback\nkubectl rollout undo deployment/web-server\n'),
+      md,
+    );
+  });
+
+  it('step-level rollback sub-steps and their `when:` are walked', async () => {
+    const op = await parseYaml(`
+name: t
+environments: [{ name: staging, description: s }, { name: production, description: p }]
+steps:
+  - name: Deploy
+    command: kubectl apply -f deploy.yaml
+    rollback:
+      - name: Undo
+        sub_steps:
+          - command: kubectl rollout undo deployment/web-server
+          - command: echo production only
+            when: [production]
+`);
+    const md = generateMinimalManual(op, 'staging');
+    assert.ok(
+      md.includes('### rollback\nkubectl rollout undo deployment/web-server'),
+      md,
+    );
+    assert.ok(!md.includes('production only'));
+  });
+});

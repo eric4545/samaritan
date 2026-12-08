@@ -26,6 +26,7 @@ import {
   generateManualWithMetadata,
   generateSingleEnvManual,
 } from '../../manuals/generator';
+import { generateMinimalManual } from '../../manuals/minimal-generator';
 import { generatePostmortemADFString } from '../../manuals/postmortem-adf-generator';
 import { generatePostmortemConfluence } from '../../manuals/postmortem-confluence';
 import { generatePostmortemMarkdown } from '../../manuals/postmortem-generator';
@@ -81,6 +82,7 @@ interface GenerateOptions {
   group?: string;
   allGroups?: boolean;
   timezone?: string;
+  minimal?: boolean;
 }
 
 // File extension per output format for --all-envs naming
@@ -112,6 +114,35 @@ ${step.instruction ? `**Instructions**: ${step.instruction}` : ''}
     out += renderRollbackDocStep(sub, `${label}.${subIndex + 1}`);
   });
   return out;
+}
+
+/**
+ * `--minimal` renders one environment as plain Markdown: it has no
+ * environment table, evidence or chart, so the flags that add those are
+ * refused rather than silently ignored. With a single environment (or none
+ * declared: the parser's `default`) `--env` is implied.
+ */
+function minimalOptions(
+  operation: any,
+  options: GenerateOptions,
+): GenerateOptions {
+  const format = options.format || 'markdown';
+  if (format !== 'markdown') {
+    throw new Error(
+      `--minimal is a Markdown layout; it cannot be combined with -f ${format}`,
+    );
+  }
+  if (options.gantt)
+    throw new Error('--minimal cannot be combined with --gantt');
+  if (options.run) throw new Error('--minimal cannot be combined with --run');
+  if (options.env) return options;
+  const environments = operation.environments ?? [];
+  if (environments.length === 1) {
+    return { ...options, env: environments[0].name };
+  }
+  throw new Error(
+    '--minimal renders one environment: pass --env <name> or --all-envs',
+  );
 }
 
 class DocumentationGenerator {
@@ -302,8 +333,10 @@ class DocumentationGenerator {
     operationFile: string,
     options: GenerateOptions,
   ): Promise<void> {
+    if (options.minimal) options = minimalOptions(operation, options);
     const targetEnv = getTargetEnvironment(options);
-    if (options.resolveVars) {
+    // --minimal always pastes as-is: variables resolve.
+    if (options.resolveVars || options.minimal) {
       operation = resolveOperationVariablesForManual(
         this.injectBuiltinVariables(operation),
         targetEnv,
@@ -451,7 +484,9 @@ class DocumentationGenerator {
 
     // When --env is specified, use the single-env heading-based format (issue #15)
     let manual: string;
-    if (targetEnv) {
+    if (options.minimal) {
+      manual = generateMinimalManual(operation, targetEnv);
+    } else if (targetEnv) {
       manual = generateSingleEnvManual(
         operation,
         targetEnv,
@@ -2457,6 +2492,10 @@ generateCommand
   .option(
     '--run <manifest>',
     'Path to a run manifest YAML to overlay run-specific evidence',
+  )
+  .option(
+    '--minimal',
+    'Plain Markdown for one environment (--env or --all-envs): a one-line heading per step, raw commands with variables resolved, "### expect" lines; no fences, tables or metadata',
   )
   .action(async (operation: string, options: GenerateOptions) => {
     try {

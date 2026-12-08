@@ -1,5 +1,5 @@
 import assert from 'node:assert';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import {
   existsSync,
   mkdtempSync,
@@ -423,6 +423,101 @@ describe('Generate Command', () => {
         existsSync(join(outDir, 'no-envs_default.md')),
         'default-env manual should exist',
       );
+    });
+  });
+
+  describe('Minimal Markdown (--minimal)', () => {
+    const dirs: string[] = [];
+    after(() => {
+      for (const d of dirs) rmSync(d, { recursive: true, force: true });
+    });
+    const makeDir = (): string => {
+      const d = mkdtempSync(join(tmpdir(), 'samaritan-minimal-'));
+      dirs.push(d);
+      return d;
+    };
+    const generate = (args: string[]) =>
+      spawnSync(
+        'npx',
+        ['tsx', 'src/cli/index.ts', 'generate', 'manual', ...args],
+        { cwd: process.cwd(), encoding: 'utf-8' },
+      );
+
+    it('writes plain Markdown for --env with variables resolved', () => {
+      const out = join(makeDir(), 'min.md');
+      const r = generate([
+        'examples/minimal-manual.yaml',
+        '--env',
+        'production',
+        '--minimal',
+        '-o',
+        out,
+      ]);
+      assert.strictEqual(r.status, 0, r.stderr);
+      const md = readFileSync(out, 'utf-8');
+      assert.ok(
+        md.startsWith(
+          '# Confirm the pods are running before the restart.\nkubectl get pods -n web-production -l app=web-server\n### expect contains: Running\n',
+        ),
+        md,
+      );
+      assert.ok(md.includes('### expect equals 5'), md);
+      assert.ok(!md.includes('```'), 'no code fences');
+      assert.ok(!md.startsWith('---'), 'no front matter');
+    });
+
+    it('writes one minimal file per environment with --all-envs', () => {
+      const outDir = makeDir();
+      const r = generate([
+        'examples/minimal-manual.yaml',
+        '--all-envs',
+        '--minimal',
+        '--output-dir',
+        outDir,
+      ]);
+      assert.strictEqual(r.status, 0, r.stderr);
+      const staging = readFileSync(
+        join(outDir, 'minimal-manual_staging.md'),
+        'utf-8',
+      );
+      const production = readFileSync(
+        join(outDir, 'minimal-manual_production.md'),
+        'utf-8',
+      );
+      assert.ok(staging.includes('-n web-staging'));
+      assert.ok(!staging.includes('Announce'));
+      assert.ok(production.includes('# Announce in the production channel'));
+    });
+
+    it('implies --env when the operation has a single environment', () => {
+      const dir = makeDir();
+      const opFile = join(dir, 'single.yaml');
+      writeFileSync(
+        opFile,
+        'name: Single\nversion: 1.0.0\nsteps:\n  - name: Say hi\n    command: echo hi\n',
+      );
+      const out = join(dir, 'single.md');
+      const r = generate([opFile, '--minimal', '-o', out]);
+      assert.strictEqual(r.status, 0, r.stderr);
+      assert.strictEqual(readFileSync(out, 'utf-8'), '# Say hi\necho hi\n');
+    });
+
+    it('refuses several environments without --env, and non-Markdown or --gantt', () => {
+      for (const [extra, message] of [
+        [[], '--minimal renders one environment'],
+        [['--env', 'staging', '-f', 'adf'], 'cannot be combined with -f adf'],
+        [['--env', 'staging', '--gantt'], 'cannot be combined with --gantt'],
+      ] as const) {
+        const r = generate([
+          'examples/minimal-manual.yaml',
+          '--minimal',
+          '-o',
+          join(makeDir(), 'x.md'),
+          ...extra,
+        ]);
+        assert.notStrictEqual(r.status, 0, `${extra.join(' ')} should fail`);
+        assert.ok(r.stderr.includes(message), r.stderr);
+      }
     });
   });
 });
