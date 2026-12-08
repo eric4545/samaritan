@@ -1,0 +1,50 @@
+name: Restart Web Server
+version: 1.0.0
+description: |
+  A short procedure written for `generate manual --minimal`: plain Markdown
+  for one environment, read raw or pasted into a terminal.
+
+    samaritan generate manual minimal-manual.yaml --env staging --minimal
+
+  Each step becomes a one-line `#` heading (its description, or its name),
+  the raw command with variables resolved, and one `### expect` line per
+  check. Sub-steps use `##`. Rollbacks follow `### rollback`.
+
+environments:
+  - name: staging
+    description: Staging cluster
+    variables:
+      NAMESPACE: web-staging
+      REPLICAS: 2
+  - name: production
+    description: Production cluster
+    variables:
+      NAMESPACE: web-production
+      REPLICAS: 5
+
+steps:
+  - name: Check current pods
+    description: Confirm the pods are running before the restart.
+    command: kubectl get pods -n ${NAMESPACE} -l app=web-server
+    expect:
+      contains: Running
+
+  - name: Restart deployment
+    command: kubectl rollout restart deployment/web-server -n ${NAMESPACE}
+    rollback:
+      - command: kubectl rollout undo deployment/web-server -n ${NAMESPACE}
+
+  - name: Verify the restart
+    sub_steps:
+      - name: Wait for the rollout
+        command: kubectl rollout status deployment/web-server -n ${NAMESPACE} --timeout=300s
+        expect:
+          contains: successfully rolled out
+      - name: Check ready replicas
+        command: kubectl get deployment web-server -n ${NAMESPACE} -o jsonpath='{.status.readyReplicas}'
+        expect:
+          equals: ${REPLICAS}
+
+  - name: Announce in the production channel
+    when: [production]
+    instruction: Post "web-server restarted" in the release channel.

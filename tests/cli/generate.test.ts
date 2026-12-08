@@ -1,5 +1,5 @@
 import assert from 'node:assert';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import {
   existsSync,
   mkdtempSync,
@@ -11,6 +11,10 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, describe, it } from 'node:test';
+import {
+  assertMinimalFlags,
+  minimalEnvironment,
+} from '../../src/cli/commands/generate';
 import { getFixturePath } from '../fixtures/fixtures';
 
 describe('Generate Command', () => {
@@ -423,6 +427,119 @@ describe('Generate Command', () => {
         existsSync(join(outDir, 'no-envs_default.md')),
         'default-env manual should exist',
       );
+    });
+  });
+
+  describe('Minimal Markdown (--minimal)', () => {
+    const dirs: string[] = [];
+    after(() => {
+      for (const d of dirs) rmSync(d, { recursive: true, force: true });
+    });
+    const makeDir = (): string => {
+      const d = mkdtempSync(join(tmpdir(), 'samaritan-minimal-'));
+      dirs.push(d);
+      return d;
+    };
+    const repo = process.cwd();
+    const example = join(repo, 'examples/minimal-manual.yaml');
+    const generate = (args: string[], cwd = repo) =>
+      spawnSync(
+        'npx',
+        ['tsx', join(repo, 'src/cli/index.ts'), 'generate', 'manual', ...args],
+        { cwd, encoding: 'utf-8' },
+      );
+
+    it('writes plain Markdown to its own default path, variables resolved', () => {
+      const dir = makeDir();
+      const r = generate([example, '--env', 'production', '--minimal'], dir);
+      assert.strictEqual(r.status, 0, r.stderr);
+      // Never the `--env` manual's path (manuals/<file>-<env>-manual.md).
+      const md = readFileSync(
+        join(dir, 'manuals/minimal-manual-production-minimal.md'),
+        'utf-8',
+      );
+      assert.ok(
+        md.startsWith(
+          '# Confirm the pods are running before the restart.\nkubectl get pods -n web-production -l app=web-server\n### expect contains: Running\n',
+        ),
+        md,
+      );
+      assert.ok(md.includes('### expect equals 5'), md);
+      assert.ok(!md.includes('```'), 'no code fences');
+      assert.ok(!md.startsWith('---'), 'no front matter');
+    });
+
+    it('writes one minimal file per environment with --all-envs', () => {
+      const outDir = makeDir();
+      const r = generate([
+        example,
+        '--all-envs',
+        '--minimal',
+        '--output-dir',
+        outDir,
+      ]);
+      assert.strictEqual(r.status, 0, r.stderr);
+      const staging = readFileSync(
+        join(outDir, 'minimal-manual_staging.md'),
+        'utf-8',
+      );
+      const production = readFileSync(
+        join(outDir, 'minimal-manual_production.md'),
+        'utf-8',
+      );
+      assert.ok(staging.includes('-n web-staging'));
+      assert.ok(!staging.includes('Announce'));
+      assert.ok(production.includes('# Announce in the production channel'));
+    });
+
+    it('a refusal exits non-zero with its reason on stderr', () => {
+      const r = generate([example, '--env', 'prodution', '--minimal']);
+      assert.notStrictEqual(r.status, 0);
+      assert.ok(
+        r.stderr.includes(
+          "Environment 'prodution' not found in operation. Available: staging, production",
+        ),
+        r.stderr,
+      );
+    });
+
+    describe('option checks (in process)', () => {
+      const op = (...names: string[]) => ({
+        environments: names.map((name) => ({ name })),
+      });
+
+      it('implies --env when the operation has a single environment', () => {
+        assert.strictEqual(minimalEnvironment(op('default'), {}), 'default');
+        assert.strictEqual(
+          minimalEnvironment(op('staging', 'production'), { env: 'staging' }),
+          'staging',
+        );
+      });
+
+      it('refuses an undeclared --env, or several environments without one', () => {
+        assert.throws(
+          () => minimalEnvironment(op('staging'), { env: 'prodution' }),
+          /Environment 'prodution' not found in operation\. Available: staging/,
+        );
+        assert.throws(
+          () => minimalEnvironment(op('staging', 'production'), {}),
+          /--minimal renders one environment: pass --env <name> or --all-envs/,
+        );
+      });
+
+      it('refuses non-Markdown formats, --gantt and --run', () => {
+        for (const [options, message] of [
+          [{ format: 'adf' }, 'cannot be combined with -f adf'],
+          [{ gantt: true }, 'cannot be combined with --gantt'],
+          [{ run: 'run.yaml' }, 'cannot be combined with --run'],
+        ] as const) {
+          assert.throws(
+            () => assertMinimalFlags(options),
+            (e: Error) => e.message.includes(message),
+          );
+        }
+        assert.doesNotThrow(() => assertMinimalFlags({ format: 'markdown' }));
+      });
     });
   });
 });

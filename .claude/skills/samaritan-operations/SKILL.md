@@ -25,6 +25,9 @@ samaritan lint path/to/op.yaml
 # Generate a Markdown manual (omit --env for the multi-env table format)
 samaritan generate manual path/to/op.yaml --env production --output manual.md
 
+# Plain cheat-sheet Markdown: one-line headings, raw commands, `### expect` lines
+samaritan generate manual path/to/op.yaml --env production --minimal
+
 # Generate Confluence markup or ADF — these are FORMATS of `generate manual`,
 # not a subcommand. A `generate confluence` subcommand does not exist.
 samaritan generate manual path/to/op.yaml -f confluence --output manual.confluence

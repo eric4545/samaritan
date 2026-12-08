@@ -606,16 +606,20 @@ function resolveSimpleJsonPath(obj: unknown, path: string): unknown {
 
 /**
  * Returns all active assertion fields as human-readable strings.
- * Used by generators to render bullet lists of checks.
+ * Used by generators to render bullet lists of checks. `includeRetry: false`
+ * leaves out the `retry up to N×` part: it is how the run polls, not a check.
  */
 export function renderExpectParts(
   expect: ExpectConfig | ExpectConfig[] | string | undefined,
+  { includeRetry = true }: { includeRetry?: boolean } = {},
 ): string[] {
   if (expect === undefined || expect === null) return [];
   if (typeof expect === 'string') return [expect];
   if (isPrimitiveExpectShorthand(expect)) return [String(expect)];
   if (Array.isArray(expect)) {
-    return expect.flatMap((e) => renderExpectParts(e)).filter(Boolean);
+    return expect
+      .flatMap((e) => renderExpectParts(e, { includeRetry }))
+      .filter(Boolean);
   }
   const parts: string[] = [];
   if (expect.jsonpath !== undefined) {
@@ -669,6 +673,7 @@ export function renderExpectParts(
   if (expect.numeric_lte !== undefined)
     parts.push(`value ≤ ${expect.numeric_lte}`);
   if (
+    includeRetry &&
     expect.retry !== undefined &&
     expect.retry !== null &&
     expect.retry.interval !== undefined &&

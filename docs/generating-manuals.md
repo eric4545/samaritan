@@ -227,6 +227,61 @@ samaritan generate manual deployment.yaml --output full-manual.md
 
 The `--env` format renders `## Step N: <name>` headings, `**Command**`/`**Verify**`/`Expected:` blocks, and `> PIC:`/`> Reviewer:` blockquotes — no tables. `Expected:` checks render as a checklist (`> - [ ] <check>`) so operators can tick off each verification criterion as they confirm it — mirroring the `> - [ ] PIC` sign-off checkboxes.
 
+## Minimal Markdown (`--minimal`)
+
+A plain cheat sheet for one environment, to read raw or paste from a terminal:
+no code fences, tables, front matter, labels or step numbers.
+
+```bash
+samaritan generate manual minimal-manual.yaml --env staging --minimal
+```
+
+[`examples/minimal-manual.yaml`](https://github.com/eric4545/samaritan/blob/main/examples/minimal-manual.yaml) renders as:
+
+```markdown
+# Confirm the pods are running before the restart.
+kubectl get pods -n web-staging -l app=web-server
+### expect contains: Running
+
+# Restart deployment
+kubectl rollout restart deployment/web-server -n web-staging
+### rollback
+kubectl rollout undo deployment/web-server -n web-staging
+
+# Verify the restart
+
+## Wait for the rollout
+kubectl rollout status deployment/web-server -n web-staging --timeout=300s
+### expect contains: successfully rolled out
+```
+
+| Part of a step | Renders as |
+|---|---|
+| Heading | `#` + the first line of the description outside a code block, or the name. Sub-steps use `##` |
+| Code block in the description | Its lines, raw, under the heading. Other description prose is left out |
+| `if:` | `### if <condition>`, right under the heading |
+| `instruction` | The raw lines, with matched ```` ``` ```` / `~~~` fence pairs removed |
+| `command` | The raw lines. Only a fence around the whole command is removed: a fence line inside it (a heredoc, a quoted string) is content |
+| Variables | Always resolved, in commands, checks and `script:` paths (`substitute_vars: false` keeps them literal) |
+| `script` | One line: `bash <path>`. The path is relative to the operation file |
+| `type: approval` | `### approval <approvers>` |
+| `expect` | One `### expect <check>` line per check. A multi-line value is kept on one line with `\n`. `retry` is left out: it is how the run polls, not a check |
+| `confirm` | `### confirm <question>` |
+| `rollback` | `### rollback`, then each entry's raw commands and its own `### expect` / `### confirm` |
+| Operation `rollback.steps` | A final `# rollback` section |
+| PIC, evidence, timeline, timeout, session | Left out |
+
+It renders one environment: pass `--env <name>`, or `--all-envs` for one file
+per environment. With a single environment `--env` can be omitted; an
+environment the file does not declare is refused. Without `-o` it writes
+`manuals/<file>-<env>-minimal.md`, beside (never over) the `--env` manual. It
+is a Markdown layout only, so `-f confluence|adf|html`, `--gantt` and `--run`
+are refused.
+
+Rendered by a Markdown viewer (GitHub, VitePress), consecutive command lines
+join into one paragraph, and a `#` comment inside a command becomes a heading.
+Use `--env` without `--minimal` when the manual will be read rendered.
+
 ## Complete example
 
 See [`examples/deployment-with-run.yaml`](https://github.com/eric4545/samaritan/blob/main/examples/deployment-with-run.yaml) for a full operation using:

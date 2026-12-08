@@ -26,6 +26,7 @@ import {
   generateManualWithMetadata,
   generateSingleEnvManual,
 } from '../../manuals/generator';
+import { generateMinimalManual } from '../../manuals/minimal-generator';
 import { generatePostmortemADFString } from '../../manuals/postmortem-adf-generator';
 import { generatePostmortemConfluence } from '../../manuals/postmortem-confluence';
 import { generatePostmortemMarkdown } from '../../manuals/postmortem-generator';
@@ -81,6 +82,7 @@ interface GenerateOptions {
   group?: string;
   allGroups?: boolean;
   timezone?: string;
+  minimal?: boolean;
 }
 
 // File extension per output format for --all-envs naming
@@ -114,11 +116,56 @@ ${step.instruction ? `**Instructions**: ${step.instruction}` : ''}
   return out;
 }
 
+/**
+ * `--minimal` renders one environment as plain Markdown: it has no
+ * environment table, evidence or chart, so the flags that add those are
+ * refused rather than silently ignored. Checked once, before `--all-envs` /
+ * `--all-groups` fan out.
+ */
+export function assertMinimalFlags(options: GenerateOptions): void {
+  const format = options.format || 'markdown';
+  if (format !== 'markdown') {
+    throw new Error(
+      `--minimal is a Markdown layout; it cannot be combined with -f ${format}`,
+    );
+  }
+  if (options.gantt)
+    throw new Error('--minimal cannot be combined with --gantt');
+  if (options.run) throw new Error('--minimal cannot be combined with --run');
+}
+
+/**
+ * The one environment a `--minimal` manual renders: `--env`, which must be
+ * declared (the manual promises commands that paste as-is; an unknown name
+ * would resolve nothing and drop every `when:` step, silently), or the only
+ * environment (with none declared, the parser's `default`).
+ */
+export function minimalEnvironment(
+  operation: any,
+  options: GenerateOptions,
+): string {
+  const names: string[] = (operation.environments ?? []).map(
+    (e: any) => e.name,
+  );
+  if (options.env) {
+    if (names.includes(options.env)) return options.env;
+    throw new Error(
+      `Environment '${options.env}' not found in operation. Available: ${names.join(', ')}`,
+    );
+  }
+  if (names.length === 1) return names[0];
+  throw new Error(
+    '--minimal renders one environment: pass --env <name> or --all-envs',
+  );
+}
+
 class DocumentationGenerator {
   async generateManual(
     operationFile: string,
     options: GenerateOptions,
   ): Promise<void> {
+    if (options.minimal) assertMinimalFlags(options);
+
     // --all-groups: emit the manuals of every group, one directory per group
     if (options.allGroups) {
       await this.generateAllGroupManuals(operationFile, options);
@@ -302,6 +349,12 @@ class DocumentationGenerator {
     operationFile: string,
     options: GenerateOptions,
   ): Promise<void> {
+    const minimalEnv = options.minimal
+      ? minimalEnvironment(operation, options)
+      : undefined;
+    // A minimal manual's commands paste as-is: variables always resolve.
+    if (minimalEnv)
+      options = { ...options, env: minimalEnv, resolveVars: true };
     const targetEnv = getTargetEnvironment(options);
     if (options.resolveVars) {
       operation = resolveOperationVariablesForManual(
@@ -347,6 +400,15 @@ class DocumentationGenerator {
         );
         break;
       default:
+        if (minimalEnv) {
+          await this.generateMinimalMarkdownManual(
+            operation,
+            operationName,
+            minimalEnv,
+            options.output,
+          );
+          break;
+        }
         await this.generateMarkdownManual(
           operation,
           operationFile,
@@ -480,6 +542,22 @@ class DocumentationGenerator {
 
     // Write manual
     await writeFile(outputFile, manual);
+    console.log(`✅ Manual generated: ${outputFile}`);
+  }
+
+  /**
+   * `--minimal`: no metadata, run manifest or chart to gather. Its own
+   * default path, so it never overwrites the `--env` manual.
+   */
+  private async generateMinimalMarkdownManual(
+    operation: any,
+    operationName: string,
+    env: string,
+    output?: string,
+  ): Promise<void> {
+    const outputFile = output || `manuals/${operationName}-${env}-minimal.md`;
+    await mkdir(dirname(outputFile), { recursive: true });
+    await writeFile(outputFile, generateMinimalManual(operation, env));
     console.log(`✅ Manual generated: ${outputFile}`);
   }
 
@@ -2457,6 +2535,10 @@ generateCommand
   .option(
     '--run <manifest>',
     'Path to a run manifest YAML to overlay run-specific evidence',
+  )
+  .option(
+    '--minimal',
+    'Plain Markdown for one environment (--env or --all-envs): a one-line heading per step, raw commands with variables resolved, "### expect" lines; no fences, tables or metadata',
   )
   .action(async (operation: string, options: GenerateOptions) => {
     try {
