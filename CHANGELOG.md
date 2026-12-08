@@ -11,8 +11,10 @@ All notable changes to this project are documented here. This project follows
   writes a plain cheat sheet: a one-line `#` heading per step, the raw
   command with variables resolved, and one `### expect <check>` line per
   check, plus `### rollback` commands. No code fences, tables, front matter,
-  labels or step numbers. Works with `--all-envs`; a file with one
-  environment needs no `--env`. See `docs/generating-manuals.md` and
+  labels or step numbers. Gates stay visible (`### if`, `### approval`,
+  `### confirm`), and rollback entries keep their own checks. Works with
+  `--all-envs`; a file with one environment needs no `--env`, and an
+  undeclared one is refused. See `docs/generating-manuals.md` and
   `examples/minimal-manual.yaml`.
 - **A team glossary for the words a runbook uses.** `style/terminology`
   (a warning, also in `validate`) flags a term your team replaced, listed

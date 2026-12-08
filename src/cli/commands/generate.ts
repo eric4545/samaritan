@@ -135,8 +135,18 @@ function minimalOptions(
   if (options.gantt)
     throw new Error('--minimal cannot be combined with --gantt');
   if (options.run) throw new Error('--minimal cannot be combined with --run');
-  if (options.env) return options;
   const environments = operation.environments ?? [];
+  if (options.env) {
+    // Its promise is commands that paste as-is: an unknown name would
+    // resolve nothing and drop every `when:` step, silently.
+    const names = environments.map((e: any) => e.name);
+    if (!names.includes(options.env)) {
+      throw new Error(
+        `unknown environment '${options.env}' (known: ${names.join(', ')})`,
+      );
+    }
+    return options;
+  }
   if (environments.length === 1) {
     return { ...options, env: environments[0].name };
   }
@@ -508,7 +518,8 @@ class DocumentationGenerator {
 
     // Determine output file
     const outputFile =
-      options.output || `manuals/${operationName}${envFileSuffix}-manual.md`;
+      options.output ||
+      `manuals/${operationName}${envFileSuffix}-${options.minimal ? 'minimal' : 'manual'}.md`;
 
     // Ensure output directory exists
     await mkdir(dirname(outputFile), { recursive: true });

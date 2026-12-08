@@ -163,13 +163,17 @@ directory or example ships with this repo today.
 - `--minimal` — a third Markdown layout (`src/manuals/minimal-generator.ts`):
   one environment, a one-line `#` heading per step (first description line
   outside a code block, else the name; sub-steps `##`; a description's code
-  block lines follow raw), the raw instruction/command lines with fence lines
-  removed and variables always resolved, one `### expect <check>` line per check,
-  `### confirm`, `### rollback` + raw rollback commands, a final `# rollback`
-  for explicit `rollback.steps`. A `script:` step is the line `bash <path>`.
-  No fences, tables, front matter, step numbers, PIC or evidence. Needs
-  `--env` or `--all-envs` unless the file has one environment; refused with
-  `-f` other than markdown, `--gantt` or `--run`.
+  block lines follow raw), `### if <cond>`, the raw instruction lines (matched
+  fence pairs removed) and command lines (only a whole-command fence removed),
+  variables always resolved, `### approval <approvers>`, one
+  `### expect <check>` per check (multi-line value as `\n`, `retry` left out),
+  `### confirm <question>`, `### rollback` + each entry's raw commands and its
+  own expect/confirm, a final `# rollback` for explicit `rollback.steps`.
+  `script:` is the line `bash <path>` (vars resolved). No tables, front
+  matter, step numbers, PIC or evidence. Needs `--env` (must be declared) or
+  `--all-envs` unless the file has one environment; refused with `-f` other
+  than markdown, `--gantt` or `--run`. Default output
+  `manuals/<file>-<env>-minimal.md`.
 
 ### generate postmortem / postmortem from-run
 - `generate postmortem <file>` renders a **postmortem / incident report (RCA)** —

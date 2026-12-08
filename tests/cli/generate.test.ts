@@ -502,6 +502,47 @@ describe('Generate Command', () => {
       assert.strictEqual(readFileSync(out, 'utf-8'), '# Say hi\necho hi\n');
     });
 
+    it('refuses an unknown --env instead of writing unresolved commands', () => {
+      const r = generate([
+        'examples/minimal-manual.yaml',
+        '--env',
+        'prodution',
+        '--minimal',
+        '-o',
+        join(makeDir(), 'x.md'),
+      ]);
+      assert.notStrictEqual(r.status, 0);
+      assert.ok(
+        r.stderr.includes(
+          "unknown environment 'prodution' (known: staging, production)",
+        ),
+        r.stderr,
+      );
+    });
+
+    it('defaults to a -minimal.md path so it never overwrites the --env manual', () => {
+      const dir = makeDir();
+      const r = spawnSync(
+        'npx',
+        [
+          'tsx',
+          join(process.cwd(), 'src/cli/index.ts'),
+          'generate',
+          'manual',
+          join(process.cwd(), 'examples/minimal-manual.yaml'),
+          '--env',
+          'staging',
+          '--minimal',
+        ],
+        { cwd: dir, encoding: 'utf-8' },
+      );
+      assert.strictEqual(r.status, 0, r.stderr);
+      assert.ok(
+        existsSync(join(dir, 'manuals/minimal-manual-staging-minimal.md')),
+        r.stdout,
+      );
+    });
+
     it('refuses several environments without --env, and non-Markdown or --gantt', () => {
       for (const [extra, message] of [
         [[], '--minimal renders one environment'],

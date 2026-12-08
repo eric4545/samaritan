@@ -259,18 +259,24 @@ kubectl rollout status deployment/web-server -n web-staging --timeout=300s
 |---|---|
 | Heading | `#` + the first line of the description outside a code block, or the name. Sub-steps use `##` |
 | Code block in the description | Its lines, raw, under the heading. Other description prose is left out |
-| `command` / `instruction` | The raw lines, with ```` ``` ```` / `~~~` fence lines removed. Variables are always resolved (`substitute_vars: false` keeps them literal) |
-| `script` | One line: `bash <path>` |
-| `expect` | One `### expect <check>` line per check |
+| `if:` | `### if <condition>`, right under the heading |
+| `instruction` | The raw lines, with matched ```` ``` ```` / `~~~` fence pairs removed |
+| `command` | The raw lines. Only a fence around the whole command is removed: a fence line inside it (a heredoc, a quoted string) is content |
+| Variables | Always resolved, in commands, checks and `script:` paths (`substitute_vars: false` keeps them literal) |
+| `script` | One line: `bash <path>`. The path is relative to the operation file |
+| `type: approval` | `### approval <approvers>` |
+| `expect` | One `### expect <check>` line per check. A multi-line value is kept on one line with `\n`. `retry` is left out: it is how the run polls, not a check |
 | `confirm` | `### confirm <question>` |
-| `rollback` | `### rollback`, then the raw rollback commands |
+| `rollback` | `### rollback`, then each entry's raw commands and its own `### expect` / `### confirm` |
 | Operation `rollback.steps` | A final `# rollback` section |
 | PIC, evidence, timeline, timeout, session | Left out |
 
 It renders one environment: pass `--env <name>`, or `--all-envs` for one file
-per environment. With a single environment `--env` can be omitted. It is a
-Markdown layout only, so `-f confluence|adf|html`, `--gantt` and `--run` are
-refused.
+per environment. With a single environment `--env` can be omitted; an
+environment the file does not declare is refused. Without `-o` it writes
+`manuals/<file>-<env>-minimal.md`, beside (never over) the `--env` manual. It
+is a Markdown layout only, so `-f confluence|adf|html`, `--gantt` and `--run`
+are refused.
 
 Rendered by a Markdown viewer (GitHub, VitePress), consecutive command lines
 join into one paragraph, and a `#` comment inside a command becomes a heading.
