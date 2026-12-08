@@ -2,17 +2,21 @@ import assert from 'node:assert';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { after, describe, it } from 'node:test';
+import { after, before, describe, it } from 'node:test';
 import { generateMinimalManual } from '../../src/manuals/minimal-generator';
 import { parseOperation } from '../../src/operations/parser';
 
 const dir = mkdtempSync(join(tmpdir(), 'sam-minimal-'));
 after(() => rmSync(dir, { recursive: true, force: true }));
 
-async function parseYaml(yaml: string) {
+const ENVIRONMENTS =
+  'environments: [{ name: staging, description: s, variables: { NS: web-staging, ENV_NAME: staging, HOST: staging.example.com } }, { name: production, description: p }]';
+
+/** The staging minimal manual of an operation whose `steps:` (and `rollback:`) are `body`. */
+async function renderStaging(body: string): Promise<string> {
   const file = join(dir, `op-${Math.random().toString(36).slice(2)}.yaml`);
-  writeFileSync(file, `version: 1.0.0\n${yaml}`);
-  return parseOperation(file);
+  writeFileSync(file, `name: t\nversion: 1.0.0\n${ENVIRONMENTS}\n${body}`);
+  return generateMinimalManual(await parseOperation(file), 'staging');
 }
 
 describe('generate manual --minimal (generateMinimalManual)', () => {
@@ -75,9 +79,7 @@ describe('generate manual --minimal (generateMinimalManual)', () => {
   });
 
   it('heading is the first line of the description, else the name', async () => {
-    const op = await parseYaml(`
-name: t
-environments: [{ name: staging, description: s }]
+    const md = await renderStaging(`
 steps:
   - name: Named only
     command: echo a
@@ -87,16 +89,13 @@ steps:
       Second line is dropped.
     command: echo b
 `);
-    const md = generateMinimalManual(op, 'staging');
     assert.ok(md.includes('# Named only\necho a'));
     assert.ok(md.includes('# First line wins.\necho b'));
     assert.ok(!md.includes('Second line'));
   });
 
   it('multi-line commands stay raw lines; an authored fence is stripped', async () => {
-    const op = await parseYaml(`
-name: t
-environments: [{ name: staging, description: s }]
+    const md = await renderStaging(`
 steps:
   - name: Multi
     command: |
@@ -108,16 +107,13 @@ steps:
       echo fenced
       \`\`\`
 `);
-    const md = generateMinimalManual(op, 'staging');
     assert.ok(md.includes('# Multi\nkubectl get pods \\\n  -n web\n'));
     assert.ok(md.includes('# Fenced\necho fenced'));
     assert.ok(!md.includes('```'));
   });
 
   it('one `### expect` line per check; multi-line checks stay one line', async () => {
-    const op = await parseYaml(`
-name: t
-environments: [{ name: staging, description: s }]
+    const md = await renderStaging(`
 steps:
   - name: Array expect
     command: curl -s https://example.com/health
@@ -125,7 +121,6 @@ steps:
       - contains: ok
       - not_contains: error
 `);
-    const md = generateMinimalManual(op, 'staging');
     assert.ok(
       md.includes(
         '### expect contains: ok\n### expect does not contain: error',
@@ -142,9 +137,7 @@ steps:
   });
 
   it('honours substitute_vars: false and step variables', async () => {
-    const op = await parseYaml(`
-name: t
-environments: [{ name: staging, description: s, variables: { HOST: staging.example.com } }]
+    const md = await renderStaging(`
 steps:
   - name: Resolved
     variables: { PORT: 8080 }
@@ -153,15 +146,12 @@ steps:
     options: { substitute_vars: false }
     command: echo \${HOST}
 `);
-    const md = generateMinimalManual(op, 'staging');
     assert.ok(md.includes('curl http://staging.example.com:8080/'), md);
     assert.ok(md.includes('echo ${HOST}'), md);
   });
 
   it('operation-level rollback steps go under a final `# rollback`', async () => {
-    const op = await parseYaml(`
-name: t
-environments: [{ name: staging, description: s }, { name: production, description: p }]
+    const md = await renderStaging(`
 steps:
   - name: Deploy
     command: kubectl apply -f deploy.yaml
@@ -171,7 +161,6 @@ rollback:
     - command: echo production only
       when: [production]
 `);
-    const md = generateMinimalManual(op, 'staging');
     assert.ok(
       md.endsWith('# rollback\nkubectl rollout undo deployment/web-server\n'),
       md,
@@ -179,9 +168,7 @@ rollback:
   });
 
   it('step-level rollback sub-steps and their `when:` are walked', async () => {
-    const op = await parseYaml(`
-name: t
-environments: [{ name: staging, description: s }, { name: production, description: p }]
+    const md = await renderStaging(`
 steps:
   - name: Deploy
     command: kubectl apply -f deploy.yaml
@@ -192,7 +179,6 @@ steps:
           - command: echo production only
             when: [production]
 `);
-    const md = generateMinimalManual(op, 'staging');
     assert.ok(
       md.includes('### rollback\nkubectl rollout undo deployment/web-server'),
       md,
@@ -201,9 +187,9 @@ steps:
   });
 
   describe('code blocks in description and instruction', () => {
-    const yaml = `
-name: t
-environments: [{ name: staging, description: s, variables: { NS: web-staging } }]
+    let md: string;
+    before(async () => {
+      md = await renderStaging(`
 steps:
   - name: Desc starts with fence
     description: |
@@ -234,16 +220,15 @@ steps:
           ~~~sh
           kubectl rollout undo deployment/web-server -n \${NS}
           ~~~
-`;
+`);
+    });
 
     it('never writes a fence marker anywhere', async () => {
-      const md = generateMinimalManual(await parseYaml(yaml), 'staging');
       assert.ok(!md.includes('```'), md);
       assert.ok(!md.includes('~~~'), md);
     });
 
     it('a description that is only a code block falls back to the name; its code is kept', async () => {
-      const md = generateMinimalManual(await parseYaml(yaml), 'staging');
       assert.ok(
         md.includes('# Desc starts with fence\nkubectl get pods\necho a\n'),
         md,
@@ -251,7 +236,6 @@ steps:
     });
 
     it('heading is the first prose line; code in the description is kept as raw lines', async () => {
-      const md = generateMinimalManual(await parseYaml(yaml), 'staging');
       assert.ok(
         md.includes(
           '# Check the pods first:\nkubectl get pods -n web-staging\necho b\n',
@@ -262,7 +246,6 @@ steps:
     });
 
     it('instruction code blocks lose their fences, keep their lines (step and rollback)', async () => {
-      const md = generateMinimalManual(await parseYaml(yaml), 'staging');
       assert.ok(
         md.includes(
           'Run this on the bastion:\nkubectl rollout restart deployment/web-server -n web-staging\nThen wait 2 minutes.',
@@ -279,13 +262,8 @@ steps:
   });
 
   describe('bug-hunt regressions', () => {
-    const env =
-      'environments: [{ name: staging, description: s, variables: { NS: web-staging, ENV_NAME: staging } }, { name: production, description: p }]';
-
     it('keeps a command line that starts with a fence marker but is content', async () => {
-      const op = await parseYaml(`
-name: t
-${env}
+      const md = await renderStaging(`
 steps:
   - name: Comment
     command: |
@@ -301,7 +279,6 @@ steps:
       \`\`\`
       EOF2
 `);
-      const md = generateMinimalManual(op, 'staging');
       assert.ok(
         md.includes(
           '# Comment\ncurl -X POST https://example.com/notes -d "Output:\n~~~\nok\n~~~"\n',
@@ -317,9 +294,7 @@ steps:
     });
 
     it('a fence wrapping the whole command is still stripped', async () => {
-      const op = await parseYaml(`
-name: t
-${env}
+      const md = await renderStaging(`
 steps:
   - name: Wrapped
     command: |
@@ -327,17 +302,11 @@ steps:
       echo wrapped
       \`\`\`
 `);
-      assert.ok(
-        generateMinimalManual(op, 'staging').includes(
-          '# Wrapped\necho wrapped\n',
-        ),
-      );
+      assert.ok(md.includes('# Wrapped\necho wrapped\n'));
     });
 
     it('rollback entries keep their expect and confirm (step and plan)', async () => {
-      const op = await parseYaml(`
-name: t
-${env}
+      const md = await renderStaging(`
 steps:
   - name: Deploy
     command: kubectl apply -n \${NS} -f app.yaml
@@ -351,7 +320,6 @@ rollback:
     - command: echo global
       expect: global-done
 `);
-      const md = generateMinimalManual(op, 'staging');
       assert.ok(
         md.includes(
           '### rollback\nkubectl rollout undo deployment/web-server -n web-staging\n### expect contains: rolled back\n### confirm Dashboard green?\n',
@@ -365,9 +333,7 @@ rollback:
     });
 
     it('confirm shows the bare question, no label or suffix', async () => {
-      const op = await parseYaml(`
-name: t
-${env}
+      const md = await renderStaging(`
 steps:
   - name: Check
     command: echo ok
@@ -375,17 +341,11 @@ steps:
       prompt: Error rate below 1%?
       result: required
 `);
-      assert.ok(
-        generateMinimalManual(op, 'staging').includes(
-          '### confirm Error rate below 1%?\n',
-        ),
-      );
+      assert.ok(md.includes('### confirm Error rate below 1%?\n'));
     });
 
     it('a multi-line expect value keeps every line, escaped onto one line', async () => {
-      const op = await parseYaml(`
-name: t
-${env}
+      const md = await renderStaging(`
 steps:
   - name: Multi
     command: printf 'line-one\\nline-two\\n'
@@ -398,15 +358,12 @@ steps:
     expect:
       contains: "\\nsecond-line-only"
 `);
-      const md = generateMinimalManual(op, 'staging');
       assert.ok(md.includes('### expect equals line-one\\nline-two\n'), md);
       assert.ok(md.includes('### expect contains: \\nsecond-line-only\n'), md);
     });
 
     it('retry is not shown as a check', async () => {
-      const op = await parseYaml(`
-name: t
-${env}
+      const md = await renderStaging(`
 steps:
   - name: Poll
     command: curl -s https://example.com/health
@@ -414,30 +371,21 @@ steps:
       contains: ok
       retry: { max: 3, interval: 5s }
 `);
-      const md = generateMinimalManual(op, 'staging');
       assert.ok(md.includes('### expect contains: ok\n'), md);
       assert.ok(!md.includes('retry'), md);
     });
 
     it('script paths resolve variables like the run does', async () => {
-      const op = await parseYaml(`
-name: t
-${env}
+      const md = await renderStaging(`
 steps:
   - name: Env script
     script: scripts/\${ENV_NAME}.sh
 `);
-      assert.ok(
-        generateMinimalManual(op, 'staging').includes(
-          'bash scripts/staging.sh',
-        ),
-      );
+      assert.ok(md.includes('bash scripts/staging.sh'));
     });
 
     it('no empty "### rollback" when every rollback sub-step is for another env', async () => {
-      const op = await parseYaml(`
-name: t
-${env}
+      const md = await renderStaging(`
 steps:
   - name: Deploy
     command: echo deploy
@@ -447,16 +395,11 @@ steps:
           - command: echo prod-only-undo
             when: [production]
 `);
-      assert.strictEqual(
-        generateMinimalManual(op, 'staging'),
-        '# Deploy\necho deploy\n',
-      );
+      assert.strictEqual(md, '# Deploy\necho deploy\n');
     });
 
     it('keeps gates: "### if <condition>" and "### approval <approvers>"', async () => {
-      const op = await parseYaml(`
-name: t
-${env}
+      const md = await renderStaging(`
 steps:
   - name: Approval gate
     type: approval
@@ -467,7 +410,6 @@ steps:
     if: \${ENV_NAME} == staging
     command: echo only-if
 `);
-      const md = generateMinimalManual(op, 'staging');
       assert.ok(md.includes('# Approval gate\n### approval alice, bob\n'), md);
       assert.ok(
         md.includes('# Conditional\n### if staging == staging\necho only-if\n'),
