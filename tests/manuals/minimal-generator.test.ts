@@ -72,7 +72,7 @@ describe('generate manual --minimal (generateMinimalManual)', () => {
     );
     assert.ok(
       generateMinimalManual(op, 'production').includes(
-        '# Announce in the production channel\nPost "web-server restarted" in the release channel.',
+        '# Announce in the production channel\nPost this message in the release channel, exactly as written:',
       ),
       'production-only step and its instruction shown in production',
     );
@@ -258,6 +258,75 @@ steps:
         ),
         md,
       );
+    });
+  });
+
+  describe('options.verbatim: a paste-exact block keeps its fence', () => {
+    // Operator feedback: a chat message to paste (mention token, `<url|label>`
+    // link, a line starting with `#`) lost its fence in --minimal. Opened in a
+    // Markdown viewer, the link lost its brackets, `#` became a heading and
+    // the lines joined into one paragraph, so the pasted message was wrong.
+    const MESSAGE = [
+      '<@U00000000>',
+      'Hello team.',
+      '# not a heading',
+      '<https://example.com/browse/OPS-0000|OPS-0000>',
+    ];
+    const fenced = (marker: string, indent: string) =>
+      [`${marker}text`, ...MESSAGE, marker].map((l) => indent + l).join('\n');
+    let md: string;
+    before(async () => {
+      md = await renderStaging(`
+steps:
+  - name: Post the schedule
+    description: Post the schedule in the team channel.
+    options: { verbatim: true }
+    instruction: |
+      Paste this message, then record its permalink:
+
+${fenced('```', '      ')}
+  - name: Message in the description
+    options: { verbatim: true }
+    description: |
+      Post the notice.
+${fenced('~~~', '      ')}
+  - name: Plain step
+    instruction: |
+${fenced('```', '      ')}
+  - name: Rollback message
+    command: echo c
+    rollback:
+      - options: { verbatim: true }
+        instruction: |
+          Post the rollback notice:
+${fenced('```', '          ')}
+`);
+    });
+
+    it('keeps the instruction fence and every line of the message', () => {
+      assert.ok(
+        md.includes(
+          `# Post the schedule in the team channel.\nPaste this message, then record its permalink:\n\n${fenced('```', '')}\n`,
+        ),
+        md,
+      );
+    });
+
+    it('keeps a description code block fenced', () => {
+      assert.ok(md.includes(`# Post the notice.\n${fenced('~~~', '')}\n`), md);
+    });
+
+    it('applies to a rollback entry with its own options', () => {
+      assert.ok(
+        md.includes(
+          `### rollback\nPost the rollback notice:\n${fenced('```', '')}\n`,
+        ),
+        md,
+      );
+    });
+
+    it('without verbatim the fence is still stripped (the default)', () => {
+      assert.ok(md.includes(`# Plain step\n${MESSAGE.join('\n')}`), md);
     });
   });
 

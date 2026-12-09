@@ -465,7 +465,8 @@ describe('Generate Command', () => {
         md,
       );
       assert.ok(md.includes('### expect equals 5'), md);
-      assert.ok(!md.includes('```'), 'no code fences');
+      // Only the `options.verbatim` message keeps its fence (one pair).
+      assert.strictEqual(md.split('```').length - 1, 2, 'one fenced block');
       assert.ok(!md.startsWith('---'), 'no front matter');
     });
 
@@ -490,6 +491,47 @@ describe('Generate Command', () => {
       assert.ok(staging.includes('-n web-staging'));
       assert.ok(!staging.includes('Announce'));
       assert.ok(production.includes('# Announce in the production channel'));
+    });
+
+    it('options.verbatim keeps the message fence; nothing else is fenced', () => {
+      const dir = makeDir();
+      const out = join(dir, 'prod.md');
+      const r = generate([
+        example,
+        '--env',
+        'production',
+        '--minimal',
+        '-o',
+        out,
+      ]);
+      assert.strictEqual(r.status, 0, r.stderr);
+      const md = readFileSync(out, 'utf-8');
+      assert.ok(
+        md.endsWith(
+          [
+            '# Announce in the production channel',
+            'Post this message in the release channel, exactly as written:',
+            '',
+            '```text',
+            '<@U00000000> web-server restarted in web-production.',
+            '<https://example.com/browse/OPS-0000|OPS-0000>',
+            '```',
+            '',
+          ].join('\n'),
+        ),
+        md,
+      );
+      assert.strictEqual(md.split('```').length - 1, 2, 'one fenced block');
+    });
+
+    it('validate accepts options.verbatim and warns about none in the example', () => {
+      const r = spawnSync(
+        'npx',
+        ['tsx', join(repo, 'src/cli/index.ts'), 'validate', example],
+        { cwd: repo, encoding: 'utf-8' },
+      );
+      assert.strictEqual(r.status, 0, r.stdout + r.stderr);
+      assert.ok(!/verbatim/.test(r.stdout + r.stderr), r.stdout + r.stderr);
     });
 
     it('a refusal exits non-zero with its reason on stderr', () => {

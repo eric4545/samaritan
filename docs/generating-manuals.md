@@ -258,9 +258,9 @@ kubectl rollout status deployment/web-server -n web-staging --timeout=300s
 | Part of a step | Renders as |
 |---|---|
 | Heading | `#` + the first line of the description outside a code block, or the name. Sub-steps use `##` |
-| Code block in the description | Its lines, raw, under the heading. Other description prose is left out |
+| Code block in the description | Its lines, raw, under the heading (fenced with `options.verbatim`). Other description prose is left out |
 | `if:` | `### if <condition>`, right under the heading |
-| `instruction` | The raw lines, with matched ```` ``` ```` / `~~~` fence pairs removed |
+| `instruction` | The raw lines, with matched ```` ``` ```` / `~~~` fence pairs removed. With `options.verbatim: true` the fences stay |
 | `command` | The raw lines. Only a fence around the whole command is removed: a fence line inside it (a heredoc, a quoted string) is content |
 | Variables | Always resolved, in commands, checks and `script:` paths (`substitute_vars: false` keeps them literal) |
 | `script` | One line: `bash <path>`. The path is relative to the operation file |
@@ -278,9 +278,48 @@ environment the file does not declare is refused. Without `-o` it writes
 is a Markdown layout only, so `-f confluence|adf|html`, `--gantt` and `--run`
 are refused.
 
-Rendered by a Markdown viewer (GitHub, VitePress), consecutive command lines
-join into one paragraph, and a `#` comment inside a command becomes a heading.
-Use `--env` without `--minimal` when the manual will be read rendered.
+Rendered by a Markdown viewer (GitHub, VitePress, an IDE preview), consecutive
+command lines join into one paragraph, and a `#` comment inside a command
+becomes a heading. Use `--env` without `--minimal` when the manual will be read
+rendered.
+
+### Text to paste exactly (`options.verbatim`)
+
+A step whose instruction is a message to paste (a chat post with a `<@U…>`
+mention or a `<url|label>` link) must not lose its fence: in a viewer the
+link's brackets go, the lines join, and a line starting with `#` becomes a
+heading, so the pasted message is wrong. Fence the message and set
+`options.verbatim: true`. `--minimal` then keeps that step's fences, in its
+`instruction` and its `description`. It applies to a rollback entry with its
+own `options` too. The other layouts always keep fences.
+
+```yaml
+- name: Announce in the production channel
+  options:
+    verbatim: true
+  instruction: |
+    Post this message in the release channel, exactly as written:
+
+    ```text
+    <@U00000000> web-server restarted in ${NAMESPACE}.
+    <https://example.com/browse/OPS-0000|OPS-0000>
+    ```
+```
+
+renders in the production minimal manual as:
+
+````markdown
+# Announce in the production channel
+Post this message in the release channel, exactly as written:
+
+```text
+<@U00000000> web-server restarted in web-production.
+<https://example.com/browse/OPS-0000|OPS-0000>
+```
+````
+
+`verbatim` with no fenced block in the step does nothing; `validate` and
+`samaritan lint` warn about it (`compat/unused-field`).
 
 ## Complete example
 

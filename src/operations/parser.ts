@@ -945,6 +945,9 @@ function normalizeRollbackStep(entry: any): RollbackStep {
       ? {
           substitute_vars: r.options.substitute_vars ?? true,
           show_command_separately: r.options.show_command_separately ?? false,
+          ...(r.options.verbatim !== undefined && {
+            verbatim: r.options.verbatim,
+          }),
         }
       : undefined,
     sub_steps: Array.isArray(r.sub_steps)
@@ -1126,6 +1129,9 @@ async function parseStep(
         substitute_vars: stepData.options.substitute_vars ?? true,
         show_command_separately:
           stepData.options.show_command_separately ?? false,
+        ...(stepData.options.verbatim !== undefined && {
+          verbatim: stepData.options.verbatim,
+        }),
       }
     : undefined;
 

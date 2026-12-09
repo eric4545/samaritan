@@ -8,7 +8,8 @@ description: |
 
   Each step becomes a one-line `#` heading (its description, or its name),
   the raw command with variables resolved, and one `### expect` line per
-  check. Sub-steps use `##`. Rollbacks follow `### rollback`.
+  check. Sub-steps use `##`. Rollbacks follow `### rollback`. A step with
+  `options.verbatim: true` keeps its fenced text fenced.
 
 environments:
   - name: staging
@@ -45,6 +46,17 @@ steps:
         expect:
           equals: ${REPLICAS}
 
+  # A message to paste exactly: its fence keeps a Markdown viewer from eating
+  # the <@…> mention and <url|label> link. `verbatim` keeps that fence in
+  # --minimal, which strips every other fence.
   - name: Announce in the production channel
     when: [production]
-    instruction: Post "web-server restarted" in the release channel.
+    options:
+      verbatim: true
+    instruction: |
+      Post this message in the release channel, exactly as written:
+
+      ```text
+      <@U00000000> web-server restarted in ${NAMESPACE}.
+      <https://example.com/browse/OPS-0000|OPS-0000>
+      ```

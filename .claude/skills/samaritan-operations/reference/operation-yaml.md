@@ -75,6 +75,11 @@ Applies to all formats. With the flag off, rendering is unchanged.
 > Rule: never author execution/content fields outside this set on a step;
 > they live on `StepContent` so steps and rollback steps both get them.
 
+`options` keys: `substitute_vars` (default true), `show_command_separately`,
+`verbatim` (default false: `generate manual --minimal` keeps the step's
+instruction/description code fences, for a message to paste exactly; the
+other layouts always keep fences; lint warns when nothing is fenced).
+
 `timeout` (seconds) and `session` (tmux pane name) both render in all four
 manual formats — for steps, sub-steps, and rollback steps — as `⏱ Timeout: Ns`
 and `🖥 Session: <name>`.

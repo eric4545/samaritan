@@ -523,6 +523,11 @@
                     "type": "boolean",
                     "default": false,
                     "description": "Show command in separate section from instruction (default: false)"
+                  },
+                  "verbatim": {
+                    "type": "boolean",
+                    "default": false,
+                    "description": "`generate manual --minimal` keeps this step's code fences (in `instruction` and `description`) instead of stripping them, so a block to paste exactly (a chat message with `<@U…>` mentions or labelled `<https://…>` links, a line starting with `#`) is not changed by a Markdown viewer. Fence the text to paste. The other manual layouts always keep fences (default: false)"
                   }
                 },
                 "additionalProperties": false,

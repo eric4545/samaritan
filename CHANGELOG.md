@@ -16,6 +16,16 @@ All notable changes to this project are documented here. This project follows
   `--all-envs`; a file with one environment needs no `--env`, and an
   undeclared one is refused. See `docs/generating-manuals.md` and
   `examples/minimal-manual.yaml`.
+- **`options.verbatim` keeps a paste-exact block fenced in `--minimal`.**
+  The minimal manual strips code fences, so a fenced chat message (a
+  `<@U…>` mention, a `<url|label>` link, a line starting with `#`) was
+  changed by any Markdown viewer that opened the file: the link lost its
+  brackets, the lines joined into one paragraph and `#` became a heading.
+  The operator pasted a wrong message. A step or rollback entry with
+  `options.verbatim: true` now keeps the fences of its instruction and
+  description in `--minimal` (the other layouts always kept them). Set
+  without any fenced block, `compat/unused-field` warns in `lint` and
+  `validate`.
 - **A team glossary for the words a runbook uses.** `style/terminology`
   (a warning, also in `validate`) flags a term your team replaced, listed
   under `lint.glossary` as wrong term → replacement (`revert: rollback`).
