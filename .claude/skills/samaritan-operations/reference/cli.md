@@ -163,11 +163,10 @@ directory or example ships with this repo today.
 - `--minimal` — a third Markdown layout (`src/manuals/minimal-generator.ts`):
   one environment, a one-line `#` heading per step (first description line
   outside a code block, else the name; sub-steps `##`; a description's code
-  block lines follow raw), `### if <cond>`, the raw instruction lines (matched
-  fence pairs removed, except a ```` ```text ```` / `~~~text` block, which
-  keeps its fence in instructions and descriptions: text to paste exactly,
-  such as a chat message with `<@U…>` / `<url|label>` tokens) and command
-  lines (only a whole-command fence removed),
+  block lines follow raw), `### if <cond>`, each instruction line as a `#`
+  comment (`# <line>`, `#` when blank; matched fence pairs removed: the file
+  reads as bash, only commands are not comments) and raw command lines (only
+  a whole-command fence removed),
   variables always resolved, `### approval <approvers>`, one
   `### expect <check>` per check (multi-line value as `\n`, `retry` left out),
   `### confirm <question>`, `### rollback` + each entry's raw commands and its

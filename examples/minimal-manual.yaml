@@ -8,8 +8,7 @@ description: |
 
   Each step becomes a one-line `#` heading (its description, or its name),
   the raw command with variables resolved, and one `### expect` line per
-  check. Sub-steps use `##`. Rollbacks follow `### rollback`. A ```text
-  block (a message to paste exactly) keeps its fence.
+  check. Sub-steps use `##`. Rollbacks follow `### rollback`.
 
 environments:
   - name: staging
@@ -46,15 +45,6 @@ steps:
         expect:
           equals: ${REPLICAS}
 
-  # A message to paste exactly: a ```text fence keeps a Markdown viewer from
-  # eating the <@…> mention and <url|label> link. --minimal keeps ```text
-  # fences and strips every other one.
   - name: Announce in the production channel
     when: [production]
-    instruction: |
-      Post this message in the release channel, exactly as written:
-
-      ```text
-      <@U00000000> web-server restarted in ${NAMESPACE}.
-      <https://example.com/browse/OPS-0000|OPS-0000>
-      ```
+    instruction: Post "web-server restarted" in the release channel.

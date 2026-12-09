@@ -24,11 +24,11 @@ type Runnable = Pick<
  * or pasted into a terminal; everything else (front matter, tables, emoji,
  * PIC, evidence, timeline, step numbers) is left out.
  *
+ * It reads as bash: commands are the only lines that are not `#` comments
+ * (headings, `###` lines and every instruction line start with `#`).
+ *
  * Variables are always substituted (env + step variables), so commands paste
  * as-is, except where a step sets `options.substitute_vars: false`.
- *
- * The one fence kept: a ```text block in an instruction or description, the
- * author's mark for text to paste exactly.
  */
 export function generateMinimalManual(
   operation: Operation,
@@ -46,10 +46,13 @@ export function generateMinimalManual(
     // checks follow the step's `substitute_vars`.
     const substitute = s.options?.substitute_vars ?? true;
     const body = (text: string) => resolve(text, vars, substitute);
-    // Prose may wrap code in fences: drop matched fence pairs, except a
-    // ```text block (text to paste exactly).
+    // An instruction is not a command: every line is a `#` comment, kept as
+    // written after `# `, so only commands run when the file is pasted into
+    // bash. Prose may wrap code in fences: drop matched fence pairs.
     if (s.instruction) {
-      lines.push(...trimBlankLines(stripFencePairs(body(s.instruction))));
+      lines.push(
+        ...trimBlankLines(stripFencePairs(body(s.instruction))).map(comment),
+      );
     }
     // A command is code: only a fence around the WHOLE command is markup. A
     // fence line inside it (heredoc body, quoted string) is content.
@@ -141,19 +144,6 @@ function fenceMarker(line: string): FenceMarker | undefined {
   return FENCE_MARKERS.find((m) => trimmed.startsWith(m));
 }
 
-/**
- * A fence tagged `text` (```text, ~~~text) holds text to paste exactly, such
- * as a chat message with `<@U…>` / `<url|label>` tokens: --minimal keeps its
- * fence, or a Markdown viewer eats the tokens, joins the lines and turns a
- * `#` line into a heading.
- */
-function isTextFence(line: string): boolean {
-  const marker = fenceMarker(line);
-  if (!marker) return false;
-  const info = line.trimStart().slice(marker.length).trim();
-  return info.split(/\s+/)[0].toLowerCase() === 'text';
-}
-
 /** A bare closing fence: the marker alone on its line. */
 function closesFence(line: string, marker: FenceMarker): boolean {
   return line.trim() === marker;
@@ -172,7 +162,7 @@ function stripWrappingFence(text: string): string[] {
 /**
  * Lines of `text` with every MATCHED fence pair removed (an opener followed
  * by a bare closer of the same marker); the code between them is kept. An
- * opener without a closer is content and stays, and so does a ```text pair.
+ * opener without a closer is content and stays.
  */
 function stripFencePairs(text: string): string[] {
   const lines = text.split('\n');
@@ -191,10 +181,8 @@ function stripFencePairs(text: string): string[] {
     const marker = fenceMarker(lines[i]);
     const close = marker ? nextClose[marker][i] : -1;
     if (close === -1) continue;
-    if (!isTextFence(lines[i])) {
-      drop.add(i);
-      drop.add(close);
-    }
+    drop.add(i);
+    drop.add(close);
     i = close;
   }
   return lines.filter((_, i) => !drop.has(i));
@@ -210,18 +198,15 @@ function trimBlankLines(lines: string[]): string[] {
 
 /**
  * Split a description into its heading (the first non-empty line outside any
- * code block) and the lines of its code blocks (a ```text block keeps its
- * fence). Other prose is dropped: the heading stays one line.
+ * code block) and the lines of its code blocks. Other prose is dropped: the
+ * heading stays one line.
  */
 function splitDescription(text: string): { heading: string; code: string[] } {
   let inFence = false;
-  let keepFence = false;
   let heading = '';
   const code: string[] = [];
   for (const line of text.split('\n')) {
     if (fenceMarker(line)) {
-      if (!inFence) keepFence = isTextFence(line);
-      if (keepFence) code.push(line);
       inFence = !inFence;
     } else if (inFence) {
       code.push(line);
@@ -230,6 +215,11 @@ function splitDescription(text: string): { heading: string; code: string[] } {
     }
   }
   return { heading, code: trimBlankLines(code) };
+}
+
+/** Not a command: a `#` comment line (`#` alone for a blank line). */
+function comment(line: string): string {
+  return line ? `# ${line}` : '#';
 }
 
 /** A check value keeps every line: newlines become a literal `\n`. */

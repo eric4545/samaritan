@@ -1,4 +1,5 @@
 import assert from 'node:assert';
+import { spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -72,7 +73,7 @@ describe('generate manual --minimal (generateMinimalManual)', () => {
     );
     assert.ok(
       generateMinimalManual(op, 'production').includes(
-        '# Announce in the production channel\nPost this message in the release channel, exactly as written:',
+        '# Announce in the production channel\n# Post "web-server restarted" in the release channel.',
       ),
       'production-only step and its instruction shown in production',
     );
@@ -245,35 +246,28 @@ steps:
       assert.ok(!md.includes('Look for Running.'), 'later prose is dropped');
     });
 
-    it('instruction code blocks lose their fences, keep their lines (step and rollback)', async () => {
+    it('instruction code blocks lose their fences; every line is a `#` comment (step and rollback)', async () => {
       assert.ok(
         md.includes(
-          'Run this on the bastion:\nkubectl rollout restart deployment/web-server -n web-staging\nThen wait 2 minutes.',
+          '# Run this on the bastion:\n# kubectl rollout restart deployment/web-server -n web-staging\n# Then wait 2 minutes.',
         ),
         md,
       );
       assert.ok(
         md.includes(
-          '### rollback\nUndo:\nkubectl rollout undo deployment/web-server -n web-staging',
+          '### rollback\n# Undo:\n# kubectl rollout undo deployment/web-server -n web-staging',
         ),
         md,
       );
     });
   });
 
-  describe('a ```text fence is kept: text to paste exactly', () => {
-    // Operator feedback: a chat message to paste (mention token, `<url|label>`
-    // link, a line starting with `#`) lost its fence in --minimal. Opened in a
-    // Markdown viewer, the link lost its brackets, `#` became a heading and
-    // the lines joined into one paragraph, so the pasted message was wrong.
-    const MESSAGE = [
-      '<@U00000000>',
-      'Hello team.',
-      '# not a heading',
-      '<https://example.com/browse/OPS-0000|OPS-0000>',
-    ];
-    const fenced = (open: string, close: string, indent: string) =>
-      [open, ...MESSAGE, close].map((l) => indent + l).join('\n');
+  describe('the file reads as bash: only commands are not `#` comments', () => {
+    // Operator feedback: a chat message to paste (a mention token, a
+    // `<url|label>` link) sat in the file as bare lines. Pasted into a shell
+    // they ran (`<@…>` is a redirect); in a Markdown viewer the lines joined
+    // and the link lost its brackets. Instruction text is not a command, so
+    // each of its lines is a `#` comment, kept exactly as written after `# `.
     let md: string;
     before(async () => {
       md = await renderStaging(`
@@ -281,56 +275,50 @@ steps:
   - name: Post the schedule
     description: Post the schedule in the team channel.
     instruction: |
-      Paste this message, then record its permalink:
+      Copy and paste the message below, then record its permalink.
 
-${fenced('```text', '```', '      ')}
-  - name: Message in the description
-    description: |
-      Post the notice.
-${fenced('~~~ Text', '~~~', '      ')}
-  - name: Untagged fence
-    instruction: |
-${fenced('```', '```', '      ')}
-  - name: Shell fence
-    instruction: |
-${fenced('```bash', '```', '      ')}
-  - name: Rollback message
-    command: echo c
+      <@U00000000>
+      Hello team.
+      # a line that starts with a hash
+      <https://example.com/browse/OPS-0000|OPS-0000>
+  - name: Restart
+    command: echo restarted
     rollback:
       - instruction: |
           Post the rollback notice:
-${fenced('```text', '```', '          ')}
+          <@U00000000> rolled back
 `);
     });
 
-    it('keeps the instruction fence and every line of the message', () => {
+    it('prefixes every instruction line with `# ` (a blank line is `#`)', () => {
       assert.ok(
-        md.includes(
-          `# Post the schedule in the team channel.\nPaste this message, then record its permalink:\n\n${fenced('```text', '```', '')}\n`,
+        md.startsWith(
+          [
+            '# Post the schedule in the team channel.',
+            '# Copy and paste the message below, then record its permalink.',
+            '#',
+            '# <@U00000000>',
+            '# Hello team.',
+            '# # a line that starts with a hash',
+            '# <https://example.com/browse/OPS-0000|OPS-0000>',
+            '',
+            '# Restart',
+            'echo restarted',
+            '### rollback',
+            '# Post the rollback notice:',
+            '# <@U00000000> rolled back',
+            '',
+          ].join('\n'),
         ),
         md,
       );
     });
 
-    it('keeps a description ~~~text block fenced (tag in any case)', () => {
-      assert.ok(
-        md.includes(`# Post the notice.\n${fenced('~~~ Text', '~~~', '')}\n`),
-        md,
-      );
-    });
-
-    it('applies to a rollback entry', () => {
-      assert.ok(
-        md.includes(
-          `### rollback\nPost the rollback notice:\n${fenced('```text', '```', '')}\n`,
-        ),
-        md,
-      );
-    });
-
-    it('an untagged or shell fence is still stripped', () => {
-      assert.ok(md.includes(`# Untagged fence\n${MESSAGE.join('\n')}\n`), md);
-      assert.ok(md.includes(`# Shell fence\n${MESSAGE.join('\n')}\n`), md);
+    it('bash runs only the commands', () => {
+      const r = spawnSync('bash', ['-c', md], { encoding: 'utf-8' });
+      assert.strictEqual(r.stderr, '');
+      assert.strictEqual(r.status, 0);
+      assert.strictEqual(r.stdout, 'restarted\n');
     });
   });
 

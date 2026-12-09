@@ -230,7 +230,8 @@ The `--env` format renders `## Step N: <name>` headings, `**Command**`/`**Verify
 ## Minimal Markdown (`--minimal`)
 
 A plain cheat sheet for one environment, to read raw or paste from a terminal:
-no code fences, tables, front matter, labels or step numbers.
+no code fences, tables, front matter, labels or step numbers. It reads as a
+shell script: commands are the only lines that are not `#` comments.
 
 ```bash
 samaritan generate manual minimal-manual.yaml --env staging --minimal
@@ -258,9 +259,9 @@ kubectl rollout status deployment/web-server -n web-staging --timeout=300s
 | Part of a step | Renders as |
 |---|---|
 | Heading | `#` + the first line of the description outside a code block, or the name. Sub-steps use `##` |
-| Code block in the description | Its lines, raw, under the heading (a ```` ```text ```` block keeps its fence). Other description prose is left out |
+| Code block in the description | Its lines, raw, under the heading. Other description prose is left out |
 | `if:` | `### if <condition>`, right under the heading |
-| `instruction` | The raw lines, with matched ```` ``` ```` / `~~~` fence pairs removed, except a ```` ```text ```` block |
+| `instruction` | Each line as a `#` comment (`# ` + the line as written, `#` for a blank line), with matched ```` ``` ```` / `~~~` fence pairs removed. A message to paste (a `<@U…>` mention, a `<url\|label>` link) stays exact after the `# ` |
 | `command` | The raw lines. Only a fence around the whole command is removed: a fence line inside it (a heredoc, a quoted string) is content |
 | Variables | Always resolved, in commands, checks and `script:` paths (`substitute_vars: false` keeps them literal) |
 | `script` | One line: `bash <path>`. The path is relative to the operation file |
@@ -278,42 +279,9 @@ environment the file does not declare is refused. Without `-o` it writes
 is a Markdown layout only, so `-f confluence|adf|html`, `--gantt` and `--run`
 are refused.
 
-Rendered by a Markdown viewer (GitHub, VitePress, an IDE preview), consecutive
-command lines join into one paragraph, and a `#` comment inside a command
-becomes a heading. Use `--env` without `--minimal` when the manual will be read
-rendered.
-
-### Text to paste exactly: a ```` ```text ```` fence
-
-A message to paste as written (a chat post with a `<@U…>` mention or a
-`<url|label>` link) must keep its fence: in a viewer the link's brackets go,
-the lines join, and a line starting with `#` becomes a heading, so the pasted
-message is wrong. Fence it as ```` ```text ```` (or `~~~text`): `--minimal`
-keeps that fence and strips every other one. The other layouts keep all
-fences.
-
-````yaml
-- name: Announce in the production channel
-  instruction: |
-    Post this message in the release channel, exactly as written:
-
-    ```text
-    <@U00000000> web-server restarted in ${NAMESPACE}.
-    <https://example.com/browse/OPS-0000|OPS-0000>
-    ```
-````
-
-renders in the production minimal manual as:
-
-````markdown
-# Announce in the production channel
-Post this message in the release channel, exactly as written:
-
-```text
-<@U00000000> web-server restarted in web-production.
-<https://example.com/browse/OPS-0000|OPS-0000>
-```
-````
+Rendered by a Markdown viewer (GitHub, VitePress), consecutive command lines
+join into one paragraph, and every `#` line (instructions included) becomes a
+heading. Use `--env` without `--minimal` when the manual will be read rendered.
 
 ## Complete example
 

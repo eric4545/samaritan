@@ -465,8 +465,7 @@ describe('Generate Command', () => {
         md,
       );
       assert.ok(md.includes('### expect equals 5'), md);
-      // Only the ```text message keeps its fence (one pair).
-      assert.strictEqual(md.split('```').length - 1, 2, 'one fenced block');
+      assert.ok(!md.includes('```'), 'no code fences');
       assert.ok(!md.startsWith('---'), 'no front matter');
     });
 
@@ -491,36 +490,6 @@ describe('Generate Command', () => {
       assert.ok(staging.includes('-n web-staging'));
       assert.ok(!staging.includes('Announce'));
       assert.ok(production.includes('# Announce in the production channel'));
-    });
-
-    it('a ```text message keeps its fence; nothing else is fenced', () => {
-      const dir = makeDir();
-      const out = join(dir, 'prod.md');
-      const r = generate([
-        example,
-        '--env',
-        'production',
-        '--minimal',
-        '-o',
-        out,
-      ]);
-      assert.strictEqual(r.status, 0, r.stderr);
-      const md = readFileSync(out, 'utf-8');
-      assert.ok(
-        md.endsWith(
-          [
-            '# Announce in the production channel',
-            'Post this message in the release channel, exactly as written:',
-            '',
-            '```text',
-            '<@U00000000> web-server restarted in web-production.',
-            '<https://example.com/browse/OPS-0000|OPS-0000>',
-            '```',
-            '',
-          ].join('\n'),
-        ),
-        md,
-      );
     });
 
     it('a refusal exits non-zero with its reason on stderr', () => {

@@ -16,14 +16,12 @@ All notable changes to this project are documented here. This project follows
   `--all-envs`; a file with one environment needs no `--env`, and an
   undeclared one is refused. See `docs/generating-manuals.md` and
   `examples/minimal-manual.yaml`.
-- **`--minimal` keeps a ```` ```text ```` fence.** Every fence was stripped,
-  so a message meant to be pasted exactly (a `<@U…>` mention, a
-  `<url|label>` link, a line starting with `#`) was changed by any Markdown
-  viewer that opened the file: the link lost its brackets, the lines joined
-  into one paragraph and `#` became a heading, and the operator pasted a
-  wrong message. A block fenced as ```` ```text ```` or `~~~text` in an
-  instruction or description now keeps its fence; every other fence is
-  stripped as before.
+- **`--minimal` reads as bash: instruction lines are `#` comments.**
+  Instruction text sat in the file as bare lines, so pasting it into a
+  shell ran the prose, and a chat message to paste (a `<@U…>` mention is a
+  redirect) was a syntax error. Every instruction line is now `# <line>`
+  (`#` when blank), kept as written after the `# `. Commands are the only
+  lines that are not comments.
 - **A team glossary for the words a runbook uses.** `style/terminology`
   (a warning, also in `validate`) flags a term your team replaced, listed
   under `lint.glossary` as wrong term → replacement (`revert: rollback`).
