@@ -2,6 +2,7 @@ import type { CaptureRule, Step } from '../../models/operation';
 import { stepDisplayName } from '../step-walk';
 import { baseName, describeCommand, isBackup, mentionsAny } from './classify';
 import { hasOption, type NormalizedCommand } from './command-model';
+import { compareKeys, describeKey, type ResourceKey } from './resource-key';
 import {
   type AnyStep,
   commandHit,
@@ -297,6 +298,100 @@ const mutateWithoutVerify: OperationRule = {
         ),
       );
     });
+    return hits;
+  },
+};
+
+// ── read-back: a change is followed by a read of the same resource ─────────
+
+/** The steps with a command that run in `env`, in run order, variants applied. */
+function commandStepsIn(
+  ctx: OperationRuleContext,
+  env: string | undefined,
+): StepInfo[] {
+  const variantOf = new Map<StepInfo, StepInfo>();
+  if (env !== undefined) {
+    for (const info of ctx.all) {
+      if (info.base && !info.rollback && info.onlyEnv === env && info.text) {
+        variantOf.set(info.base, info);
+      }
+    }
+  }
+  const steps: StepInfo[] = [];
+  for (const info of ctx.forward) {
+    if (env !== undefined && !runsIn(info, env)) continue;
+    const effective = variantOf.get(info) ?? info;
+    if (effective.text) steps.push(effective);
+  }
+  return steps;
+}
+
+/** Does any of `reads` look at what `cmd` changed (or might it)? */
+function readsBack(
+  ctx: OperationRuleContext,
+  cmd: NormalizedCommand,
+  key: ResourceKey,
+  reads: NormalizedCommand[],
+): boolean {
+  return reads.some((read) => {
+    if (!ctx.tools.isRead(read)) return false;
+    const readKey = ctx.tools.resourceKey(read);
+    // A read the profile cannot place: same program → it may show it.
+    if (!readKey) return ctx.tools.sameTool(cmd, read);
+    return compareKeys(key, readKey) !== 'different';
+  });
+}
+
+const readBack: OperationRule = {
+  kind: 'operation',
+  id: 'flow/read-back',
+  tier: 3,
+  defaultSeverity: 'off',
+  presetSeverity: 'warning',
+  inValidate: 'warning',
+  description:
+    'A change to a named resource (`kubectl create deployment web`, `aws secretsmanager create-secret --name x`, `systemctl restart nginx`, `sed -i … app.conf`) that no later command in the same step or the next one reads back (`kubectl get deployment web`, `describe-secret --secret-id x`, `systemctl is-active nginx`, `cat app.conf`). An `expect` on the change itself does not count: it checks what the command printed, not the resource. Checked per environment. Commands whose resource the text does not name (`kubectl apply -f`) are left to `flow/mutate-without-verify`.',
+  check(ctx) {
+    const envs: (string | undefined)[] =
+      ctx.environments.length > 0 ? ctx.environments : [undefined];
+    /** Per changing command: the environments it runs in, and those not read back. */
+    const seen = new Map<
+      NormalizedCommand,
+      { info: StepInfo; key: ResourceKey; runs: string[]; missed: string[] }
+    >();
+    for (const env of envs) {
+      const steps = commandStepsIn(ctx, env);
+      steps.forEach((info, k) => {
+        info.commands.forEach((cmd, c) => {
+          if (!ctx.tools.needsReadBack(cmd)) return;
+          const key = ctx.tools.resourceKey(cmd);
+          if (!key || (!key.whole && key.names.length === 0)) return;
+          const entry = seen.get(cmd) ?? { info, key, runs: [], missed: [] };
+          seen.set(cmd, entry);
+          if (env !== undefined) entry.runs.push(env);
+          const later = [
+            ...info.commands.slice(c + 1),
+            ...(steps[k + 1]?.commands ?? []),
+          ];
+          if (!readsBack(ctx, cmd, key, later)) entry.missed.push(env ?? '');
+        });
+      });
+    }
+    const hits: RuleHit[] = [];
+    for (const [cmd, { info, key, runs, missed }] of seen) {
+      if (missed.length === 0) continue;
+      const where =
+        runs.length > 0 && missed.length < ctx.environments.length
+          ? ` in ${missed.map((e) => `'${e}'`).join(', ')}`
+          : '';
+      hits.push(
+        commandHit(
+          info,
+          cmd,
+          `\`${describeCommand(cmd, ctx.tools)}\` changes ${describeKey(key)}, and nothing in this step or the next reads it back${where} (a get, describe, status or cat of the same resource)`,
+        ),
+      );
+    }
     return hits;
   },
 };
@@ -876,6 +971,7 @@ export const FLOW_RULES: OperationRule[] = [
   captureGroupOob,
   sessionUndeclared,
   mutateWithoutVerify,
+  readBack,
   noRollbackOnMutate,
   stsBeforeMutate,
   waitAfterAsync,

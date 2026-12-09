@@ -191,6 +191,56 @@ sub-steps) and, where it matters, once per environment, using `when:`:
   `systemctl restart`, …) with no check on it or the next step, or with no
   rollback anywhere.
 
+### Read back what you changed
+
+`flow/read-back` (opt-in, tier 3) asks for proof that a change landed: a
+command that changes a named resource must be followed, later in the same step
+or in the next one, by a command that **reads that same resource**. An
+`expect` on the change itself does not count: it checks what the command
+printed ("created"), not the resource.
+
+```yaml
+- name: Create the deployment
+  command: kubectl -n web create deployment web-server --image=nginx:1.27
+  expect: { contains: created }       # checks the message, not the deployment
+- name: Check it
+  command: kubectl -n web get pods    # flow/read-back: pods are another resource
+```
+
+Reading `kubectl -n web rollout status deployment/web-server` in the second
+step makes it pass. How lint decides two commands are about the same
+resource:
+
+| The text says | Result |
+| --- | --- |
+| Same kind and name: `create deployment web-server` → `get deploy/web-server` (`deploy`, `deployments`, `deployment.apps` are one kind) | read back |
+| A listing of the kind: `kubectl get deploy`, `helm list` | read back |
+| Different identifier options for one name: `create-secret --name x` → `describe-secret --secret-id x` | read back (aws: same service, same value) |
+| A directory or prefix above the path: `sed -i … /etc/web/app.conf` → `ls -l /etc/web` | read back |
+| Another kind or name: `get pods`, `get deploy api-gateway` | **not** read back |
+| The same `-n` / `--context` / `--region` / `--profile` option with another value | **not** read back |
+| A variable on one side only (`deploy/${APP}` vs `deploy/web-server`), a scope option on one side only, `kubectl get all` | cannot tell: passes |
+| The change names nothing (`kubectl apply -f web.yaml`, `git push` with no ref) | not checked (`flow/mutate-without-verify` still is) |
+
+It is checked once per environment: a read whose step has `when: [staging]`
+does not read back a change that also runs in production ("reads it back in
+'production'"), and `variants.<env>` commands are used where they apply.
+Built in: `kubectl` (get, describe, wait, rollout status), `helm` (status,
+get, list), `aws` (describe-, get-, list-, head-, wait, `s3 ls`), `systemctl`
+and `service` (status, is-active, …), `git push` (ls-remote, log), `crontab`
+(`-l`), and file changes by `sed -i`, `mv`, `chmod`, `chown` (ls, cat, grep,
+stat, diff, sha256sum, …). Removing a file (`rm`) needs no read-back. Teach
+it your own tools with `reads` and `resources` under `lint.tools` (below).
+
+`shell/secret-printed` (opt-in, tier 2) is the other half of reading a secret
+back: `aws secretsmanager get-secret-value`, `aws ssm get-parameter
+--with-decryption` and `kubectl get secret … -o yaml|json|jsonpath` print the
+value into the pane, the captured evidence and `report.md`. Compare it
+instead: pipe it into a digest (`| sha256sum`), `grep -q` or `wc`, capture it
+with `X=$( … )`, redirect it to a file, or read the metadata
+(`describe-secret`, `kubectl get secret web-db` without `-o`). See
+`examples/lint/read-back/` for an operation that does both.
+
 The opt-in ordering rules match identifiers where the command writes them: a
 snapshot counts as the backup only for the resource it names
 (`--db-instance-identifier web-db`), a `wait` only for its `--stack-name`, an
@@ -376,6 +426,26 @@ earlier `web-ctl snapshot create --app web-server` (`flow/backup-before-delete`,
 matched by `--app`), `web-ctl` is a known program, and `banned:` /
 `required:` patterns parse it with its options.
 
+To make `flow/read-back` check `web-ctl`, say which verbs read and how a
+command names its app:
+
+```yaml
+lint:
+  tools:
+    - binaries: [web-ctl]
+      value_options: [--cluster]
+      mutating: ['deploy|rollback|scale']
+      reads: [status]
+      resources:
+        - kind: app
+          name_options: [--app]       # `--app web-server` names the app
+      scope_options: [[--cluster]]    # another cluster is another app
+```
+
+`web-ctl --cluster c1 deploy --app web-server` is then read back by
+`web-ctl --cluster c1 status --app web-server` in the same or the next step,
+and not by `status --app api-gateway` or `--cluster c2`.
+
 | Key | Meaning |
 | --- | --- |
 | `binaries` | Program names the profile applies to (required). |
@@ -385,6 +455,12 @@ matched by `--app`), `web-ctl` is a known program, and `banned:` /
 | `dry_run` | Verbs (usually an option, `{ option: --plan }`) that make a mutating invocation a preview: lint then does not count it as a change. Built in for `kubectl --dry-run` (any value but `none`). |
 | `resource_options` / `resource_operand` | Options (they take a value) or the operand index that name a resource. |
 | `output_options` | Option whose value is the output format (`expect/json-shape`). |
+| `reads` | Verbs that only read state (`flow/read-back`). |
+| `resources` | How invocations name what they act on, a list where the first entry whose `verb` matches is used: `kind` (fixed), `kind_at` (operand index holding the kind; `kind/name` there gives both), `kind_prefix`, `name_at` (operand index; default right after the kind), `name_rest` (every operand from `name_at`), `name_options` (options whose value is a name; they take a value), `name_options_match` (a regex over option names), `name_matches` (a regex over operands), `name_pattern` (a regex whose group 1 is the name kept). |
+| `scope_options` | Lists of option spellings that scope a resource (`[[-n, --namespace], [--context]]`): two commands that give different values act on different resources. |
+| `kind_aliases` | Kind spellings folded to one (`dep: deployment`). |
+| `read_back_exempt` | Mutating verbs that need no read-back. |
+| `secret_reads` / `hides_input` | Verbs that print a secret's value, and verbs that consume their input without printing it (`shell/secret-printed`). |
 
 A verb is words matched against the start of the operands: `*` inside a word
 is any text, `|` separates alternatives, a lone `*` is any one word, `''` is

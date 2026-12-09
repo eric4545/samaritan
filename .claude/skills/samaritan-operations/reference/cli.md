@@ -45,7 +45,15 @@ directory or example ships with this repo today.
   `var/colon-unresolved`, `cmd/*`, `analysis/unsupported`), between steps
   (`flow/*`: forward-var, unproduced-capture (per env, "may not execute"),
   capture-group-oob, session-undeclared, mutate-without-verify,
-  no-rollback-on-mutate, + opt-in ordering heuristics), expect vs command
+  no-rollback-on-mutate, + opt-in ordering heuristics and opt-in
+  `flow/read-back`: a change to a named resource must be read back (get /
+  describe / status / cat of the SAME kind + name, same `-n`/`--context`/
+  `--region`) later in its step or in the next one, per env; an `expect` on
+  the change alone does not count; unknown (variable on one side, no name,
+  `apply -f`) passes; `rm` exempt), opt-in `shell/secret-printed`
+  (`get-secret-value`, `ssm get-parameter --with-decryption`, `kubectl get
+  secret -o yaml|json|jsonpath` not piped into a digest / `grep -q` / `wc`,
+  not in `$( )`, not redirected), expect vs command
   (`expect/contains-vs-matches`, `json-shape`, `multiline-contains`),
   instruction prose (`instruction/vague-decision`: "consider pausing",
   "surface them", "as needed"/"as appropriate"/"if necessary" next to an
@@ -110,8 +118,13 @@ directory or example ships with this repo today.
 - Tool profiles (`src/lib/lint/tools/`): per-program data (option spec,
   `mutating` / `backup` / `deletes_data` verbs, `dry_run` (invocations that only
   preview, e.g. kubectl `--dry-run` built in), `resource_options`,
-  `output_options`). Teams add/extend with `lint.tools` (`binaries`,
-  `value_options`, `verb_depth`, …); verbs: words vs operands, `*` in a word,
+  `output_options`, and for read-back `reads`, `resources` (first matching
+  entry: `kind`, `kind_at`, `kind_prefix`, `name_at`, `name_rest`,
+  `name_options`, `name_options_match`, `name_matches`, `name_pattern`),
+  `scope_options`, `kind_aliases`, `read_back_exempt`, `secret_reads`,
+  `hides_input`). Teams add/extend with `lint.tools` (`binaries`,
+  `value_options`, `verb_depth`, …; name and scope options take a value
+  automatically); verbs: words vs operands, `*` in a word,
   `a|b`, lone `*` = a word, `''` = any; or `{verb, option, matches,
   any_operand, redirect}`. Same-program profiles merge (lists add). No JS
   plugins (configs never run code).

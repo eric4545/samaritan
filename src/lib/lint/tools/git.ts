@@ -44,4 +44,23 @@ export const GIT: ToolProfile = {
     subcommandDefault: { combineShort: true },
   },
   mutating: ['push|commit|merge|rebase|reset|revert'],
+  reads: ['ls-remote|log|show|rev-parse'],
+  resources: [
+    // `push origin HEAD:main`, `ls-remote origin main` → `main`.
+    {
+      verb: 'push|ls-remote',
+      kind: 'ref',
+      nameAt: 2,
+      nameRest: true,
+      namePattern: '^(?:.*:)?(?:refs/(?:heads|tags)/)?(.+)$',
+    },
+    // `log origin/main` → `main`.
+    {
+      verb: 'log|show|rev-parse',
+      kind: 'ref',
+      nameAt: 1,
+      nameRest: true,
+      namePattern: '^(?:[^/]+/)?(.+)$',
+    },
+  ],
 };

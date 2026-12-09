@@ -7,6 +7,29 @@ All notable changes to this project are documented here. This project follows
 
 ### Added
 
+- **Read back what you changed (`flow/read-back`, opt-in).** A step that
+  changes a named resource (`kubectl create deployment web-server`,
+  `aws secretsmanager put-secret-value --secret-id x`, `systemctl restart
+  nginx`, `sed -i … app.conf`) must be followed, in the same step or the
+  next, by a command that reads that same resource back (`kubectl rollout
+  status deployment/web-server`, `describe-secret --secret-id x`,
+  `systemctl is-active nginx`, `grep … app.conf`). An `expect` on the change
+  alone does not count, a read of another kind, name, namespace or region
+  does not count, and it is checked per environment. When the text cannot
+  tell (a variable on one side, `kubectl apply -f`), it passes. Turn it on
+  with `flow/read-back: warning` or `samaritan:all`.
+- **Secrets read back without printing them (`shell/secret-printed`,
+  opt-in).** `aws secretsmanager get-secret-value`, `aws ssm get-parameter
+  --with-decryption` and `kubectl get secret -o yaml|json|jsonpath` print the
+  value into the pane, the evidence and `report.md`. Piping into a digest
+  (`| sha256sum`), `grep -q` or `wc`, capturing with `$( … )`, or
+  redirecting to a file passes.
+- **Tool profiles describe resources.** `lint.tools` takes `reads`,
+  `resources` (how an invocation names its kind and name), `scope_options`,
+  `kind_aliases`, `read_back_exempt`, `secret_reads` and `hides_input`, so a
+  team's own CLI is checked like `kubectl`. See `docs/linting.md` and
+  `examples/lint/read-back/`.
+
 - **A minimal Markdown manual.** `generate manual --env <name> --minimal`
   writes a plain cheat sheet: a one-line `#` heading per step, the raw
   command with variables resolved, and one `### expect <check>` line per

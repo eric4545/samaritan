@@ -46,6 +46,8 @@ export const AWS: ToolProfile = {
       '--summarize',
       '--force',
       '--delete',
+      '--with-decryption',
+      '--no-with-decryption',
     ],
   },
   mutating: [
@@ -61,4 +63,25 @@ export const AWS: ToolProfile = {
   ],
   resourceOperands: { matches: '^s3://' },
   output: { options: ['--output'] },
+  reads: ['* describe-*|get-*|list-*|head-*|wait', 's3 ls'],
+  resources: [
+    {
+      // `aws <service> …`: the service is the kind, every identifier option
+      // a name (`create-secret --name x` and `describe-secret --secret-id x`
+      // both name `x`), and `s3://…` operands.
+      kindAt: 0,
+      kindPrefix: 'aws:',
+      nameOptions: ['--name', '--bucket', '--key', '--function-name'],
+      nameOptionsMatch: '^--[a-z-]*-(names?|ids?|identifiers?|arns?|urls?)$',
+      nameMatches: '^s3://',
+    },
+  ],
+  scopeOptions: [['--region'], ['--profile']],
+  secretReads: [
+    'secretsmanager get-secret-value',
+    {
+      verb: 'ssm get-parameter|get-parameters|get-parameters-by-path',
+      option: '--with-decryption',
+    },
+  ],
 };

@@ -3,7 +3,7 @@ import { dirname, join, resolve } from 'node:path';
 import Ajv from 'ajv';
 import yaml from 'js-yaml';
 import { compilePattern } from './command-model';
-import type { ToolProfile, Verb } from './tools/types';
+import type { ResourceRule, ToolProfile, Verb } from './tools/types';
 
 export type RuleSetting = 'off' | 'warning' | 'error';
 
@@ -105,6 +105,26 @@ const VERB = {
 
 const VERB_LIST = { type: 'array', items: VERB } as const;
 
+const INDEX = { type: 'integer', minimum: 0 } as const;
+
+/** A `lint.tools[].resources` entry: how an invocation names its resource. */
+const RESOURCE = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    verb: VERB,
+    kind: { type: 'string', minLength: 1 },
+    kind_at: INDEX,
+    kind_prefix: { type: 'string' },
+    name_at: INDEX,
+    name_rest: { type: 'boolean' },
+    name_options: OPTION_LIST,
+    name_options_match: { type: 'string' },
+    name_matches: { type: 'string' },
+    name_pattern: { type: 'string' },
+  },
+} as const;
+
 /** A `lint.tools` entry: a tool profile in YAML (snake_case). */
 const TOOL = {
   type: 'object',
@@ -124,6 +144,16 @@ const TOOL = {
     resource_options: OPTION_LIST,
     resource_operand: { type: 'integer', minimum: 0 },
     output_options: OPTION_LIST,
+    reads: VERB_LIST,
+    read_back_exempt: VERB_LIST,
+    resources: { type: 'array', items: RESOURCE },
+    scope_options: { type: 'array', items: { ...OPTION_LIST, minItems: 1 } },
+    kind_aliases: {
+      type: 'object',
+      additionalProperties: { type: 'string', minLength: 1 },
+    },
+    secret_reads: VERB_LIST,
+    hides_input: VERB_LIST,
   },
 } as const;
 
@@ -191,6 +221,18 @@ interface RawVerb {
   any_operand?: string[];
   redirect?: boolean;
 }
+interface RawResource {
+  verb?: string | RawVerb;
+  kind?: string;
+  kind_at?: number;
+  kind_prefix?: string;
+  name_at?: number;
+  name_rest?: boolean;
+  name_options?: string[];
+  name_options_match?: string;
+  name_matches?: string;
+  name_pattern?: string;
+}
 interface RawTool {
   binaries: string[];
   value_options?: string[];
@@ -205,6 +247,13 @@ interface RawTool {
   resource_options?: string[];
   resource_operand?: number;
   output_options?: string[];
+  reads?: (string | RawVerb)[];
+  read_back_exempt?: (string | RawVerb)[];
+  resources?: RawResource[];
+  scope_options?: string[][];
+  kind_aliases?: Record<string, string>;
+  secret_reads?: (string | RawVerb)[];
+  hides_input?: (string | RawVerb)[];
 }
 
 type LintSection = Partial<Omit<LintConfig, 'source' | 'tools'>> & {
@@ -212,17 +261,24 @@ type LintSection = Partial<Omit<LintConfig, 'source' | 'tools'>> & {
   tools?: RawTool[];
 };
 
+function checkRegex(
+  key: string,
+  value: string | undefined,
+  label: string,
+): void {
+  if (value === undefined) return;
+  try {
+    new RegExp(value);
+  } catch {
+    throw new LintConfigError(
+      `${label}: lint.tools: \`${key}: ${value}\` is not a valid regex`,
+    );
+  }
+}
+
 function toVerb(raw: string | RawVerb, label: string): Verb {
   if (typeof raw === 'string') return raw;
-  if (raw.matches !== undefined) {
-    try {
-      new RegExp(raw.matches);
-    } catch {
-      throw new LintConfigError(
-        `${label}: lint.tools: \`matches: ${raw.matches}\` is not a valid regex`,
-      );
-    }
-  }
+  checkRegex('matches', raw.matches, label);
   return {
     verb: raw.verb,
     option: raw.option,
@@ -232,19 +288,40 @@ function toVerb(raw: string | RawVerb, label: string): Verb {
   };
 }
 
+function toResource(raw: RawResource, label: string): ResourceRule {
+  checkRegex('name_options_match', raw.name_options_match, label);
+  checkRegex('name_matches', raw.name_matches, label);
+  checkRegex('name_pattern', raw.name_pattern, label);
+  return {
+    verb: raw.verb === undefined ? undefined : toVerb(raw.verb, label),
+    kind: raw.kind,
+    kindAt: raw.kind_at,
+    kindPrefix: raw.kind_prefix,
+    nameAt: raw.name_at,
+    nameRest: raw.name_rest,
+    nameOptions: raw.name_options,
+    nameOptionsMatch: raw.name_options_match,
+    nameMatches: raw.name_matches,
+    namePattern: raw.name_pattern,
+  };
+}
+
 /** A `lint.tools` entry → a tool profile (the same shape as the built-ins). */
 export function toolProfile(raw: RawTool, label = 'lint'): ToolProfile {
   const verbs = (list?: (string | RawVerb)[]) =>
     list?.map((v) => toVerb(v, label));
+  const valued = [
+    ...(raw.value_options ?? []),
+    ...(raw.resource_options ?? []),
+    ...(raw.resources ?? []).flatMap((r) => r.name_options ?? []),
+    ...(raw.scope_options ?? []).flat(),
+  ];
   return {
     id: raw.binaries.join(','),
     binaries: raw.binaries,
     spec: {
-      // A resource option names something, so it takes a value.
-      valueOptions:
-        raw.value_options || raw.resource_options
-          ? [...(raw.value_options ?? []), ...(raw.resource_options ?? [])]
-          : undefined,
+      // An option that names a resource or a scope takes a value.
+      valueOptions: valued.length > 0 ? valued : undefined,
       booleanOptions: raw.boolean_options,
       longTakesValue: raw.long_options_take_value,
       combineShort: raw.combine_short,
@@ -260,6 +337,13 @@ export function toolProfile(raw: RawTool, label = 'lint'): ToolProfile {
         ? { index: raw.resource_operand }
         : undefined,
     output: raw.output_options ? { options: raw.output_options } : undefined,
+    reads: verbs(raw.reads),
+    readBackExempt: verbs(raw.read_back_exempt),
+    resources: raw.resources?.map((r) => toResource(r, label)),
+    scopeOptions: raw.scope_options,
+    kindAliases: raw.kind_aliases,
+    secretReads: verbs(raw.secret_reads),
+    hidesInput: verbs(raw.hides_input),
   };
 }
 

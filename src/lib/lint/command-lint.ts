@@ -1,4 +1,4 @@
-import { editDistance, shellVarsIn } from './classify';
+import { describeCommand, editDistance, shellVarsIn } from './classify';
 import {
   compilePattern,
   hasOption,
@@ -172,6 +172,47 @@ const envEcho: CommandRule = {
         ),
       );
     }
+    return hits;
+  },
+};
+
+/** Writes stdout to a file (`> out`, `>> out`, `1> out`, `&> out`). */
+const redirectsStdout = (cmd: NormalizedCommand): boolean =>
+  cmd.redirects.some((r) => /^(1?>>?|&>>?|>\|)$/.test(r.op));
+
+const secretPrinted: CommandRule = {
+  kind: 'command',
+  id: 'shell/secret-printed',
+  tier: 2,
+  defaultSeverity: 'off',
+  presetSeverity: 'warning',
+  inValidate: 'warning',
+  description:
+    "A command that reads a secret's value (`aws secretsmanager get-secret-value`, `aws ssm get-parameter --with-decryption`, `kubectl get secret -o yaml`) and prints it: the value lands in the pane, the captured evidence and `report.md`. Pipe it into a digest (`sha256sum`) or `grep -q` to compare it, capture it with `$( … )`, or read the metadata instead (`describe-secret`).",
+  check(ctx) {
+    const hits: RuleHit[] = [];
+    ctx.commands.forEach((cmd, k) => {
+      if (!ctx.tools.isSecretRead(cmd)) return;
+      // `X=$(…)` keeps the value in a variable.
+      if (cmd.context === 'substitution') return;
+      const pipeline = [cmd];
+      for (const next of ctx.commands.slice(k + 1)) {
+        if (next.prefix !== '|' || next.context !== cmd.context) break;
+        pipeline.push(next);
+      }
+      const hidden = pipeline.some(
+        (stage, i) =>
+          redirectsStdout(stage) || (i > 0 && ctx.tools.hidesInput(stage)),
+      );
+      if (hidden) return;
+      hits.push(
+        commandHit(
+          ctx,
+          cmd,
+          `\`${describeCommand(cmd, ctx.tools)}\` prints the secret's value into the pane, the evidence and report.md; pipe it into a digest (\`| sha256sum\`) to compare it, or read its metadata instead`,
+        ),
+      );
+    });
     return hits;
   },
 };
@@ -808,6 +849,7 @@ export const COMMAND_RULES: CommandRule[] = [
   errexit,
   argvValueExposure,
   envEcho,
+  secretPrinted,
   unguardedRmRf,
   tmuxKill,
   tmuxInput,

@@ -1,4 +1,5 @@
 import type { NormalizedCommand } from '../command-model';
+import { type ResourceKey, resourceKeyOf } from '../resource-key';
 import { BUILTIN_PROFILES } from './index';
 import { anyVerbMatches } from './match';
 import type { BinarySpec, ToolProfile } from './types';
@@ -47,6 +48,14 @@ function mergeProfiles(a: ToolProfile, b: ToolProfile): ToolProfile {
       ...(b.resourceOptions ?? []),
     ]),
     resourceOperands: b.resourceOperands ?? a.resourceOperands,
+    reads: [...(a.reads ?? []), ...(b.reads ?? [])],
+    readBackExempt: [...(a.readBackExempt ?? []), ...(b.readBackExempt ?? [])],
+    // First match wins: the later profile's (a team's) entries come first.
+    resources: [...(b.resources ?? []), ...(a.resources ?? [])],
+    scopeOptions: [...(a.scopeOptions ?? []), ...(b.scopeOptions ?? [])],
+    kindAliases: { ...(a.kindAliases ?? {}), ...(b.kindAliases ?? {}) },
+    secretReads: [...(a.secretReads ?? []), ...(b.secretReads ?? [])],
+    hidesInput: [...(a.hidesInput ?? []), ...(b.hidesInput ?? [])],
     output:
       a.output || b.output
         ? {
@@ -112,6 +121,40 @@ export class ToolRegistry {
       anyVerbMatches(profile?.mutating, cmd) &&
       !anyVerbMatches(profile?.dryRun, cmd)
     );
+  }
+
+  /** An invocation that only reads state (`kubectl get`, `aws … describe-*`). */
+  isRead(cmd: NormalizedCommand): boolean {
+    return anyVerbMatches(this.profile(cmd.executable)?.reads, cmd);
+  }
+
+  /** A state change whose result a later read should show (`flow/read-back`). */
+  needsReadBack(cmd: NormalizedCommand): boolean {
+    return (
+      this.isMutating(cmd) &&
+      !anyVerbMatches(this.profile(cmd.executable)?.readBackExempt, cmd)
+    );
+  }
+
+  /** What the command acts on, as its text says; undefined when unknown. */
+  resourceKey(cmd: NormalizedCommand): ResourceKey | undefined {
+    return resourceKeyOf(cmd, this.profile(cmd.executable));
+  }
+
+  /** An invocation that prints a secret's value. */
+  isSecretRead(cmd: NormalizedCommand): boolean {
+    return anyVerbMatches(this.profile(cmd.executable)?.secretReads, cmd);
+  }
+
+  /** Consumes its input without printing it (`sha256sum`, `grep -q`). */
+  hidesInput(cmd: NormalizedCommand): boolean {
+    return anyVerbMatches(this.profile(cmd.executable)?.hidesInput, cmd);
+  }
+
+  /** Both programs are described by the same (merged) profile. */
+  sameTool(a: NormalizedCommand, b: NormalizedCommand): boolean {
+    const profile = this.profile(a.executable);
+    return profile !== undefined && profile === this.profile(b.executable);
   }
 
   isBackup(cmd: NormalizedCommand): boolean {

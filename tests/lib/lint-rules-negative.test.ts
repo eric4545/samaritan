@@ -174,6 +174,36 @@ describe('family B: cases that must not fire', () => {
     ]);
     silent('flow/mutate-without-verify', [s('kubectl get pods')]);
   });
+  it('flow/read-back: the resource is read back, or the text cannot tell', () => {
+    silent('flow/read-back', [
+      s('kubectl create deployment web-server --image=nginx'),
+      s('kubectl rollout status deploy/web-server'),
+    ]);
+    silent('flow/read-back', [
+      s('aws secretsmanager create-secret --name web-server/db'),
+      s('aws secretsmanager describe-secret --secret-id web-server/db'),
+    ]);
+    silent('flow/read-back', [
+      s("sed -i 's/2/4/' /etc/web/app.conf && grep workers /etc/web/app.conf"),
+    ]);
+    silent('flow/read-back', [s('kubectl apply -f web.yaml')]);
+    silent('flow/read-back', [s('rm -rf /tmp/web-build')]);
+    silent('flow/read-back', [
+      s('kubectl scale deploy/${APP} --replicas=3'),
+      s('kubectl get deploy/web-server'),
+    ]);
+  });
+  it('shell/secret-printed: the value is hashed, captured or not read', () => {
+    silent('shell/secret-printed', [
+      s(
+        'aws secretsmanager get-secret-value --secret-id web-server/db --query SecretString --output text | sha256sum',
+      ),
+    ]);
+    silent('shell/secret-printed', [
+      s('aws secretsmanager describe-secret --secret-id web-server/db'),
+    ]);
+    silent('shell/secret-printed', [s('kubectl get secret web-db')]);
+  });
   it('flow/sts-before-mutate: distinct "may not execute" finding', () => {
     silent('flow/sts-before-mutate', [
       s('aws sts get-caller-identity'),

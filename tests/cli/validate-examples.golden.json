@@ -75,6 +75,10 @@
     "valid": true,
     "errors": 0
   },
+  "examples/lint/read-back/rotate-db-password.yaml": {
+    "valid": true,
+    "errors": 0
+  },
   "examples/lint/release.yaml": {
     "valid": true,
     "errors": 0

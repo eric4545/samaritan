@@ -14,7 +14,8 @@ paths:
 |---|---|---|
 | Lexer | `shell-lexer.ts` | Shell text → simple commands. No expansion, ever (determinism). |
 | Command model | `command-model.ts` | argv → executable / options / operands / assignments / redirects, using a `SpecLookup`. Patterns (`banned:`/`required:`). |
-| Tool profiles | `tools/*.ts`, `tools/registry.ts` | Everything lint knows about a program, as data: option spec, verbs that mutate / back up / delete data, resource options, output format. |
+| Tool profiles | `tools/*.ts`, `tools/registry.ts` | Everything lint knows about a program, as data: option spec, verbs that mutate / back up / delete data / read / print a secret / hide their input, resource options, how an invocation names its resource (`resources`, `scopeOptions`, `kindAliases`), output format. |
+| Resource keys | `resource-key.ts` | `resourceKeyOf(cmd, profile)` → `{kind, names, whole, scope}` from a profile's `resources`; `compareKeys` → `same` / `different` / `unknown` (variable on one side, scope on one side, kind `*`). Generic: never names a tool. |
 | Rules | `command-lint.ts` (family A), `step-dataflow.ts` (B), `expect-consistency.ts` (C), `instruction-lint.ts` (step prose: `instruction/vague-decision`, `style/terminology`; phrase lists and the glossary are data), `existing-rules.ts` (validate checks) | One rule = id + tier + default severity + `check`. |
 | Registry, presets | `rules.ts` | The canonical list of rule ids; `samaritan:recommended|strict|all`. |
 | Engine | `engine.ts` | Builds step infos (variants included), runs rules, locates (`source-index.ts`), suppresses, sorts. Wraps a crashing rule in `LintRuleError`. |
@@ -24,7 +25,12 @@ paths:
 
 Ask `ctx.tools` (a `ToolRegistry`: built-in profiles + the team's
 `lint.tools`): `isMutating`, `isBackup` (via `classify.ts`), `isDataDeletion`,
-`resourceIds`, `outputFormat`, `verbDepth`, `specOf`. To teach lint a tool,
+`resourceIds`, `outputFormat`, `verbDepth`, `specOf`, and for pairing two
+commands about one resource `isRead`, `needsReadBack`, `resourceKey`,
+`sameTool`, `isSecretRead`, `hidesInput`. `resourceIds` (loose, used by the
+ordering heuristics) and `resourceKey` (kind + names + scope, used by
+`flow/read-back`) are separate on purpose: changing `resourceIds` moves the
+output of existing rules. To teach lint a tool,
 add or extend a profile in `tools/` (and list it in `tools/index.ts`), never a
 `switch` in a rule. `classify.ts` holds only generic helpers. Parse commands
 with `ctx.tools.specOf` (`parseCommands`, `normalizeCommand`,
@@ -71,3 +77,17 @@ never listed, e.g. `id`, `tags`). A test greps `rawOperation.<key>` in the
 parser, so a new key read there must be added to the schema or that list.
 `x-…` keys are allowed (anchor holders). A path hit can name a key with
 `field` (`path: []`, `field: key`), so `line:col` points at the key itself.
+
+## `flow/read-back`: what counts
+
+A command with `needsReadBack` and a resource key (`whole`, or at least one
+name) must be followed, later in its own step or in the next step WITH a
+command, by an `isRead` command whose key is not `different`
+(`compareKeys`); a read with no key counts only when it is the same program
+(`sameTool`). Checked once per environment over `commandStepsIn(ctx, env)`
+(forward steps that run in `env`, with the `variants.<env>` command where one
+is set). The message names the environments that miss the read-back
+whenever they are not all of the operation's environments. Forward steps only: rollback entries are not checked. An `expect` /
+`confirm` never counts (product decision: it checks the command's own
+output). New tool knowledge goes in the profile (`reads`, `resources`), not in
+the rule.
