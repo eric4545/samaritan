@@ -138,28 +138,3 @@ describe('every command prints the field, not just validate (#118)', () => {
     });
   }
 });
-
-describe('options.verbatim (--minimal keeps a paste-exact fence)', () => {
-  it('is accepted on a step, a variant and a rollback entry', () => {
-    assert.deepStrictEqual(
-      errorsFor([
-        {
-          name: 'Post',
-          instruction: 'Post:\n```\nhello\n```',
-          options: { verbatim: true },
-          variants: { sbx: { options: { verbatim: false } } },
-          rollback: [{ instruction: 'Undo', options: { verbatim: true } }],
-        },
-      ]),
-      [],
-    );
-  });
-
-  it('must be a boolean', () => {
-    const errors = errorsFor([
-      { name: 'Post', instruction: 'x', options: { verbatim: 'yes' } },
-    ]);
-    assert.strictEqual(errors.length, 1, errors.join('\n'));
-    assert.match(errors[0], /options\.verbatim: must be boolean/);
-  });
-});

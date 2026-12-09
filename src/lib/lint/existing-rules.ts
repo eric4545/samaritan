@@ -4,7 +4,6 @@ import yaml from 'js-yaml';
 import type { Operation, Step } from '../../models/operation';
 import { OPERATION_TOP_LEVEL_KEYS } from '../../validation/schema-validator';
 import { BUILTIN_VARIABLE_NAMES } from '../builtin-variables';
-import { hasFencedBlock } from '../code-fence';
 import {
   findDiscardedVerifyKeysInFile,
   formatDiscardedVerifyFinding,
@@ -156,33 +155,6 @@ function unusedFields(step: {
     ]);
   }
   return found;
-}
-
-type FencedText = {
-  options?: { verbatim?: boolean };
-  instruction?: string;
-  description?: string;
-};
-
-/**
- * `options.verbatim` keeps fences in the minimal manual: with none in the
- * step's `instruction` or `description` it does nothing. A variant sets only
- * what it overrides, so its text falls back to its base step's.
- */
-function verbatimWithoutFence(
-  step: FencedText,
-  base?: FencedText,
-): [field: string, message: string] | undefined {
-  if (step.options?.verbatim !== true) return undefined;
-  const instruction = step.instruction ?? base?.instruction;
-  const description = step.description ?? base?.description;
-  if (hasFencedBlock(instruction) || hasFencedBlock(description)) {
-    return undefined;
-  }
-  return [
-    'options',
-    '`options.verbatim` keeps code fences in `generate manual --minimal`, but this step has no fenced block in its `instruction` or `description`. Put the text to paste exactly in a ``` fence.',
-  ];
 }
 
 /** Top-level keys of the operation file that nothing reads (`x-…` allowed). */
@@ -565,19 +537,15 @@ export const EXISTING_RULES: OperationRule[] = [
     defaultSeverity: 'warning',
     inValidate: 'warning',
     description:
-      'A field the parser accepts but nothing reads: step `retry`, `env`, `manual_override`, `manual_instructions`, any `approval` key but `required` (and `allow_skip` on a `type: approval` step), `options.verbatim` with no fenced block to keep; top-level `tags`, `matrix`, `reporting`, `last_executed`.',
+      'A field the parser accepts but nothing reads: step `retry`, `env`, `manual_override`, `manual_instructions`, any `approval` key but `required` (and `allow_skip` on a `type: approval` step); top-level `tags`, `matrix`, `reporting`, `last_executed`.',
     check: (ctx) => [
-      ...ctx.all.flatMap((info) => {
-        const verbatim = verbatimWithoutFence(info.step, info.base?.step);
-        return [
-          ...unusedFields(info.step),
-          ...(verbatim ? [verbatim] : []),
-        ].map(([field, message]) => ({
+      ...ctx.all.flatMap((info) =>
+        unusedFields(info.step).map(([field, message]) => ({
           message: `step "${info.stepName}": ${message}`,
           step: info.step,
           field,
-        }));
-      }),
+        })),
+      ),
       ...unusedTopLevelKeys(ctx.operationFile).map(([key, message]) => ({
         message,
         path: [],

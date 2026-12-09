@@ -483,63 +483,6 @@ describe('compat/unused-field: only fields nothing reads', () => {
     ]);
     assert.strictEqual(found.length, 1);
   });
-
-  it('names `options.verbatim` on a step with no fenced block to keep', () => {
-    const found = unused([
-      s('echo a', {
-        instruction: 'Post <@U00000000> in the channel.',
-        options: { verbatim: true },
-      }),
-      {
-        name: 'r',
-        rollback: [
-          { instruction: 'Post the notice.', options: { verbatim: true } },
-        ],
-      },
-    ]);
-    assert.strictEqual(found.length, 2, JSON.stringify(found));
-    assert.match(
-      found[0].message,
-      /`options\.verbatim` keeps code fences in `generate manual --minimal`/,
-    );
-  });
-
-  it('stays quiet for `options.verbatim` over a fenced block', () => {
-    const fence = '```';
-    assert.deepStrictEqual(
-      unused([
-        s('echo a', {
-          instruction: `Post this:\n${fence}\n<@U00000000> hello\n${fence}\n`,
-          options: { verbatim: true },
-        }),
-        {
-          name: 'd',
-          description: `Notice:\n~~~\nhello\n~~~`,
-          options: { verbatim: true },
-        },
-        s('echo b', { options: { verbatim: false } }),
-        // A variant's text falls back to its base step's.
-        {
-          name: 'v',
-          instruction: 'Post:\n```\nhello\n```',
-          variants: { production: { options: { verbatim: true } } },
-        },
-      ]),
-      [],
-    );
-  });
-
-  it('names a variant that sets `verbatim` over unfenced text', () => {
-    const found = unused([
-      {
-        name: 'v',
-        instruction: 'Post hello.',
-        variants: { production: { options: { verbatim: true } } },
-      },
-    ]);
-    assert.strictEqual(found.length, 1, JSON.stringify(found));
-    assert.match(found[0].message, /\[variants\.production\]/);
-  });
 });
 
 describe('compat/unused-field: top-level keys the parser stores but nothing uses', () => {

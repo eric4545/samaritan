@@ -164,10 +164,10 @@ directory or example ships with this repo today.
   one environment, a one-line `#` heading per step (first description line
   outside a code block, else the name; sub-steps `##`; a description's code
   block lines follow raw), `### if <cond>`, the raw instruction lines (matched
-  fence pairs removed, unless the step or rollback entry sets
-  `options.verbatim: true`: then its instruction and description fences stay,
-  for a message to paste exactly; lint `compat/unused-field` warns when there
-  is no fence to keep) and command lines (only a whole-command fence removed),
+  fence pairs removed, except a ```` ```text ```` / `~~~text` block, which
+  keeps its fence in instructions and descriptions: text to paste exactly,
+  such as a chat message with `<@U…>` / `<url|label>` tokens) and command
+  lines (only a whole-command fence removed),
   variables always resolved, `### approval <approvers>`, one
   `### expect <check>` per check (multi-line value as `\n`, `retry` left out),
   `### confirm <question>`, `### rollback` + each entry's raw commands and its

@@ -1,5 +1,4 @@
 import { renderExpectParts } from '../lib/assertions';
-import { closesFence, fenceMarker, stripFencePairs } from '../lib/code-fence';
 import { normalizeConfirm } from '../lib/confirm';
 import { filterRollbackByEnv, hasRollbackContent } from '../lib/rollback';
 import {
@@ -28,10 +27,8 @@ type Runnable = Pick<
  * Variables are always substituted (env + step variables), so commands paste
  * as-is, except where a step sets `options.substitute_vars: false`.
  *
- * A step (or rollback entry) with `options.verbatim: true` keeps the code
- * fences of its instruction and description: its fenced text is to be pasted
- * exactly, and a Markdown viewer would otherwise eat `<@U…>` / `<url|label>`
- * tokens, join its lines and turn a `#` line into a heading.
+ * The one fence kept: a ```text block in an instruction or description, the
+ * author's mark for text to paste exactly.
  */
 export function generateMinimalManual(
   operation: Operation,
@@ -49,15 +46,10 @@ export function generateMinimalManual(
     // checks follow the step's `substitute_vars`.
     const substitute = s.options?.substitute_vars ?? true;
     const body = (text: string) => resolve(text, vars, substitute);
-    // Prose may wrap code in fences: drop matched fence pairs, unless the
-    // step marks its fenced text as paste-exact (`options.verbatim`).
+    // Prose may wrap code in fences: drop matched fence pairs, except a
+    // ```text block (text to paste exactly).
     if (s.instruction) {
-      const text = body(s.instruction);
-      lines.push(
-        ...trimBlankLines(
-          s.options?.verbatim ? text.split('\n') : stripFencePairs(text),
-        ),
-      );
+      lines.push(...trimBlankLines(stripFencePairs(body(s.instruction))));
     }
     // A command is code: only a fence around the WHOLE command is markup. A
     // fence line inside it (heredoc body, quoted string) is content.
@@ -85,7 +77,6 @@ export function generateMinimalManual(
     // description is content, so its lines follow the heading raw.
     const desc = splitDescription(
       s.description ? resolve(s.description, s.variables) : '',
-      s.options?.verbatim ?? false,
     );
     const heading = desc.heading || joinLines(resolve(s.name, s.variables));
     const lines = [`${depth === 0 ? '#' : '##'} ${heading}`];
@@ -141,6 +132,33 @@ export function generateMinimalManual(
   return `${blocks.join('\n\n')}\n`;
 }
 
+const FENCE_MARKERS = ['```', '~~~'] as const;
+type FenceMarker = (typeof FENCE_MARKERS)[number];
+
+/** The marker of a Markdown fence line (```lang, ``` or ~~~), if it is one. */
+function fenceMarker(line: string): FenceMarker | undefined {
+  const trimmed = line.trimStart();
+  return FENCE_MARKERS.find((m) => trimmed.startsWith(m));
+}
+
+/**
+ * A fence tagged `text` (```text, ~~~text) holds text to paste exactly, such
+ * as a chat message with `<@U…>` / `<url|label>` tokens: --minimal keeps its
+ * fence, or a Markdown viewer eats the tokens, joins the lines and turns a
+ * `#` line into a heading.
+ */
+function isTextFence(line: string): boolean {
+  const marker = fenceMarker(line);
+  if (!marker) return false;
+  const info = line.trimStart().slice(marker.length).trim();
+  return info.split(/\s+/)[0].toLowerCase() === 'text';
+}
+
+/** A bare closing fence: the marker alone on its line. */
+function closesFence(line: string, marker: FenceMarker): boolean {
+  return line.trim() === marker;
+}
+
 /** Lines of `text` without a fence that opens its first and closes its last line. */
 function stripWrappingFence(text: string): string[] {
   const lines = trimBlankLines(text.split('\n'));
@@ -149,6 +167,37 @@ function stripWrappingFence(text: string): string[] {
   return last >= 1 && marker && closesFence(lines[last], marker)
     ? lines.slice(1, last)
     : lines;
+}
+
+/**
+ * Lines of `text` with every MATCHED fence pair removed (an opener followed
+ * by a bare closer of the same marker); the code between them is kept. An
+ * opener without a closer is content and stays, and so does a ```text pair.
+ */
+function stripFencePairs(text: string): string[] {
+  const lines = text.split('\n');
+  // nextClose[marker][i]: the first bare `marker` line after line i, or -1.
+  // Built in one backward pass so the pairing below stays linear.
+  const nextClose = { '```': [] as number[], '~~~': [] as number[] };
+  for (const marker of FENCE_MARKERS) {
+    let found = -1;
+    for (let i = lines.length - 1; i >= 0; i--) {
+      nextClose[marker][i] = found;
+      if (closesFence(lines[i], marker)) found = i;
+    }
+  }
+  const drop = new Set<number>();
+  for (let i = 0; i < lines.length; i++) {
+    const marker = fenceMarker(lines[i]);
+    const close = marker ? nextClose[marker][i] : -1;
+    if (close === -1) continue;
+    if (!isTextFence(lines[i])) {
+      drop.add(i);
+      drop.add(close);
+    }
+    i = close;
+  }
+  return lines.filter((_, i) => !drop.has(i));
 }
 
 function trimBlankLines(lines: string[]): string[] {
@@ -161,21 +210,19 @@ function trimBlankLines(lines: string[]): string[] {
 
 /**
  * Split a description into its heading (the first non-empty line outside any
- * code block) and the lines of its code blocks. Other prose is dropped: the
- * heading stays one line. `keepFences` (`options.verbatim`) keeps each
- * block's fence lines around its code.
+ * code block) and the lines of its code blocks (a ```text block keeps its
+ * fence). Other prose is dropped: the heading stays one line.
  */
-function splitDescription(
-  text: string,
-  keepFences: boolean,
-): { heading: string; code: string[] } {
+function splitDescription(text: string): { heading: string; code: string[] } {
   let inFence = false;
+  let keepFence = false;
   let heading = '';
   const code: string[] = [];
   for (const line of text.split('\n')) {
     if (fenceMarker(line)) {
+      if (!inFence) keepFence = isTextFence(line);
+      if (keepFence) code.push(line);
       inFence = !inFence;
-      if (keepFences) code.push(line);
     } else if (inFence) {
       code.push(line);
     } else if (!heading && line.trim()) {

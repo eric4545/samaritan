@@ -123,13 +123,6 @@ export interface EvidenceConfig {
 export interface StepOptions {
   substitute_vars?: boolean; // Default: true - substitute ${VAR} in instruction and command
   show_command_separately?: boolean; // Default: false - show command inline with instruction
-  /**
-   * `generate manual --minimal` keeps this step's code fences (instruction and
-   * description) instead of stripping them, so a block to paste exactly (a
-   * chat message with `<@U…>` mentions or `<url|label>` links) survives a
-   * Markdown viewer. The other layouts always keep fences. Default: false.
-   */
-  verbatim?: boolean;
 }
 
 export interface MatrixConfig {

@@ -465,7 +465,7 @@ describe('Generate Command', () => {
         md,
       );
       assert.ok(md.includes('### expect equals 5'), md);
-      // Only the `options.verbatim` message keeps its fence (one pair).
+      // Only the ```text message keeps its fence (one pair).
       assert.strictEqual(md.split('```').length - 1, 2, 'one fenced block');
       assert.ok(!md.startsWith('---'), 'no front matter');
     });
@@ -493,7 +493,7 @@ describe('Generate Command', () => {
       assert.ok(production.includes('# Announce in the production channel'));
     });
 
-    it('options.verbatim keeps the message fence; nothing else is fenced', () => {
+    it('a ```text message keeps its fence; nothing else is fenced', () => {
       const dir = makeDir();
       const out = join(dir, 'prod.md');
       const r = generate([
@@ -521,17 +521,6 @@ describe('Generate Command', () => {
         ),
         md,
       );
-      assert.strictEqual(md.split('```').length - 1, 2, 'one fenced block');
-    });
-
-    it('validate accepts options.verbatim and warns about none in the example', () => {
-      const r = spawnSync(
-        'npx',
-        ['tsx', join(repo, 'src/cli/index.ts'), 'validate', example],
-        { cwd: repo, encoding: 'utf-8' },
-      );
-      assert.strictEqual(r.status, 0, r.stdout + r.stderr);
-      assert.ok(!/verbatim/.test(r.stdout + r.stderr), r.stdout + r.stderr);
     });
 
     it('a refusal exits non-zero with its reason on stderr', () => {
