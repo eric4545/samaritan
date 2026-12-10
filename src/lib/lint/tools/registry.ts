@@ -4,6 +4,14 @@ import { BUILTIN_PROFILES } from './index';
 import { anyVerbMatches, verbMatches } from './match';
 import type { ActionPair, BinarySpec, ToolProfile } from './types';
 
+/** The status an invocation leads to, and the other statuses of its family. */
+export interface Outcome {
+  family: string;
+  tokens: string[];
+  /** Tokens of the family's other entries that are not in `tokens`. */
+  others: string[];
+}
+
 /** A pair as it applies to one command: who may close it. */
 export interface OpenedPair {
   pair: ActionPair;
@@ -79,6 +87,17 @@ function mergeProfiles(a: ToolProfile, b: ToolProfile): ToolProfile {
     kindAliases: { ...(a.kindAliases ?? {}), ...(b.kindAliases ?? {}) },
     secretReads: [...(a.secretReads ?? []), ...(b.secretReads ?? [])],
     hidesInput: [...(a.hidesInput ?? []), ...(b.hidesInput ?? [])],
+    showsContent: [...(a.showsContent ?? []), ...(b.showsContent ?? [])],
+    // First match wins: the later profile's (a team's) entries come first.
+    outcomes: [
+      ...(b.outcomes ?? []).map((o) => ({ ...o, family: o.family ?? b.id })),
+      ...(a.outcomes ?? []).map((o) => ({ ...o, family: o.family ?? a.id })),
+    ],
+    knownOptions: [...(b.knownOptions ?? []), ...(a.knownOptions ?? [])],
+    globalOptions: unique([
+      ...(a.globalOptions ?? []),
+      ...(b.globalOptions ?? []),
+    ]),
     pairs: [
       ...withCloseBinaries(a.pairs, a.binaries),
       ...withCloseBinaries(b.pairs, b.binaries),
@@ -177,6 +196,43 @@ export class ToolRegistry {
   /** Consumes its input without printing it (`sha256sum`, `grep -q`). */
   hidesInput(cmd: NormalizedCommand): boolean {
     return anyVerbMatches(this.profile(cmd.executable)?.hidesInput, cmd);
+  }
+
+  /** Prints the content of the files it names (`cat`, `head`, `grep`). */
+  showsContent(cmd: NormalizedCommand): boolean {
+    return anyVerbMatches(this.profile(cmd.executable)?.showsContent, cmd);
+  }
+
+  /**
+   * The status `cmd` leaves its resource in, with the other statuses of its
+   * family; undefined when no `outcomes` entry matches.
+   */
+  outcomeOf(cmd: NormalizedCommand): Outcome | undefined {
+    const profile = this.profile(cmd.executable);
+    const outcomes = profile?.outcomes ?? [];
+    const familyOf = (o: { family?: string }) => o.family ?? profile?.id ?? '';
+    const entry = outcomes.find((o) => verbMatches(o.verb, cmd));
+    if (!entry) return undefined;
+    const family = familyOf(entry);
+    const own = new Set(entry.tokens);
+    const others = unique(
+      outcomes
+        .filter((o) => familyOf(o) === family)
+        .flatMap((o) => o.tokens)
+        .filter((t) => !own.has(t)),
+    );
+    return { family, tokens: entry.tokens, others };
+  }
+
+  /**
+   * Every option `cmd` may take, when a `knownOptions` list matches it (plus
+   * the profile's `globalOptions`); undefined when nothing says.
+   */
+  knownOptionsOf(cmd: NormalizedCommand): Set<string> | undefined {
+    const profile = this.profile(cmd.executable);
+    const entry = profile?.knownOptions?.find((k) => verbMatches(k.verb, cmd));
+    if (!entry) return undefined;
+    return new Set([...entry.options, ...(profile?.globalOptions ?? [])]);
   }
 
   /**

@@ -13,6 +13,25 @@ import type {
 
 export type RuleSetting = 'off' | 'warning' | 'error';
 
+/** A severity as written: ours, or ESLint's spellings (`warn`, `0`/`1`/`2`). */
+type RawSeverity = RuleSetting | 'warn' | 0 | 1 | 2;
+
+/**
+ * A `lint.rules` entry, as in ESLint: a severity, or `[severity, ...options]`.
+ * Options are the rule's own: a rule without an options schema takes none.
+ */
+type RawRuleEntry = RawSeverity | [RawSeverity, ...unknown[]];
+
+/** What a rule's options look like (ESLint's `meta.schema`). */
+export interface RuleOptionsSpec {
+  /** JSON Schema for the options array (everything after the severity). */
+  schema: object;
+  /** What the options mean, for the generated rule reference (Markdown). */
+  description: string;
+  /** Checks a schema cannot express (a pattern that must parse): a message. */
+  check?(options: readonly unknown[]): string | undefined;
+}
+
 export interface BannedPattern {
   pattern: string;
   message?: string;
@@ -27,6 +46,11 @@ export interface RequiredFlags {
 /** The `lint:` section of `samaritan.config.yaml`, with presets applied. */
 export interface LintConfig {
   rules: Record<string, RuleSetting>;
+  /**
+   * Options per rule id, from `rules: { id: [severity, ...options] }`. A
+   * later layer that sets only a severity keeps the options (as ESLint does).
+   */
+  ruleOptions: Record<string, unknown[]>;
   banned: BannedPattern[];
   required: RequiredFlags[];
   protected_branches: string[];
@@ -52,6 +76,8 @@ export interface LintConfig {
 export interface LintRegistry {
   ids: ReadonlySet<string>;
   presets: Record<string, Record<string, RuleSetting>>;
+  /** Rules that take options, and their schema. */
+  options?: Readonly<Record<string, RuleOptionsSpec>>;
 }
 
 export const CONFIG_FILE_NAME = 'samaritan.config.yaml';
@@ -62,6 +88,7 @@ export class LintConfigError extends Error {}
 export function defaultLintConfig(): LintConfig {
   return {
     rules: {},
+    ruleOptions: {},
     banned: [],
     required: [],
     protected_branches: [...DEFAULT_PROTECTED_BRANCHES],
@@ -161,6 +188,26 @@ const SETTING = {
   },
 } as const;
 
+/** A `lint.tools[].outcomes` entry: the status an invocation leads to. */
+const OUTCOME = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['verb', 'tokens'],
+  properties: {
+    family: { type: 'string', minLength: 1 },
+    verb: VERB,
+    tokens: { ...STRING_LIST, minItems: 1 },
+  },
+} as const;
+
+/** A `lint.tools[].known_options` entry: an invocation's complete options. */
+const KNOWN_OPTIONS = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['verb', 'options'],
+  properties: { verb: VERB, options: OPTION_LIST },
+} as const;
+
 /** A `lint.tools` entry: a tool profile in YAML (snake_case). */
 const TOOL = {
   type: 'object',
@@ -190,19 +237,29 @@ const TOOL = {
     },
     secret_reads: VERB_LIST,
     hides_input: VERB_LIST,
+    shows_content: VERB_LIST,
+    outcomes: { type: 'array', items: OUTCOME },
+    known_options: { type: 'array', items: KNOWN_OPTIONS },
+    global_options: OPTION_LIST,
     pairs: { type: 'array', items: PAIR },
     settings: { type: 'array', items: SETTING },
   },
 } as const;
+
+const SEVERITIES = ['off', 'warn', 'warning', 'error', 0, 1, 2];
 
 const LINT_SCHEMA = {
   type: 'object',
   additionalProperties: false,
   properties: {
     extends: STRING_LIST,
+    // `id: severity` or ESLint's `id: [severity, ...options]`; the severity
+    // and the options are checked per rule in `normalizeRules`.
     rules: {
       type: 'object',
-      additionalProperties: { enum: ['off', 'warning', 'error'] },
+      additionalProperties: {
+        oneOf: [{ enum: SEVERITIES }, { type: 'array', minItems: 1 }],
+      },
     },
     banned: {
       type: 'array',
@@ -308,14 +365,110 @@ interface RawTool {
   kind_aliases?: Record<string, string>;
   secret_reads?: (string | RawVerb)[];
   hides_input?: (string | RawVerb)[];
+  shows_content?: (string | RawVerb)[];
+  outcomes?: { family?: string; verb: string | RawVerb; tokens: string[] }[];
+  known_options?: { verb: string | RawVerb; options: string[] }[];
+  global_options?: string[];
   pairs?: RawPair[];
   settings?: RawSetting[];
 }
 
-type LintSection = Partial<Omit<LintConfig, 'source' | 'tools'>> & {
+type LintSection = Partial<
+  Omit<LintConfig, 'source' | 'tools' | 'ruleOptions'>
+> & {
   extends?: string[];
   tools?: RawTool[];
+  ruleOptions?: Record<string, unknown[]>;
 };
+
+const SEVERITY_OF: Record<string, RuleSetting> = {
+  off: 'off',
+  warn: 'warning',
+  warning: 'warning',
+  error: 'error',
+  '0': 'off',
+  '1': 'warning',
+  '2': 'error',
+};
+
+const ajv = new Ajv({ allErrors: true });
+const optionValidators = new Map<string, ReturnType<typeof ajv.compile>>();
+
+/** ajv errors as `lint.rules.<id>…: message`. */
+function describeAjvErrors(
+  errors: { instancePath: string; message?: string; params: object }[],
+  prefix: string[],
+): string[] {
+  return errors.map((e) => {
+    // JSON pointer → dotted path; `~1` is an escaped `/` (rule ids have one).
+    const where = [...prefix, ...e.instancePath.split('/').slice(1)]
+      .map((part) => part.replace(/~1/g, '/').replace(/~0/g, '~'))
+      .join('.');
+    const extra =
+      'additionalProperty' in e.params
+        ? ` '${e.params.additionalProperty}'`
+        : 'allowedValues' in e.params
+          ? ` (${(e.params.allowedValues as unknown[]).join(', ')})`
+          : '';
+    return `${where}: ${e.message}${extra}`;
+  });
+}
+
+/**
+ * `rules` entries → severities and options. Options are validated against
+ * the rule's own schema; a rule without one takes no options.
+ */
+function normalizeRules(
+  raw: Record<string, RawRuleEntry>,
+  label: string,
+  registry: LintRegistry,
+): {
+  rules: Record<string, RuleSetting>;
+  ruleOptions: Record<string, unknown[]>;
+} {
+  const rules: Record<string, RuleSetting> = {};
+  const ruleOptions: Record<string, unknown[]> = {};
+  for (const [id, entry] of Object.entries(raw)) {
+    const [severity, ...options] = Array.isArray(entry) ? entry : [entry];
+    const setting = SEVERITY_OF[String(severity)];
+    if (setting === undefined) {
+      throw new LintConfigError(
+        `${label}: lint.rules.${id}: severity must be off, warn, warning, error, 0, 1 or 2 (got ${JSON.stringify(severity)})`,
+      );
+    }
+    rules[id] = setting;
+    if (!Array.isArray(entry)) continue;
+    const spec = registry.options?.[id];
+    if (!spec) {
+      if (options.length > 0) {
+        throw new LintConfigError(
+          `${label}: lint.rules.${id}: this rule takes no options`,
+        );
+      }
+      continue;
+    }
+    let validate = optionValidators.get(id);
+    if (!validate) {
+      validate = ajv.compile(spec.schema);
+      optionValidators.set(id, validate);
+    }
+    if (!validate(options)) {
+      const problems = describeAjvErrors(validate.errors ?? [], [
+        'lint',
+        'rules',
+        id,
+        'options',
+      ]);
+      throw new LintConfigError(`${label}: ${problems.join('; ')}`);
+    }
+    const problem = spec.check?.(options);
+    if (problem) {
+      throw new LintConfigError(`${label}: lint.rules.${id}: ${problem}`);
+    }
+    ruleOptions[id] = options;
+  }
+  return { rules, ruleOptions };
+}
 
 function checkRegex(
   key: string,
@@ -429,6 +582,17 @@ export function toolProfile(raw: RawTool, label = 'lint'): ToolProfile {
     kindAliases: raw.kind_aliases,
     secretReads: verbs(raw.secret_reads),
     hidesInput: verbs(raw.hides_input),
+    showsContent: verbs(raw.shows_content),
+    outcomes: raw.outcomes?.map((o) => ({
+      family: o.family,
+      verb: toVerb(o.verb, label),
+      tokens: o.tokens,
+    })),
+    knownOptions: raw.known_options?.map((k) => ({
+      verb: toVerb(k.verb, label),
+      options: k.options,
+    })),
+    globalOptions: raw.global_options,
     pairs: raw.pairs?.map((p) => toPair(p, label)),
     settings: raw.settings?.map((p) => toSetting(p, label)),
   };
@@ -496,33 +660,28 @@ function checkSection(
   registry: LintRegistry,
 ): LintSection {
   if (!validateLintSection(section)) {
-    const problems = (validateLintSection.errors ?? []).map((e) => {
-      // JSON pointer → dotted path; `~1` is an escaped `/` (rule ids have one).
-      const where = ['lint', ...e.instancePath.split('/').slice(1)]
-        .map((part) => part.replace(/~1/g, '/').replace(/~0/g, '~'))
-        .join('.');
-      const extra =
-        'additionalProperty' in e.params
-          ? ` '${e.params.additionalProperty}'`
-          : '';
-      return `${where}: ${e.message}${extra}`;
-    });
+    const problems = describeAjvErrors(validateLintSection.errors ?? [], [
+      'lint',
+    ]);
     throw new LintConfigError(`${label}: ${problems.join('; ')}`);
   }
-  const lint = section as LintSection;
-  for (const id of Object.keys(lint.rules ?? {})) {
+  const raw = section as Omit<LintSection, 'rules'> & {
+    rules?: Record<string, RawRuleEntry>;
+  };
+  for (const id of Object.keys(raw.rules ?? {})) {
     if (!registry.ids.has(id)) {
       throw new LintConfigError(`${label}: lint.rules: unknown rule '${id}'`);
     }
   }
-  for (const entry of [...(lint.banned ?? []), ...(lint.required ?? [])]) {
+  for (const entry of [...(raw.banned ?? []), ...(raw.required ?? [])]) {
     try {
       compilePattern(entry.pattern);
     } catch (error) {
       throw new LintConfigError(`${label}: ${(error as Error).message}`);
     }
   }
-  return lint;
+  if (raw.rules === undefined) return raw as LintSection;
+  return { ...raw, ...normalizeRules(raw.rules, label, registry) };
 }
 
 /** A glossary key as matched: case and runs of whitespace do not count. */
@@ -553,6 +712,7 @@ function merge(
   const next: LintConfig = {
     ...base,
     rules: { ...base.rules, ...(layer.rules ?? {}) },
+    ruleOptions: { ...base.ruleOptions, ...(layer.ruleOptions ?? {}) },
     banned: [...base.banned, ...(layer.banned ?? [])],
     required: [...base.required, ...(layer.required ?? [])],
     vague_phrases: [...base.vague_phrases, ...(layer.vague_phrases ?? [])],

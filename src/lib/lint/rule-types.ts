@@ -1,6 +1,6 @@
 import type { Operation, RollbackStep, Step } from '../../models/operation';
 import type { NormalizedCommand } from './command-model';
-import type { LintConfig, RuleSetting } from './config';
+import type { LintConfig, RuleOptionsSpec, RuleSetting } from './config';
 import type { ToolRegistry } from './tools/registry';
 
 /**
@@ -104,6 +104,8 @@ export function fieldIn<K extends keyof AnyStep>(
 
 export interface CommandRuleContext extends StepInfo {
   config: LintConfig;
+  /** This rule's options from `rules: { id: [severity, ...options] }`. */
+  options: readonly unknown[];
   /** What lint knows about programs: built-in profiles + `lint.tools`. */
   tools: ToolRegistry;
 }
@@ -112,6 +114,8 @@ export interface OperationRuleContext {
   operation: Operation;
   operationFile: string;
   config: LintConfig;
+  /** This rule's options from `rules: { id: [severity, ...options] }`. */
+  options: readonly unknown[];
   /** Forward steps in run order (parents before their sub-steps). */
   forward: StepInfo[];
   /** Forward steps, then every rollback step. */
@@ -138,6 +142,11 @@ interface RuleBase {
    * Unset: only `samaritan lint` runs it.
    */
   inValidate?: 'already' | 'warning';
+  /**
+   * The options the rule takes after its severity (ESLint's `meta.schema`).
+   * Without it, `[severity, …options]` with options is a config error.
+   */
+  options?: RuleOptionsSpec;
 }
 
 export interface CommandRule extends RuleBase {

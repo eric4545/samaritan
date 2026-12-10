@@ -84,6 +84,32 @@ export const FILE_READS: ToolProfile = {
   resources: [{ kind: 'path', nameAt: 0, nameRest: true }],
 };
 
+/**
+ * Programs that print the content of the files they name: a secret file
+ * read with one lands in the pane, the evidence and report.md
+ * (`shell/secret-printed`). `ls`, `stat`, `test` and the digests read a
+ * file without printing it, so they are not here.
+ */
+export const FILE_PRINTERS: ToolProfile = {
+  id: 'file-printers',
+  binaries: [
+    'cat',
+    'tac',
+    'head',
+    'tail',
+    'less',
+    'more',
+    'nl',
+    'strings',
+    'xxd',
+    'od',
+    'hexdump',
+    'base64',
+  ],
+  showsContent: [''],
+  resources: [{ kind: 'path', nameAt: 0, nameRest: true }],
+};
+
 /** `head -n 5 file`: the count is not a path. */
 export const HEAD_TAIL: ToolProfile = {
   id: 'head-tail',
@@ -104,11 +130,17 @@ export const GREP: ToolProfile = {
     { verb: { option: '--regexp' }, kind: 'path', nameAt: 0, nameRest: true },
     { kind: 'path', nameAt: 1, nameRest: true },
   ],
+  // Prints the matching lines of the files it names.
+  showsContent: [''],
   hidesInput: [
     { option: '-q' },
     { option: '--quiet' },
     { option: '-c' },
     { option: '--count' },
+    { option: '-l' },
+    { option: '--files-with-matches' },
+    { option: '-L' },
+    { option: '--files-without-match' },
   ],
 };
 

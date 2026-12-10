@@ -66,6 +66,14 @@ export function ruleSetting(rule: Rule, config: LintConfig): RuleSetting {
   return config.rules[rule.id] ?? rule.defaultSeverity;
 }
 
+/** The options a config gives a rule (`[severity, ...options]`), else none. */
+export function ruleOptions(
+  rule: Rule,
+  config: LintConfig,
+): readonly unknown[] {
+  return config.ruleOptions?.[rule.id] ?? [];
+}
+
 const LEGACY_BUILTINS = ['DATE', 'TIME', 'USER', 'environment'];
 
 /** Names SAMARITAN substitutes as `${NAME}` anywhere in the operation. */
@@ -261,7 +269,7 @@ export function lintOperation(
   const index = new SourceIndex();
 
   const hits: { rule: Rule; hit: RuleHit }[] = [];
-  const opCtx: OperationRuleContext = {
+  const opCtx: Omit<OperationRuleContext, 'options'> = {
     operation,
     operationFile: options.operationFile,
     config: options.config,
@@ -279,12 +287,14 @@ export function lintOperation(
           const ctx: CommandRuleContext = {
             ...info,
             config: options.config,
+            options: ruleOptions(rule, options.config),
             tools,
           };
           for (const hit of rule.check(ctx)) hits.push({ rule, hit });
         }
       } else {
-        for (const hit of rule.check(opCtx)) hits.push({ rule, hit });
+        const ctx = { ...opCtx, options: ruleOptions(rule, options.config) };
+        for (const hit of rule.check(ctx)) hits.push({ rule, hit });
       }
     } catch (error) {
       throw new LintRuleError(rule.id, error);

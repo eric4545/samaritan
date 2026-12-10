@@ -126,6 +126,30 @@ export interface SettingSpec {
   operandPattern?: string;
 }
 
+/**
+ * The status an invocation leaves its resource in, as the tool prints it
+ * (`expect/verb-token`): `update-stack` → `UPDATE_COMPLETE`. Entries of one
+ * `family` are compared: after an `update-stack`, an expect looking for
+ * another entry's token (`CREATE_COMPLETE`) waits for a status that will
+ * not come.
+ */
+export interface OutcomeSpec {
+  /** Entries compared with each other (default: the profile's id). */
+  family?: string;
+  verb: Verb;
+  /** Tokens, matched case-sensitively as whole words. */
+  tokens: string[];
+}
+
+/**
+ * The complete option list of some invocations (`cmd/unknown-option`).
+ * Only invocations a list matches are checked: no list, no finding.
+ */
+export interface KnownOptions {
+  verb: Verb;
+  options: string[];
+}
+
 export interface ToolProfile {
   /** Short name, for messages and merging (`kubectl`). */
   id: string;
@@ -173,6 +197,18 @@ export interface ToolProfile {
    * (`sha256sum`, `grep -q`): a secret piped into one is not shown.
    */
   hidesInput?: Verb[];
+  /**
+   * Invocations that print the content of the files they name (`cat`,
+   * `head`): `shell/secret-printed` checks those names against its secret
+   * path patterns. The files are the command's `resources` of kind `path`.
+   */
+  showsContent?: Verb[];
+  /** Statuses invocations leave their resource in (`expect/verb-token`). */
+  outcomes?: OutcomeSpec[];
+  /** Complete option lists, per invocation (`cmd/unknown-option`). */
+  knownOptions?: KnownOptions[];
+  /** Options every invocation with a `knownOptions` list accepts too. */
+  globalOptions?: string[];
   /** Set-up / undo pairs. */
   pairs?: ActionPair[];
   /** Invocations that set a value a later step may put back. */

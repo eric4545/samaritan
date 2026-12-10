@@ -1,6 +1,8 @@
+import type { Step } from '../../models/operation';
 import {
   describeCommand,
   editDistance,
+  globMatches,
   redirectsStdout,
   shellVarsIn,
   trapParts,
@@ -23,6 +25,7 @@ import { parseShell } from './shell-lexer';
 import { AWS_CREATE_ALLOWLIST, awsOperation } from './tools/aws';
 import { MYSQL_FAMILY } from './tools/databases';
 import { CLUSTER_SCOPED_KINDS } from './tools/kubernetes';
+import type { ToolRegistry } from './tools/registry';
 import { resolveTmuxCommand, TMUX_INPUT, TMUX_KILL } from './tools/tmux';
 
 // ── shell ───────────────────────────────────────────────────────────────────
@@ -182,6 +185,68 @@ const envEcho: CommandRule = {
   },
 };
 
+/**
+ * Files `shell/secret-printed` treats as secret when a program prints them.
+ * Kept generic: no `*.pem` (public certificates are `.pem` too). A team adds
+ * or drops patterns with the rule's options.
+ */
+export const DEFAULT_SECRET_PATHS = [
+  '*credentials*',
+  '*secret*',
+  '.env',
+  '*.env',
+  '*.key',
+  '*.p12',
+  '*.pfx',
+  '*.jks',
+  'id_rsa',
+  'id_dsa',
+  'id_ecdsa',
+  'id_ed25519',
+  '.netrc',
+  '.pgpass',
+  '.my.cnf',
+  '/etc/shadow',
+];
+
+interface SecretPathOptions {
+  paths?: string[];
+  ignore_paths?: string[];
+  default_paths?: boolean;
+}
+
+const GLOB_LIST = {
+  type: 'array',
+  items: { type: 'string', minLength: 1 },
+} as const;
+
+/** The first file `cmd` prints that matches a secret path pattern. */
+function secretFilePrinted(
+  cmd: NormalizedCommand,
+  tools: ToolRegistry,
+  options: SecretPathOptions,
+): { file: string; pattern: string } | undefined {
+  if (!tools.showsContent(cmd)) return undefined;
+  const key = tools.resourceKey(cmd);
+  const files = [
+    ...(key?.kind === 'path' ? key.names : []),
+    // `cat < creds.env`
+    ...cmd.redirects.filter((r) => /^\d*<$/.test(r.op)).map((r) => r.target),
+  ];
+  const patterns = [
+    ...(options.default_paths === false ? [] : DEFAULT_SECRET_PATHS),
+    ...(options.paths ?? []),
+  ];
+  for (const file of files) {
+    if ((options.ignore_paths ?? []).some((g) => globMatches(g, file))) {
+      continue;
+    }
+    const pattern = patterns.find((g) => globMatches(g, file));
+    if (pattern) return { file, pattern };
+  }
+  return undefined;
+}
+
 const secretPrinted: CommandRule = {
   kind: 'command',
   id: 'shell/secret-printed',
@@ -190,11 +255,31 @@ const secretPrinted: CommandRule = {
   presetSeverity: 'warning',
   inValidate: 'warning',
   description:
-    "A command that reads a secret's value (`aws secretsmanager get-secret-value`, `aws ssm get-parameter --with-decryption`, `kubectl get secret -o yaml`) and prints it: the value lands in the pane, the captured evidence and `report.md`. Pipe it into a digest (`sha256sum`) or `grep -q` to compare it, capture it with `$( … )`, or read the metadata instead (`describe-secret`).",
+    "A command that prints a secret: it reads a secret's value (`aws secretsmanager get-secret-value`, `aws ssm get-parameter --with-decryption`, `kubectl get secret -o yaml`), or it prints a file whose path looks secret (`cat /etc/app/credentials.env`, `head id_rsa`; patterns in the rule's options). The value lands in the pane, the captured evidence and `report.md`. Pipe it into a digest (`sha256sum`) or `grep -q` to compare it, capture it with `$( … )`, or read the metadata instead (`describe-secret`, `ls -l`).",
+  options: {
+    schema: {
+      type: 'array',
+      maxItems: 1,
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          paths: GLOB_LIST,
+          ignore_paths: GLOB_LIST,
+          default_paths: { type: 'boolean' },
+        },
+      },
+    },
+    description: `\`{ paths, ignore_paths, default_paths }\`. \`paths\`: more file globs that count as secret, added to the defaults (${DEFAULT_SECRET_PATHS.map((p) => `\`${p}\``).join(', ')}). \`ignore_paths\`: globs that never count (\`/etc/ssl/certs/*\`). \`default_paths: false\` drops the defaults. A glob without \`/\` matches the file name, \`**\` spans directories, case is ignored.`,
+  },
   check(ctx) {
+    const options = (ctx.options[0] ?? {}) as SecretPathOptions;
     const hits: RuleHit[] = [];
     ctx.commands.forEach((cmd, k) => {
-      if (!ctx.tools.isSecretRead(cmd)) return;
+      const file = ctx.tools.isSecretRead(cmd)
+        ? undefined
+        : secretFilePrinted(cmd, ctx.tools, options);
+      if (!ctx.tools.isSecretRead(cmd) && !file) return;
       // `X=$(…)` keeps the value in a variable.
       if (cmd.context === 'substitution') return;
       const pipeline = [cmd];
@@ -203,15 +288,16 @@ const secretPrinted: CommandRule = {
         pipeline.push(next);
       }
       const hidden = pipeline.some(
-        (stage, i) =>
-          redirectsStdout(stage) || (i > 0 && ctx.tools.hidesInput(stage)),
+        (stage) => redirectsStdout(stage) || ctx.tools.hidesInput(stage),
       );
       if (hidden) return;
       hits.push(
         commandHit(
           ctx,
           cmd,
-          `\`${describeCommand(cmd, ctx.tools)}\` prints the secret's value into the pane, the evidence and report.md; pipe it into a digest (\`| sha256sum\`) to compare it, or read its metadata instead`,
+          file
+            ? `\`${describeCommand(cmd, ctx.tools)}\` prints \`${file.file}\` (matches secret path \`${file.pattern}\`) into the pane, the evidence and report.md; compare a digest (\`sha256sum ${file.file}\`), test for a key without printing it (\`grep -q\`), or check the file's metadata (\`ls -l\`)`
+            : `\`${describeCommand(cmd, ctx.tools)}\` prints the secret's value into the pane, the evidence and report.md; pipe it into a digest (\`| sha256sum\`) to compare it, or read its metadata instead`,
         ),
       );
     });
@@ -823,6 +909,161 @@ const requiredFlags: CommandRule = {
   },
 };
 
+const unknownOption: CommandRule = {
+  kind: 'command',
+  id: 'cmd/unknown-option',
+  tier: 3,
+  defaultSeverity: 'warning',
+  inValidate: 'warning',
+  description:
+    'An option the invocation does not take (`aws ec2 describe-instances --filter`, where the option is `--filters`), with the closest valid one. Checked only for invocations whose complete option list a tool profile gives: built in for a few stable `aws` reads, more with `lint.tools[].known_options`. No list, no finding.',
+  check(ctx) {
+    const hits: RuleHit[] = [];
+    for (const cmd of ctx.commands) {
+      const known = ctx.tools.knownOptionsOf(cmd);
+      if (!known) continue;
+      for (const option of cmd.options) {
+        const name = option.name;
+        if (known.has(name) || name.includes('$')) continue;
+        // `--no-x` switches off a boolean `--x`.
+        if (name.startsWith('--no-') && known.has(`--${name.slice(5)}`)) {
+          continue;
+        }
+        const near = [...known]
+          .map((k) => ({ k, d: editDistance(k, name) }))
+          .filter(({ d }) => d <= 2)
+          .sort((a, b) => a.d - b.d || a.k.localeCompare(b.k))[0]?.k;
+        hits.push(
+          commandHit(
+            ctx,
+            cmd,
+            `\`${describeCommand(cmd, ctx.tools)}\` does not take \`${name}\`${near ? `; did you mean \`${near}\`?` : ''}`,
+          ),
+        );
+      }
+    }
+    return hits;
+  },
+};
+
+/** What a `step/restricted` entry's `class` asks the tool profiles. */
+const RESTRICTED_CLASSES: Record<
+  string,
+  (tools: ToolRegistry, cmd: NormalizedCommand) => boolean
+> = {
+  read: (t, c) => t.isRead(c),
+  mutating: (t, c) => t.isMutating(c),
+  backup: (t, c) => t.isBackup(c),
+  'deletes-data': (t, c) => t.isDataDeletion(c),
+  'secret-read': (t, c) => t.isSecretRead(c),
+};
+
+/** Step fields a `step/restricted` entry's `unless` can name. */
+const RESTRICTED_UNLESS: Record<string, (step: Step) => boolean> = {
+  expect: (s) => s.expect !== undefined,
+  confirm: (s) => s.confirm !== undefined,
+  capture: (s) => s.capture !== undefined,
+  evidence: (s) => !!s.evidence?.required,
+  rollback: (s) => (s.rollback?.length ?? 0) > 0,
+};
+
+interface Restriction {
+  command?: string;
+  class?: string;
+  in?: 'forward' | 'rollback';
+  unless?: string[];
+  message?: string;
+}
+
+const restricted: CommandRule = {
+  kind: 'command',
+  id: 'step/restricted',
+  tier: 2,
+  defaultSeverity: 'error',
+  inValidate: 'warning',
+  description:
+    "A team's own rules, written as data in the rule's options (like ESLint's `no-restricted-syntax`): each entry picks commands by a `cmd/banned`-style pattern, by a class the tool profiles know (read, mutating, backup, deletes-data, secret-read), or both, and may name the step fields that make the command fine (`unless`). No entries, no findings.",
+  options: {
+    schema: {
+      type: 'array',
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        anyOf: [{ required: ['command'] }, { required: ['class'] }],
+        properties: {
+          command: { type: 'string', minLength: 1 },
+          class: { enum: Object.keys(RESTRICTED_CLASSES) },
+          in: { enum: ['forward', 'rollback'] },
+          unless: {
+            type: 'array',
+            minItems: 1,
+            items: { enum: Object.keys(RESTRICTED_UNLESS) },
+          },
+          message: { type: 'string', minLength: 1 },
+        },
+      },
+    },
+    description:
+      'One entry per restriction: `command` (a pattern, as in `cmd/banned`) and/or `class` (`read`, `mutating`, `backup`, `deletes-data`, `secret-read`) pick the commands; `in` (`forward` or `rollback`) limits where; `unless` lists step fields that make it fine (`expect`, `confirm`, `capture`, `evidence` = required evidence, `rollback`: a step-level rollback, and rollback entries themselves); `message` is what the finding says.',
+    check(options) {
+      for (const entry of options as Restriction[]) {
+        if (entry.command === undefined) continue;
+        try {
+          compilePattern(entry.command);
+        } catch (error) {
+          return (error as Error).message;
+        }
+      }
+      return undefined;
+    },
+  },
+  check(ctx) {
+    const hits: RuleHit[] = [];
+    const steps = [ctx.step, ...(ctx.base ? [ctx.base.step] : [])] as Step[];
+    for (const entry of ctx.options as Restriction[]) {
+      if (entry.in === 'forward' && ctx.rollback) continue;
+      if (entry.in === 'rollback' && !ctx.rollback) continue;
+      if (
+        entry.unless?.some(
+          (field) =>
+            // A rollback entry is the rollback: it never needs one of its own.
+            (field === 'rollback' && ctx.rollback) ||
+            steps.some((s) => RESTRICTED_UNLESS[field]?.(s)),
+        )
+      ) {
+        continue;
+      }
+      const pattern = entry.command
+        ? compilePattern(entry.command, ctx.tools.specOf)
+        : undefined;
+      const isClass = entry.class ? RESTRICTED_CLASSES[entry.class] : undefined;
+      const cmd = ctx.commands.find(
+        (c) =>
+          (!pattern || matchesPattern(pattern, c)) &&
+          (!isClass || isClass(ctx.tools, c)),
+      );
+      if (!cmd) continue;
+      const what = [
+        entry.command ? `\`${entry.command}\`` : '',
+        entry.class ? `a ${entry.class} command` : '',
+      ]
+        .filter(Boolean)
+        .join(', ');
+      const fix = entry.unless ? ` without ${entry.unless.join(' / ')}` : '';
+      hits.push(
+        commandHit(
+          ctx,
+          cmd,
+          entry.message
+            ? `\`${describeCommand(cmd, ctx.tools)}\`: ${entry.message}`
+            : `\`${describeCommand(cmd, ctx.tools)}\` is restricted (${what})${fix}`,
+        ),
+      );
+    }
+    return hits;
+  },
+};
+
 const unsupported: CommandRule = {
   kind: 'command',
   id: 'analysis/unsupported',
@@ -867,8 +1108,10 @@ export const COMMAND_RULES: CommandRule[] = [
   kubectlDeleteClusterScoped,
   colonUnresolved,
   unknownBinary,
+  unknownOption,
   fullWidthSpace,
   banned,
   requiredFlags,
+  restricted,
   unsupported,
 ];

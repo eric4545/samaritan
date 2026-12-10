@@ -646,3 +646,47 @@ describe('schema/unknown-key: top-level keys samaritan does not read', () => {
     );
   });
 });
+
+describe('review-feedback rules: cases that must not fire', () => {
+  it('shell/secret-printed: a file that is not secret, or not printed', () => {
+    silent('shell/secret-printed', [s('cat /etc/app/config.yaml')]);
+    silent('shell/secret-printed', [s('sha256sum /etc/app/credentials.env')]);
+    silent('shell/secret-printed', [s('cat /etc/ssl/certs/ca.pem')]);
+  });
+  it('flow/read-without-verify: checked reads and changes', () => {
+    silent('flow/read-without-verify', [
+      s('kubectl get pods', { expect: { contains: 'Running' } }),
+    ]);
+    silent('flow/read-without-verify', [s('kubectl apply -f web.yaml')]);
+  });
+  it('flow/duplicate-command: a repeat after a change, or other operands', () => {
+    silent('flow/duplicate-command', [
+      s('kubectl get pods -n web', { name: 'A' }),
+      s('kubectl rollout restart deploy/web -n web', { name: 'B' }),
+      s('kubectl get pods -n web', { name: 'C' }),
+    ]);
+    silent('flow/duplicate-command', [
+      s('kubectl get pods -n web', { name: 'A' }),
+      s('kubectl get pods -n api', { name: 'B' }),
+    ]);
+  });
+  it('expect/verb-token: the right status, or no known change', () => {
+    silent('expect/verb-token', [
+      s('aws cloudformation update-stack --stack-name web', {
+        expect: { contains: 'UPDATE_COMPLETE' },
+      }),
+    ]);
+    silent('expect/verb-token', [
+      s('kubectl get pods', { expect: { contains: 'CREATE_COMPLETE' } }),
+    ]);
+  });
+  it('cmd/unknown-option: valid options, or no list for the operation', () => {
+    silent('cmd/unknown-option', [
+      s('aws ec2 describe-instances --filters Name=tag:app,Values=web'),
+    ]);
+    silent('cmd/unknown-option', [s('aws ec2 describe-volumes --made-up x')]);
+  });
+  it('step/restricted: no entries configured', () => {
+    silent('step/restricted', [s('kubectl delete pod web-0')]);
+  });
+});

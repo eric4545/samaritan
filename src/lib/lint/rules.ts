@@ -1,5 +1,5 @@
 import { COMMAND_RULES, protectedPushTargets } from './command-lint';
-import type { RuleSetting } from './config';
+import type { RuleOptionsSpec, RuleSetting } from './config';
 import { EXISTING_RULES } from './existing-rules';
 import { EXPECT_RULES } from './expect-consistency';
 import { INSTRUCTION_RULES } from './instruction-lint';
@@ -64,5 +64,15 @@ export const BUILTIN_PRESETS: Record<string, Record<string, RuleSetting>> = {
   ),
 };
 
+/** Rules that take options (`[severity, ...options]`), by id. */
+export const RULE_OPTIONS: Readonly<Record<string, RuleOptionsSpec>> =
+  Object.fromEntries(
+    RULES.flatMap((r) => (r.options ? [[r.id, r.options]] : [])),
+  );
+
 /** What the config loader needs to know about the registry. */
-export const LINT_REGISTRY = { ids: RULE_IDS, presets: BUILTIN_PRESETS };
+export const LINT_REGISTRY = {
+  ids: RULE_IDS,
+  presets: BUILTIN_PRESETS,
+  options: RULE_OPTIONS,
+};

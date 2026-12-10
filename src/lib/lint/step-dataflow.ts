@@ -9,7 +9,9 @@ import {
   trapParts,
 } from './classify';
 import {
+  compilePattern,
   hasOption,
+  matchesPattern,
   type NormalizedCommand,
   parseCommands,
 } from './command-model';
@@ -314,11 +316,185 @@ const mutateWithoutVerify: OperationRule = {
   },
 };
 
+// ── reads nobody checks, commands run twice ─────────────────────────────────
+
+/**
+ * Something looks at what the step printed: `expect`, `confirm`, `capture`
+ * or required evidence (a variant's base step's count too).
+ */
+function checksOutput(info: StepInfo): boolean {
+  const has = (s: AnyStep) =>
+    s.expect !== undefined ||
+    s.confirm !== undefined ||
+    (s as Step).capture !== undefined ||
+    !!s.evidence?.required;
+  return has(info.step) || (info.base !== undefined && has(info.base.step));
+}
+
+const topLevel = (info: StepInfo): NormalizedCommand[] =>
+  info.commands.filter((c) => c.context !== 'substitution');
+
+const readWithoutVerify: OperationRule = {
+  kind: 'operation',
+  id: 'flow/read-without-verify',
+  tier: 3,
+  defaultSeverity: 'off',
+  presetSeverity: 'warning',
+  strictSeverity: 'warning',
+  inValidate: 'warning',
+  description:
+    'A step whose commands only read state (`kubectl get`, `aws … describe-*`, `systemctl status`, `cat`) with nothing that checks what they print: no `expect`, `confirm`, `capture` or required evidence, so a wrong result passes unless someone reads it. A step that changes state is left to `flow/mutate-without-verify`: one finding per step, never two. Output redirected to a file and `type: approval` steps count as checked.',
+  check(ctx) {
+    const hits: RuleHit[] = [];
+    for (const info of ctx.all) {
+      if (!info.text) continue;
+      if (info.commands.some((c) => ctx.tools.isMutating(c))) continue;
+      const top = topLevel(info);
+      const read = top.find((c) => ctx.tools.isRead(c));
+      if (!read || checksOutput(info)) continue;
+      if ((info.step as { type?: string }).type === 'approval') continue;
+      const last = top[top.length - 1];
+      if (last && redirectsStdout(last)) continue;
+      hits.push(
+        commandHit(
+          info,
+          read,
+          `\`${describeCommand(read, ctx.tools)}\` reads state and nothing checks what it prints; add an \`expect\` (or \`confirm\`, \`capture\`, required evidence)`,
+        ),
+      );
+    }
+    return hits;
+  },
+};
+
+/** Variables a step sees from itself and the steps around it (`foreach` items). */
+function stepVariables(info: StepInfo): Record<string, unknown> {
+  const chain = [
+    ...info.ancestors,
+    ...(info.owner ? [info.owner] : []),
+    ...(info.base ? [info.base.step] : []),
+    info.step,
+  ];
+  return Object.assign(
+    {},
+    ...chain.map((s) => (s as Step).variables ?? {}),
+  ) as Record<string, unknown>;
+}
+
+/** A command with the step's `${NAME}`s put in; option order does not count. */
+function commandIdentity(
+  cmd: NormalizedCommand,
+  vars: Record<string, unknown>,
+): string {
+  const sub = (word: string) =>
+    word.replace(/\$\{(\w+)\}/g, (whole, name: string) =>
+      name in vars ? String(vars[name]) : whole,
+    );
+  return JSON.stringify([
+    cmd.executable,
+    cmd.assignments.map((a) => `${a.name}=${sub(a.value)}`).sort(),
+    cmd.options.map((o) => `${o.name}=${sub(o.value ?? '')}`).sort(),
+    cmd.operands.map(sub),
+    cmd.redirects.map((r) => `${r.op}${sub(r.target)}`),
+  ]);
+}
+
+/** A parent that only groups sub-steps: not something the operator does. */
+const groupsOnly = (info: StepInfo): boolean =>
+  !info.text && ((info.step as Step).sub_steps?.length ?? 0) > 0;
+
+const duplicateCommand: OperationRule = {
+  kind: 'operation',
+  id: 'flow/duplicate-command',
+  tier: 3,
+  defaultSeverity: 'warning',
+  inValidate: 'warning',
+  description:
+    "A command that an earlier step already ran, with the same `expect`, when nothing in between could change what it shows: every command between them only reads, and no step between is done by hand. Usually a copy-paste leftover. Compared after the step's own `${VAR}`s are put in (so `foreach` items differ), option order ignored, per environment and inside each rollback list. A read repeated after a change, a wait or a manual step is not reported. Repeats on purpose go in the `allow` option.",
+  options: {
+    schema: {
+      type: 'array',
+      maxItems: 1,
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          allow: {
+            type: 'array',
+            items: { type: 'string', minLength: 1 },
+          },
+        },
+      },
+    },
+    description:
+      '`{ allow: [<pattern>, …] }`: commands that may repeat, as `cmd/banned`-style patterns (`aws sts get-caller-identity`).',
+    check(options) {
+      for (const pattern of (options[0] as { allow?: string[] })?.allow ?? []) {
+        try {
+          compilePattern(pattern);
+        } catch (error) {
+          return (error as Error).message;
+        }
+      }
+      return undefined;
+    },
+  },
+  check(ctx) {
+    const allow = (
+      (ctx.options[0] as { allow?: string[] } | undefined)?.allow ?? []
+    ).map((p) => compilePattern(p, ctx.tools.specOf));
+    const envs: (string | undefined)[] =
+      ctx.environments.length > 0 ? ctx.environments : [undefined];
+    const found = new Map<NormalizedCommand, RuleHit>();
+    for (const env of envs) {
+      for (const steps of sequencesIn(ctx, env, true)) {
+        /** What ran since the last possible change, by identity. */
+        let seen = new Map<string, StepInfo>();
+        for (const info of steps) {
+          if (!info.text) {
+            if (!groupsOnly(info)) seen = new Map();
+            continue;
+          }
+          const vars = stepVariables(info);
+          const top = topLevel(info);
+          const output = top[top.length - 1];
+          for (const cmd of top) {
+            const identity =
+              commandIdentity(cmd, vars) +
+              (cmd === output ? JSON.stringify(info.step.expect ?? null) : '');
+            const earlier = seen.get(identity);
+            if (
+              earlier &&
+              earlier !== info &&
+              (ctx.tools.isRead(cmd) || ctx.tools.isMutating(cmd)) &&
+              !allow.some((p) => matchesPattern(p, cmd)) &&
+              !found.has(cmd)
+            ) {
+              found.set(
+                cmd,
+                commandHit(
+                  info,
+                  cmd,
+                  `\`${describeCommand(cmd, ctx.tools)}\` repeats ${info.rollback ? 'rollback entry' : 'step'} "${stepDisplayName(earlier.step)}" with the same check, and nothing in between changes state; remove the copy, or list it in the rule's \`allow\` option if the repeat is on purpose`,
+                ),
+              );
+            }
+            // Anything but a read may change what a later command shows.
+            if (!ctx.tools.isRead(cmd)) seen = new Map();
+            seen.set(identity, info);
+          }
+        }
+      }
+    }
+    return [...found.values()];
+  },
+};
+
 // ── read-back: a change is followed by a read of the same resource ─────────
 
 /** `variants.<env>` entries by the step (or rollback entry) they override. */
 function variantsIn(
-  ctx: OperationRuleContext,
+  ctx: Omit<OperationRuleContext, 'options'>,
   env: string | undefined,
   rollback: boolean,
 ): Map<StepInfo, StepInfo> {
@@ -337,16 +513,20 @@ function variantsIn(
   return variantOf;
 }
 
-/** `infos` that run in `env`, variants applied, those with a command. */
+/**
+ * `infos` that run in `env`, variants applied: those with a command, or
+ * every one with `withoutCommand` (a manual step between two commands).
+ */
 function effectiveIn(
   infos: StepInfo[],
   env: string | undefined,
   variantOf: Map<StepInfo, StepInfo>,
+  withoutCommand = false,
 ): StepInfo[] {
   return infos.flatMap((info) => {
     if (env !== undefined && !runsIn(info, env)) return [];
     const effective = variantOf.get(info) ?? info;
-    return effective.text ? [effective] : [];
+    return effective.text || withoutCommand ? [effective] : [];
   });
 }
 
@@ -363,9 +543,10 @@ function commandStepsIn(
  * the forward steps, then each rollback list (a step's `rollback:` entries
  * with their sub-steps; the operation-level `rollback.steps`).
  */
-function sequencesIn(
-  ctx: OperationRuleContext,
+export function sequencesIn(
+  ctx: Omit<OperationRuleContext, 'options'>,
   env: string | undefined,
+  withoutCommand = false,
 ): StepInfo[][] {
   const byOwner = new Map<Step | undefined, StepInfo[]>();
   for (const info of ctx.all) {
@@ -374,8 +555,10 @@ function sequencesIn(
   }
   const variantOf = variantsIn(ctx, env, true);
   return [
-    commandStepsIn(ctx, env),
-    ...[...byOwner.values()].map((list) => effectiveIn(list, env, variantOf)),
+    effectiveIn(ctx.forward, env, variantsIn(ctx, env, false), withoutCommand),
+    ...[...byOwner.values()].map((list) =>
+      effectiveIn(list, env, variantOf, withoutCommand),
+    ),
   ];
 }
 
@@ -1301,6 +1484,8 @@ export const FLOW_RULES: OperationRule[] = [
   captureGroupOob,
   sessionUndeclared,
   mutateWithoutVerify,
+  readWithoutVerify,
+  duplicateCommand,
   readBack,
   cleanup,
   holdRelease,
