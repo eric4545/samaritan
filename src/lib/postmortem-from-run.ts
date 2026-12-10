@@ -1,7 +1,12 @@
 import { existsSync, statSync } from 'node:fs';
 import { basename } from 'node:path';
 import type { Postmortem, TimelineEntry } from '../models/postmortem';
-import { foldEvents, readEvents, type SessionEvent } from './session-log';
+import {
+  foldEvents,
+  lastSessionEnd,
+  readEvents,
+  type SessionEvent,
+} from './session-log';
 import { candidateRunLogPaths, loadSession } from './session-persistence';
 
 /**
@@ -109,7 +114,7 @@ export function postmortemFromRun(arg: string): Postmortem {
 
   const { steps } = foldEvents(events);
   const sessionStart = events.find((e) => e.type === 'session_start');
-  const sessionEnd = events.find((e) => e.type === 'session_end');
+  const sessionEnd = lastSessionEnd(events);
 
   const opRef = operationFile ?? (sessionStart?.op as string | undefined);
   const opName = opRef ? basename(opRef, '.yaml') : 'operation';

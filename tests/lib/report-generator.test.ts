@@ -212,6 +212,35 @@ describe('renderReport — steps-completed count', () => {
     );
   });
 
+  it('a run aborted, resumed and finished reports its LAST session_end', () => {
+    // Skip step 1, abort on step 2, resume, finish step 2: the first segment
+    // ended `cancelled`, the resumed one `completed`. The report read the
+    // first `session_end` and said "🛑 cancelled" for a finished run.
+    const md = render([
+      ev({ type: 'session_start', op: 'op.yaml', total_steps: 2 }),
+      ev({ type: 'step_skip', step: 0, name: 'A' }),
+      ev({ type: 'step_start', step: 1, name: 'B' }),
+      ev({ type: 'session_end', status: 'cancelled' }),
+      ev({ type: 'session_start', op: 'op.yaml', total_steps: 2 }),
+      ev({ type: 'step_start', step: 1, name: 'B' }),
+      ev({ type: 'step_complete', step: 1 }),
+      ev({ type: 'session_end', status: 'completed' }),
+    ]);
+    assert.ok(md.includes('Status: ✅ completed'), md);
+    assert.ok(!md.includes('Aborted at'), md);
+  });
+
+  it('a resumed run that is still going keeps the earlier segment status', () => {
+    const md = render([
+      ev({ type: 'session_start', op: 'op.yaml', total_steps: 2 }),
+      ev({ type: 'step_start', step: 0, name: 'A' }),
+      ev({ type: 'session_end', status: 'cancelled' }),
+      ev({ type: 'session_start', op: 'op.yaml', total_steps: 2 }),
+      ev({ type: 'step_start', step: 0, name: 'A' }),
+    ]);
+    assert.ok(md.includes('Status: 🛑 cancelled'), md);
+  });
+
   it('stays cancelled when total_steps is absent even if stepsCompleted === steps.length', () => {
     // Regression: without session_start.total_steps, the code fell back to
     // steps.length as totalSteps. If every recorded step completed, then

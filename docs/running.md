@@ -42,6 +42,7 @@ Pressing `[t]` fires immediately (no Enter needed) and shows a numbered picker o
 - **Looking at spawned `sessions:`.** Outside tmux, samaritan prints `tmux attach -t samaritan-<id>`. Inside tmux that command is refused by tmux itself (`sessions should be nested with care`), so samaritan prints the two that work there:
   - `tmux split-window -h "TMUX= tmux attach -t samaritan-<id>"` opens the session in a split beside samaritan.
   - `tmux switch-client -t samaritan-<id>` moves your client to it; `prefix` + `L` comes back.
+- **Start-up.** Each spawned window is ready when its shell shows a prompt ending in `$ # % > ❯`, or, for a local session, as soon as its screen has printed something and stays unchanged for 0.4 s, so a theme prompt such as `➜  ~` no longer waits 10 s per session. A session with `host:` (ssh) waits for the prompt only (up to 10 s), so its `env` lines never go to a password prompt.
 - **Several sessions.** Each `sessions:` entry is its own window (`samaritan-<id>:web`, `samaritan-<id>:db`). A step's `session:` decides which pane its `[p]`, `[y]` and `[v]` use, and the paste message names that pane. Panes are found by their tmux id, so `base-index` / `pane-base-index` set to 1 in your `tmux.conf` does not matter, and a session name may hold characters such as `.` (the window is then named with `_`).
 - `--attach` mode uses a **single capture target** for all steps. It takes precedence over `sessions:`: the named sessions are **not** spawned, per-step `session:` routing is ignored, and every step's `[v]`/`[p]` uses the attached pane. Samaritan prints a one-line notice when the operation declares `sessions:`. Press `[t]` to point a step at a different pane (the new pane is used from then on). `resume` keeps the same precedence: it re-attaches the saved pane and does not spawn `sessions:`. To get one pane per named session, run without `--attach` and samaritan spawns them.
 - tmux allows **one** `pipe-pane` per pane, so attaching replaces any existing pipe on it. Run one samaritan per pane. If a second run attaches to the same pane anyway:
@@ -98,13 +99,27 @@ Each step heading uses the **same number as the single-environment manual** (`ge
 | `manual` | `✋ Mark done` | Same compact bar: `Enter`/notes=confirm, `v`=verify, `p`/`y`/`t` (sidecar), `s`=skip, `r`=rollback, `?`=more (`n`=note, `e`=evidence, `b`=back, `j`=jump, `g`=global rollback, `q`/`abort`=quit) |
 | `approval` | `approve↵ · reject↵ (stops the run)` | `approve`+`Enter`, `reject`+`Enter`, `e`=evidence, `n`=note, `r`+`Enter`=rollback, `g`+`Enter`=global rollback, `s`=skip (only with `approval.allow_skip: true`), `q`=quit. See [Approval steps](#approval-steps) |
 
-**The step bar is compact.** It shows the keys of the usual flow (`[!]` → `↵`, or `[p]` → `[y]` → `↵` to look before it runs, and `[v]`), plus `[s]`, `[r]` and `[?] more`. `[t]` is shown while no pane is attached, and `[e]` while a step's required evidence is missing. The first time the bar offers `[p]` with a pane attached, one line spells the flow out: `ℹ️  Flow: p pastes the command into the pane → y runs it (verify follows) → ↵ marks the step done. ? lists more keys.` `?` prints the rest once (copy, note, evidence, back, jump, global rollback, abort…). **Every key works whether it is shown or not**, so `n`, `e`, `b` and `j` need no `?` first.
+**The step bar is a row of at most five buttons**, drawn as key caps, the first one highlighted: it is the key you most likely press next.
+
+| State of the step | Bar |
+|---|---|
+| Pane attached, command not run yet | `! paste + run` · `↵ done` · `v verify` · `s skip` · `? more` |
+| A `[p]` paste waits to be run | `y run it` · `↵ done` · `v verify` · `s skip` · `? more` |
+| The command ran (or its verify passed) | `↵ done` · `v verify` · `! run again` · `s skip` · `? more` |
+| No pane attached | `t attach pane` · `↵ done` · … |
+| Required evidence missing | `e evidence` before `↵ done` (↵ would refuse) |
+
+`[v]` is shown only for a step with `expect`. When the pane cannot take a guarded Enter, `[p] paste` takes the place of `[!]`. The first time the bar offers a run with a pane attached, one line spells the flow out: `ℹ️  ! runs the command in the pane and verifies it, then ↵ marks the step done. ? shows every key.` `?` prints the rest (paste only, copy, note, evidence, attach another pane, back, jump, `r` rollback, `g` global rollback, `q` stop). **Every key works whether it is shown or not**, so `r`, `n`, `e`, `b` and `j` need no `?` first. With `NO_COLOR` set, or when the output is not a terminal, the bar is plain text: `! paste + run  ·  ↵ done  ·  …`.
+
+The line above the command box says where it runs: `Command → tmux pane work:0.1`, or `Command (in your terminal · [t] attaches a pane)`. `Expected:` (and a `confirm:` question) are printed with the step, and again after an action that scrolls the screen (a verify, a run, a rollback, `[e]`, `[t]`, `?`), not after a one-line answer such as `[c]` or `[n]`.
+
+**Every yes/no question has one shape**, `[y = <what yes does> / N = <what no does>]`, answered with one key. `N` is also what a bare Enter does: `Mark done anyway? [y = mark done / N = go back]`.
 
 `g`=global rollback is only offered when the operation declares a top-level `rollback:` block. It runs the consolidated recovery (see [Group per-step rollbacks into the global rollback](./rollback.md#group-per-step-rollbacks-into-the-global-rollback-aggregate_step_rollbacks)) and then aborts.
 
 After the last step, when anything can be rolled back, the run shows **All steps done** with `↵ finish · r roll back a step · g global rollback`, so finishing the final step never takes rollback away.
 
-The global-rollback confirmation asks `[y/N]`. On a TTY it is answered with a single key, without Enter.
+The global-rollback confirmation asks `Run global rollback and abort the operation? [y = roll back / N = cancel]`.
 
 Two guards keep a stray Enter from completing a step on a TTY:
 
@@ -126,6 +141,7 @@ A `type: approval` step is a gate, and a gate that cannot tell never passes:
   refused.
 - **Anything else** (a bare Enter, a typo) is not a decision: the bar asks
   again.
+- **`q`** stops the run and saves it (`stop (resumable)`, the same `q` as on the step bar).
 - **`r` / `g`** (then Enter) roll back and come back to the same approval:
   it is still undecided, so the run does not move past it. `r` needs Enter
   here so that `reject` can be typed.
@@ -158,7 +174,7 @@ Pressing `[v]` runs **every** check in `step.expect` (no short-circuit on the fi
   - `missing: <expected>` for failing checks whose expected text isn't present in the output at all
 - **Line-number gutter** — each line of the output block is prefixed with its absolute line number (accounting for tail truncation) and a `→` arrow on any line containing a highlight, e.g. ` 2 →│ web-server-0   1/1   Running   0   45s`. This makes it easy to see exactly which line satisfied (or violated) a check.
 
-On **FAIL**, a single-key menu follows:
+On **FAIL**, a row of single-key buttons follows:
 
 ```
     ❌ FAIL
@@ -169,7 +185,8 @@ On **FAIL**, a single-key menu follows:
   │ 2 →│ web-server-0   0/1     CrashLoopBackOff   3          2m  │
   │ 3  │ missing: Running                                         │
   ╰─────────────────────────────────────────────────────────────╯
-⚠️  Assertion failed. [y=re-run / o=override with reason / r=rollback / c=copy command / m=more / v=re-verify / Enter=back to step]:
+    ⚠️  Assertion failed.
+   y  re-run    ↵  back to step    o  override with reason    r  rollback    c  copy command    m  full output    v  re-verify
 ```
 
 Each choice fires on a single key press (no Enter needed).
@@ -178,9 +195,9 @@ Each choice fires on a single key press (no Enter needed).
 - `o` — record an override reason in the audit log and continue
 - `r` — trigger rollback
 - `c` — **copy command**: copy the step's `${VAR}`-resolved command to the clipboard so you can paste and re-run it, then the menu re-renders (copy is not a terminal choice). Only shown when the step has a command.
-- `m` — **more**: re-render the same captured output in full (`output (full)`, starting the gutter at line 1) instead of just the tail
+- `m` — **full output**: re-render the same captured output in full (`output (full)`, starting the gutter at line 1) instead of just the tail
 - `v` — **re-verify**: re-capture the pane output and re-run all checks (useful when the command is still finishing)
-- Enter — **back to the step bar**. The step is not marked done and the run goes on (`↩  Back to the step — not marked done.`). Enter never ends the run here. In the non-sidecar `automatic` mode, where a failed check can stop the whole run, that takes `q=stop the run`. Enter there only reminds you of `q`.
+- `↵` — **back to the step bar**. The step is not marked done and the run goes on (`↩  Back to the step — not marked done.`). Enter never ends the run here. In the non-sidecar `automatic` mode, where a failed check can stop the whole run, that takes `q stop the run`. Enter there only reminds you of `q`.
 
 ### "Command may still be running" — a long command verified too early
 
@@ -189,12 +206,13 @@ After `[y]`, samaritan waits for the pane to come back to its prompt before it v
 ```
     ⏸  No output for a few seconds, but the pane is not back at its prompt — the command may still be running.
     ...
-    ⏳ Command may still be running — output not final yet. [v=re-verify / o=override with reason / r=rollback / c=copy command / m=more / Enter=back to step]:
+    ⏳ Command may still be running — output not final yet.
+   v  re-verify    ↵  back to step    o  override with reason    r  rollback    c  copy command    m  full output
 ```
 
-Wait until the pane shows the final output, then press `v`. `y=re-run` is not offered while the command runs, because a paste would go into the running program. The same title appears for a `[v]` you press yourself while the pane is not back at the prompt of this step's `[p]` paste. A command that changes the prompt (for example `cd`) can also show it, so the title says "may". Without a `[p]` this step, samaritan cannot tell and shows `Assertion failed`. A command that waits on its own (`kubectl rollout status --timeout=10m`) avoids the question. See `examples/sidecar-long-running.yaml`.
+Wait until the pane shows the final output, then press `v`. `y re-run` is not offered while the command runs, because a paste would go into the running program. The same title appears for a `[v]` you press yourself while the pane is not back at the prompt of this step's `[p]` paste. A command that changes the prompt (for example `cd`) can also show it, so the title says "may". Without a `[p]` this step, samaritan cannot tell and shows `Assertion failed`. A command that waits on its own (`kubectl rollout status --timeout=10m`) avoids the question. See `examples/sidecar-long-running.yaml`.
 
-On **PASS**, samaritan prints `✅ Verify passed. The step is not done yet: press ↵ to mark it done, or [v] to re-check.` A pass never completes the step by itself: `↵` does, and you can re-run `[v]` as often as you like.
+On **PASS**, samaritan prints `✅ Verify passed — ↵ marks the step done.` and the bar now leads with `↵ done`. A pass never completes the step by itself: `↵` does, and you can re-run `[v]` as often as you like.
 
 > Verification runs against **cleaned** pane output: ANSI color codes and escape sequences are stripped and `\r`-overwrites (progress bars, `\r\n` line endings) are resolved before `expect` assertions run — so `contains`/`equals` match what you actually see on screen, even when tools colorize their output.
 
@@ -271,11 +289,11 @@ On **PASS**, samaritan prints `✅ Verify passed. The step is not done yet: pres
   - **Auto-capture on pass (closes the `expect` ↔ `evidence` loop):** the first time a step's `[v]` verify **passes**, the verified pane output is automatically saved as a `command_output` evidence item (marked `automatic`/`validated`, `source: verify`) — so the output you checked also becomes the output recorded in the session and `--report`. The evidence is captured from the pane's **rendered screen** (`tmux capture-pane -p -J`), so it reads as clean text in the report instead of the raw terminal byte stream (no ANSI/cursor-move/redraw noise). Re-pressing `[v]` won't record duplicates. `evidence` (the record) and `expect` (the check) stay separate concepts; this just records what you verified.
 - **`[r]` rollback** — runs *this step's* `rollback` and stays on the step. In sidecar/manual runs it is operator-driven: each `${VAR}`-resolved command is shown, `[p]` pastes it into the attached pane, `[v]` verifies its `expect`, `↵` confirms you ran it (see [Running a rollback](./rollback.md#running-a-rollback)); a non-sidecar run with spawn-own sessions sends it via tmux. If this step has **no rollback**, it offers the **nearest upstream** step's rollback instead — following the `needs` chain if present, otherwise scanning earlier steps in document order (only completed steps are offered).
 - **`[g]` global rollback** — only offered when the operation declares a top-level `rollback:` block. Previews the **consolidated** recovery — the explicit `rollback.steps` plus, when `aggregate_step_rollbacks` is on, every **completed** step's own rollback in reverse order (ordered by reverse-topological order when `needs` are present) — asks for a single-key `y` confirmation, runs it the same way as `[r]`, then aborts the operation (the session stays resumable). Use it when a failure means abandoning forward progress and unwinding what's been done so far.
-- **Forward gating (`needs`)** — before starting a step whose `needs` aren't all completed (e.g. a dependency was skipped by `[j]` jump or `--from-step`), the run loop warns (`⚠️ This step needs: …`) and prompts `Start anyway? [y=proceed / Enter=go back]`. `y` proceeds and records a `needs_override` audit event; Enter rewinds to the first unmet dependency. A **skipped** dependency counts as unmet.
+- **Forward gating (`needs`)** — before starting a step whose `needs` aren't all completed (e.g. a dependency was skipped by `[j]` jump or `--from-step`), the run loop warns (`⚠️ This step needs: …`) and prompts `Start anyway? [y = start anyway / N = go back to "<step>"]` (one key). `y` proceeds and records a `needs_override` audit event; Enter rewinds to the first unmet dependency. A **skipped** dependency counts as unmet.
 - **`[p]` send to pane** (sidecar only) — **pastes** the step's `${VAR}`-resolved command into the attached tmux pane **without** pressing Enter, so you review it at your own prompt and run it yourself. The command is delivered via a tmux paste buffer with **bracketed paste** (`paste-buffer -p`), so a multi-line command (e.g. a heredoc script) lands as **one atomic block** at your prompt and does **not** execute line-by-line — you press Enter once yourself to run it. Only offered when the step has a command and a pane is attached (a spawn-own `sessions:` pane, or one attached via `[t]`/`--attach`); with nothing attached it tells you to `[t]` attach first. Before pasting, line endings are normalized: CRLF or a lone CR becomes LF, and trailing newlines are stripped. tmux rewrites every LF to CR when it pastes. A stray `\r`, for example from a CRLF variable value, would therefore reach the shell as a blank line after each `\` continuation and split the block into separate commands. A trailing newline would act as Enter in a shell without bracketed paste. **Multi-line commands paste straight away, with no confirmation.** They land as one un-run block because the pane's shell supports bracketed paste (on by default in bash ≥ 4.4 and zsh ≥ 5.1). Don't use `[p]` for a multi-line command in a `sh`/`dash` pane, or with bracketed paste turned off: there each line runs as it arrives. In bash, an empty row after a line that exactly fills the pane width is a readline redraw artifact. The pasted bytes are unchanged. To re-run a command during verify, just press `[p]` again, then `[v]`. Logged as a `user_input`/`send_to_pane` breadcrumb in the JSONL audit log. `[p]` itself never executes anything; `[y]` (below) is the one explicit way to have samaritan press Enter.
   - **An un-run paste is tracked.** Samaritan reads the pane's cursor line. While it still ends with the pasted command, the command has not run:
     - `[p]` is **refused** (`Nothing pasted.`) until you run or clear it (Ctrl+U), so a new paste never lands on the end of an old one (`echo aecho b`).
-    - `↵` on that step asks `Mark done anyway? [y / n=go back]`. `y` is logged (`user_input`/`paste_not_run`) and shows as a ⚠️ note on the step in `report.md`.
+    - `↵` on that step asks `Mark done anyway? [y = mark done / N = go back]`. `y` is logged (`user_input`/`paste_not_run`) and shows as a ⚠️ note on the step in `report.md`.
     - Entering a later step warns when an earlier step's paste is still on the pane's input line.
     - Rollback `p` and `↵` follow the same rules.
 - **`[!]` paste + run** (sidecar only, with a pane attached) — one key for `[p]` then `[y]`: pastes the command and presses the same guarded Enter, then waits and verifies `expect`. The command is already shown in samaritan's pane, so you read it there first. It is its own key and not `y` on purpose: a `y` meant for a yes/no prompt that lands on the bar must never start a command. Use `[p]` when you want to see the command on the pane's input line before it runs. With `run.advance_on_pass: true` a PASS then completes the step, so a healthy step is one key.
@@ -294,7 +312,7 @@ On **PASS**, samaritan prints `✅ Verify passed. The step is not done yet: pres
 
   A refusal sends nothing and keeps `[y]` available (leave copy-mode, press `[y]` again). If the pane changed, press Enter there yourself, or `[p]` to paste again. `[y]` only ever applies to the paste made from the same step (or rollback entry). It isn't carried over to another step, or to the same step revisited with `[b]`. Logged as `user_input`/`enter_sent`, and the report marks the command `⏎ Enter sent from samaritan [y]`. There is no flag or setting for it.
 - **`[b]` back** — go back to an earlier, already-processed step to re-run it (e.g. an external dependency was fixed and you want to retry from there). Shows the prior steps, one per row, under the same number as the heading and the manual (`2.7  deploy  (completed)`). When steps have an `id`, it is listed in its own column (`2.7  deploy-api  deploy  (completed)`). Type the number, the `id`, or the step name. Part of a name or id **finds**: when it matches several steps, the list narrows to them and the prompt asks again (`🔎 2 steps match "scale":`); a typo also asks again; Enter cancels. The number the multi-environment manual prints for the same step (`2g`) and text copied from a heading (`Step 2.7:`) work too. A plain `2` always means Step 2, never the second row. The chosen step **and every step after it** are reset to pending and execution resumes from there. The append-only JSONL audit log keeps the full history of the earlier attempt, and the rewound step index is persisted so `resume` stays consistent. Not offered on the first step.
-  - **Re-run only one step.** When there are steps between the one you pick and the one you are on, `[b]` asks `Re-run only Step <picked>, then come back to Step <current>? [y / n=rewind: …]`.
+  - **Re-run only one step.** When there are steps between the one you pick and the one you are on, `[b]` asks `Re-run only Step <picked>, then come back to Step <current>? [y = re-run only it / N = rewind: …]`.
     - `y` resets **only** the picked step. Its header shows `Next : back to Step <number>: <name>`. Once it is done (or skipped), the run returns straight to where you were, and the steps in between keep their status: they are neither re-run nor marked skipped.
     - `n` rewinds as described above.
     - Logged as `user_input` `rerun` / `rerun_return`. If you abort during the re-run, `resume` continues after the re-run step, not at the step you came from.

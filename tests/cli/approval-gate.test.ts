@@ -374,8 +374,10 @@ describe('a rollback entry is walked as a step', () => {
   it('r and g are refused on an entry; q aborts only the rollback', async () => {
     const out = await runSequenced(
       ['run', op, '--env', 'staging', '--mode', 'manual'],
-      // Step 1: r. Entry 1.2: r (refused), q (abort rollback). Step 2: ↵.
-      ['r', 'r', 'q', ''],
+      // Step 1: r. Entry 1.2: r (refused), q (abort rollback). Back on
+      // Step 1 (a rollback never moves the run on): ↵. Step 2: ↵. All
+      // steps done: ↵ finish.
+      ['r', 'r', 'q', '', '', ''],
       home,
     );
     assert.match(out, /a rollback has no rollback of its own/);
@@ -393,7 +395,9 @@ describe('a rollback entry is walked as a step', () => {
           e.index === 2,
       ),
     );
-    // The run goes on after the aborted rollback.
+    // The run goes on after the aborted rollback, from the same step.
+    assert.match(out, /Still on Step 1: Deploy — not done/);
+    assert.ok(events.some((e) => e.type === 'step_complete' && e.step === 0));
     assert.ok(events.some((e) => e.type === 'step_complete' && e.step === 1));
   });
 });

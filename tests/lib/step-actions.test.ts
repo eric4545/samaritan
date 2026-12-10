@@ -1,12 +1,14 @@
 import assert from 'node:assert';
 import { describe, it } from 'node:test';
 import {
+  afterStepRollbackLine,
   evidenceGateMessage,
   runCommandHeader,
   type StepActionContext,
   sidecarFlowLegend,
   stepActionHints,
   unavailableKeyMessage,
+  yesNoPrompt,
 } from '../../src/lib/step-actions';
 
 const ctx = (over: Partial<StepActionContext> = {}): StepActionContext => ({
@@ -25,9 +27,9 @@ const keys = (hints: Array<{ key: string }>): string[] =>
   hints.map((h) => h.key);
 
 describe('stepActionHints — compact bar + ? more', () => {
-  it('sidecar with a pane: the paste → verify → done flow, then ?', () => {
+  it('sidecar with a pane: at most five buttons, the next action first', () => {
     const { primary, more } = stepActionHints(ctx());
-    assert.deepStrictEqual(keys(primary), ['↵', 'p', 'v', 's', 'r', '?']);
+    assert.deepStrictEqual(keys(primary), ['p', '↵', 'v', 's', '?']);
     assert.deepStrictEqual(keys(more), [
       'c',
       'n',
@@ -35,9 +37,32 @@ describe('stepActionHints — compact bar + ? more', () => {
       't',
       'b',
       'j',
+      'r',
       'g',
-      'abort',
+      'q',
     ]);
+  });
+
+  it('never shows more than five buttons besides ?', () => {
+    for (const over of [
+      {},
+      { canRun: true },
+      { armed: true },
+      { canRun: true, ran: true, evidenceMissing: true },
+      { paneAttached: false, evidenceMissing: true },
+    ])
+      assert.ok(
+        stepActionHints(ctx(over)).primary.length <= 6,
+        JSON.stringify(over),
+      );
+  });
+
+  it('names q the same way on every bar: stop (resumable)', () => {
+    const { more } = stepActionHints(ctx());
+    assert.deepStrictEqual(more.at(-1), {
+      key: 'q',
+      label: 'stop (resumable)',
+    });
   });
 
   it('puts [y] first once a paste is armed', () => {
@@ -57,7 +82,7 @@ describe('stepActionHints — compact bar + ? more', () => {
     const { primary, more } = stepActionHints(
       ctx({ sidecar: false, armed: true, paneAttached: false }),
     );
-    assert.deepStrictEqual(keys(primary), ['↵', 'v', 's', 'r', '?']);
+    assert.deepStrictEqual(keys(primary), ['↵', 'v', 's', '?']);
     assert.ok(!keys(more).includes('t'));
   });
 
@@ -66,7 +91,7 @@ describe('stepActionHints — compact bar + ? more', () => {
     const all = new Set([...keys(primary), ...keys(more)]);
     for (const k of ['↵', 'c', 'n', 'e', 'x', 'v', 't', 'p', 'b', 'j', 's'])
       assert.ok(all.has(k), `missing ${k}`);
-    for (const k of ['r', 'g', 'abort']) assert.ok(all.has(k), `missing ${k}`);
+    for (const k of ['r', 'g', 'q']) assert.ok(all.has(k), `missing ${k}`);
   });
 
   it('hides context-less keys (no command, first/last step, no evidence)', () => {
@@ -86,9 +111,9 @@ describe('stepActionHints — compact bar + ? more', () => {
 });
 
 describe('stepActionHints — required evidence', () => {
-  it('moves [e] into the bar while required evidence is missing', () => {
+  it('leads with [e] while required evidence is missing (↵ would refuse)', () => {
     const { primary, more } = stepActionHints(ctx({ evidenceMissing: true }));
-    assert.deepStrictEqual(keys(primary), ['↵', 'p', 'v', 'e', 's', 'r', '?']);
+    assert.deepStrictEqual(keys(primary), ['p', 'e', '↵', 'v', 's', '?']);
     assert.ok(!keys(more).includes('e'), '[e] is listed once');
   });
 
@@ -98,6 +123,50 @@ describe('stepActionHints — required evidence', () => {
       assert.ok(!keys(primary).includes('e'));
       assert.ok(keys(more).includes('e'));
     }
+  });
+});
+
+describe('stepActionHints — once the command ran', () => {
+  it('leads with ↵ done; ! becomes "run again" and [p] moves under ?', () => {
+    const { primary, more } = stepActionHints(ctx({ canRun: true, ran: true }));
+    assert.deepStrictEqual(keys(primary), ['↵', 'v', '!', 's', '?']);
+    assert.strictEqual(primary[2].label, 'run again');
+    assert.ok(keys(more).includes('p'));
+  });
+
+  it('an armed paste still leads, ran or not', () => {
+    const { primary } = stepActionHints(
+      ctx({ canRun: true, ran: true, armed: true }),
+    );
+    assert.deepStrictEqual(keys(primary).slice(0, 2), ['y', '↵']);
+  });
+
+  it('without [!] on the pane, [p] stays in the bar as "paste again"', () => {
+    const { primary } = stepActionHints(ctx({ ran: true }));
+    assert.deepStrictEqual(keys(primary), ['↵', 'v', 'p', 's', '?']);
+    assert.strictEqual(primary[2].label, 'paste again');
+  });
+});
+
+describe('yesNoPrompt — one shape for every y/n question', () => {
+  it('names what y and N (the Enter default) do', () => {
+    assert.strictEqual(
+      yesNoPrompt('Mark done anyway?', 'mark done', 'go back'),
+      'Mark done anyway? [y = mark done / N = go back]: ',
+    );
+  });
+});
+
+describe('afterStepRollbackLine', () => {
+  it('says the step is not done and offers the redo key of the bar', () => {
+    assert.strictEqual(
+      afterStepRollbackLine('Step 2: Deploy', ctx({ canRun: true })),
+      '↩  Still on Step 2: Deploy — not done. ! runs it again · s skips it · q stops the run (resumable).',
+    );
+    assert.match(
+      afterStepRollbackLine('Step 2: Deploy', ctx({ sidecar: false })),
+      /↵ marks it done/,
+    );
   });
 });
 
@@ -117,7 +186,7 @@ describe('[!] paste + run', () => {
   it('leads the bar when the pane can take paste + Enter, and gives way to y once armed', () => {
     assert.deepStrictEqual(
       keys(stepActionHints(ctx({ canRun: true })).primary).slice(0, 3),
-      ['!', '↵', 'p'],
+      ['!', '↵', 'v'],
     );
     assert.deepStrictEqual(
       keys(stepActionHints(ctx({ canRun: true, armed: true })).primary).slice(
@@ -127,16 +196,17 @@ describe('[!] paste + run', () => {
       ['y', '↵'],
     );
     assert.ok(!keys(stepActionHints(ctx()).primary).includes('!'));
+    assert.ok(keys(stepActionHints(ctx({ canRun: true })).more).includes('p'));
   });
 
   it('the legend and the header name the one-key flow', () => {
     assert.match(
       sidecarFlowLegend(ctx({ canRun: true })) ?? '',
-      /! pastes the command into the pane and runs it \(verify follows\) → ↵ marks the step done\. To look before it runs: p pastes only, then y runs it/,
+      /^ℹ️ {2}! runs the command in the pane and verifies it, then ↵ marks the step done\. \? shows every key\.$/,
     );
     assert.strictEqual(
       runCommandHeader({ paneTarget: 'tmux pane ux:0.0', canRun: true }),
-      'Command — [!] pastes and runs it in tmux pane ux:0.0 ([p] pastes only):',
+      'Command → tmux pane ux:0.0',
     );
   });
 
@@ -158,11 +228,11 @@ describe('sidecarFlowLegend — the p → y → ↵ flow, spelled out', () => {
     const legend = sidecarFlowLegend(ctx());
     assert.match(
       legend ?? '',
-      /p pastes .* → y runs it \(verify follows\) → ↵ marks the step done/,
+      /p pastes the command into the pane, y runs it and verifies it, then ↵ marks the step done/,
     );
   });
 
-  it('omits "verify follows" for a step without expect', () => {
+  it('omits "verifies it" for a step without expect', () => {
     assert.ok(
       !sidecarFlowLegend(ctx({ hasExpect: false }))?.includes('verify'),
     );
@@ -179,25 +249,25 @@ describe('sidecarFlowLegend — the p → y → ↵ flow, spelled out', () => {
 });
 
 describe('runCommandHeader', () => {
-  it('points at [p] when a pane is attached', () => {
+  it('says where it runs when a pane is attached (the bar names the keys)', () => {
     assert.strictEqual(
       runCommandHeader({ paneTarget: 'tmux pane ux:0.0' }),
-      'Command — [p] pastes it into tmux pane ux:0.0:',
+      'Command → tmux pane ux:0.0',
     );
     assert.strictEqual(
       runCommandHeader({ paneTarget: 'tmux pane %3', script: true }),
-      'Run — [p] pastes it into tmux pane %3:',
+      'Run → tmux pane %3',
     );
   });
 
   it('says how to attach when no pane is attached', () => {
     assert.strictEqual(
       runCommandHeader({}),
-      'Run this command in your terminal ([t] attaches a pane for [p]/[v]):',
+      'Command (in your terminal · [t] attaches a pane)',
     );
     assert.strictEqual(
       runCommandHeader({ script: true }),
-      'Run this in your terminal ([t] attaches a pane for [p]/[v]):',
+      'Run (in your terminal · [t] attaches a pane)',
     );
   });
 });
@@ -251,8 +321,9 @@ describe('unavailableKeyMessage — a known key never falls through to done', ()
 describe('stepActionHints — a rollback entry (walked as a step)', () => {
   it('has no rollback keys; q aborts the rollback', () => {
     const { primary, more } = stepActionHints(ctx({ inRollback: true }));
-    assert.deepStrictEqual(keys(primary), ['↵', 'p', 'v', 's', 'q', '?']);
+    assert.deepStrictEqual(keys(primary), ['p', '↵', 'v', 's', 'q', '?']);
     assert.ok(!keys(more).includes('g'));
+    assert.ok(!keys(more).includes('r'));
     assert.ok(!keys(more).includes('abort'));
     assert.strictEqual(
       primary.find((h) => h.key === 'q')?.label,

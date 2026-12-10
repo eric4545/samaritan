@@ -270,6 +270,27 @@ All notable changes to this project are documented here. This project follows
 
 ### Changed
 
+- **A calmer sidecar bar.** The step bar shows at most five buttons plus
+  `?`, led by the key you most likely press next: `!` (paste + run) or `y`
+  (run the pasted command), else `p`, else `t` when no pane is attached.
+  After the command ran, `!`/`p` come back as "run again". Copy, note, paste
+  only, attach, back, jump, rollback and stop live under `?` and work
+  without being shown. In a colour terminal the keys are drawn as key caps
+  (the next action highlighted); `NO_COLOR` or a pipe gives the plain row.
+  The Expected/Confirm checklist is printed once per step, again only after
+  an action that scrolls it away.
+- **One shape for every yes/no question:** `<question> [y = <what y does> /
+  N = <what Enter does>]`, answered with one key (the nearest-rollback and
+  needs-gate questions used to want a typed line).
+- **One name for `q`:** `stop (resumable)` on every forward bar; an approval
+  bar's buttons read `approve ↵` / `reject ↵`.
+- **The failed-verify menu is a button row** (`y re-run`, `v re-verify`,
+  `o override`, …) instead of a sentence of keys.
+- **Faster sidecar start-up with `sessions:`.** A local session whose shell
+  prompt the readiness pattern does not know (`➜  ~`) waited the full 10 s
+  per session; it is now ready once its screen has settled for 400 ms (two
+  sessions: about 20 s → about 1.4 s). `ssh` sessions still wait for a
+  prompt.
 - **`flow/read-back` checks rollback entries.** A rollback entry that changes
   a named resource (`kubectl rollout undo deployment/web-server`, `kubectl
   scale … --replicas=3`, `helm rollback`) must be read back in that entry or
@@ -399,6 +420,22 @@ All notable changes to this project are documented here. This project follows
 
 ### Fixed
 
+- **`[r]` from the step bar no longer moves past the step.** After the
+  step's rollback the run went on to the next step with the rolled-back
+  step still pending, so `resume` could report the
+  operation complete. The run now stays on the step (`Still on Step N — not
+  done`) and offers to run it again, skip it or stop.
+- **`report.md` and `postmortem --from-run` read the LAST `session_end`.**
+  A run stopped with `q` and finished with `resume` was reported
+  `cancelled`.
+- **A rolled-back step that was then skipped** shows `↩ rolled back` only,
+  not both marks.
+- **Unknown step keys are reported.** `comand:`, `expct:` or `steps:` (for
+  `sub_steps:`) were ignored silently, so the run dropped the command, the
+  check or the sub-steps. `schema/unknown-key` now covers steps and
+  sub-steps with a "did you mean" hint; `validate` prints it as a warning.
+- **Banner `Environment: staging ()`** for an environment without a
+  description.
 - **`validate` warned that a captured variable was undefined.** A
   `${NAME}` that a step's or sub-step's `capture:` sets printed `Variable 'NAME' used in steps but not defined in
   environment '…'` once per environment. Captured names are now known.

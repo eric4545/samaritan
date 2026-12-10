@@ -51,6 +51,19 @@ function stepLabelOf(event: SessionEvent): string | undefined {
  * records. Steps are keyed by index so a re-run step (e.g. after `resume`)
  * updates the existing record instead of creating a duplicate.
  */
+/**
+ * The run's final `session_end`: the LAST one. An aborted run that is resumed
+ * appends a new segment (`session_start` … `session_end`) to the same log, so
+ * the first `session_end` is the abort, not how the run ended.
+ */
+export function lastSessionEnd(
+  events: readonly SessionEvent[],
+): SessionEvent | undefined {
+  for (let k = events.length - 1; k >= 0; k--)
+    if (events[k].type === 'session_end') return events[k];
+  return undefined;
+}
+
 export function foldEvents(events: SessionEvent[]): {
   steps: StepRecord[];
   rollbacks: RollbackRecord[];

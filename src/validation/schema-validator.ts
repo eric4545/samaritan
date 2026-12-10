@@ -32,6 +32,20 @@ export const OPERATION_TOP_LEVEL_KEYS: readonly string[] = [
   ...PARSER_ONLY_TOP_LEVEL_KEYS,
 ];
 
+const STEP_BRANCHES = operationSchema.properties.steps.items.oneOf;
+
+/**
+ * Every key a step object may hold (the step branch + the `uses:` branch).
+ * The step schema allows extra keys, so lint `schema/unknown-key` reports the
+ * rest: a misspelled `comand:` validated and the run had nothing to run.
+ */
+export const STEP_KEYS: readonly string[] = [
+  ...new Set([
+    ...Object.keys(STEP_BRANCHES[1].properties),
+    ...Object.keys(STEP_BRANCHES[0].properties),
+  ]),
+];
+
 // Setup AJV
 const ajv = new Ajv({
   allErrors: true,

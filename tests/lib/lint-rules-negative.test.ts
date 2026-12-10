@@ -604,6 +604,43 @@ describe('schema/unknown-key: top-level keys samaritan does not read', () => {
     assert.strictEqual(found[0].location?.line, 6);
   });
 
+  it('names a step key it does not read (the command or check is lost)', async () => {
+    // `comand:` / `expct:` validated, and the run showed a step with nothing
+    // to run or verify; `steps:` under a step dropped its sub-steps.
+    const found = await lintFile(
+      'name: x\nversion: 1.0.0\ndescription: x\nenvironments: [{ name: staging, description: s }]\nsteps:\n  - name: Deploy\n    comand: echo hi\n    expct:\n      contains: hi\n  - name: Group\n    steps:\n      - name: Sub\n        command: echo sub\n        x-note: fine\n',
+    );
+    assert.deepStrictEqual(
+      found.map((f) => [f.location?.line, f.message]),
+      [
+        [
+          7,
+          'step "Deploy": unknown key `comand` (did you mean `command`?): samaritan ignores it',
+        ],
+        [
+          8,
+          'step "Deploy": unknown key `expct` (did you mean `expect`?): samaritan ignores it',
+        ],
+        [
+          11,
+          'step "Group": unknown key `steps` (did you mean `sub_steps`?): samaritan ignores it',
+        ],
+      ],
+    );
+  });
+
+  it('a step key inside sub_steps is checked too', async () => {
+    const found = await lintFile(
+      'name: x\nversion: 1.0.0\ndescription: x\nenvironments: [{ name: staging, description: s }]\nsteps:\n  - name: Group\n    sub_steps:\n      - name: Sub\n        command: echo sub\n        x-note: fine\n      - name: Sub two\n        instrction: read it\n',
+    );
+    assert.deepStrictEqual(
+      found.map((f) => f.message),
+      [
+        'step "Sub two": unknown key `instrction` (did you mean `instruction`?): samaritan ignores it',
+      ],
+    );
+  });
+
   it('a key unlike any known one gets no suggestion', async () => {
     const found = await lintFile(`${HEAD}owner_team: sre\n`);
     assert.deepStrictEqual(

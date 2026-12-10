@@ -870,6 +870,63 @@ export function sanitizeSessionName(name: string): string {
  */
 export const BOOTSTRAP_PROMPT_PATTERN = '[$#%>❯]\\s*$';
 
+/** How long a spawned local pane's screen must stay unchanged to be ready. */
+export const BOOTSTRAP_SETTLE_MS = 400;
+
+/**
+ * Is a freshly spawned pane ready for input? `prompt` when its screen ends in
+ * a known prompt sigil; `settled` when it printed something and has not
+ * changed for `BOOTSTRAP_SETTLE_MS` — only for a LOCAL shell (`allowSettle`).
+ * A theme prompt such as `➜  ~` has no sigil, and each session used to wait
+ * the full 10 s timeout, one after another, before the first step showed.
+ * An ssh session keeps waiting for the prompt: a settled `password:` screen
+ * must never receive the session's `env` lines.
+ */
+export function bootstrapShellReady(
+  screen: string,
+  promptRe: RegExp,
+  unchangedForMs: number,
+  allowSettle: boolean,
+): 'prompt' | 'settled' | undefined {
+  if (promptRe.test(screen)) return 'prompt';
+  if (
+    allowSettle &&
+    screen.trim() !== '' &&
+    unchangedForMs >= BOOTSTRAP_SETTLE_MS
+  )
+    return 'settled';
+  return undefined;
+}
+
+/** Wait until `bootstrapShellReady` says the pane is ready, or time out. */
+async function waitForBootstrapShell(
+  pane: string,
+  timeoutMs: number,
+  promptPattern: string,
+  allowSettle: boolean,
+): Promise<void> {
+  const re = new RegExp(promptPattern, 'm');
+  const deadline = Date.now() + timeoutMs;
+  let last: string | undefined;
+  let since = Date.now();
+  while (Date.now() < deadline) {
+    const screen =
+      spawnSync('tmux', [
+        'capture-pane',
+        '-p',
+        '-t',
+        pane,
+      ]).stdout?.toString() ?? '';
+    if (screen !== last) {
+      last = screen;
+      since = Date.now();
+    }
+    if (bootstrapShellReady(screen, re, Date.now() - since, allowSettle))
+      return;
+    await sleep(100);
+  }
+}
+
 /** Create a tmux object detached and return the id of its first pane (`%3`). */
 function createPane(args: string[]): string | undefined {
   const r = spawnSync('tmux', [...args, '-P', '-F', '#{pane_id}']);
@@ -944,11 +1001,13 @@ export async function bootstrapSessions(
       ]);
     }
 
-    // Wait for prompt after connecting
-    await tmuxSession.waitForPrompt(
-      name,
+    // Wait for the shell (after connecting): its prompt, or a local
+    // shell's screen settling (a prompt without a known sigil).
+    await waitForBootstrapShell(
+      paneId,
       10_000,
       promptPattern ?? BOOTSTRAP_PROMPT_PATTERN,
+      !config.host,
     );
 
     // The session's `env`, set in the pane's shell (after `ssh`, so on the
@@ -966,10 +1025,11 @@ export async function bootstrapSessions(
         ]);
         spawnSync('tmux', ['send-keys', '-t', paneId, 'Enter']);
       }
-      await tmuxSession.waitForPrompt(
-        name,
+      await waitForBootstrapShell(
+        paneId,
         10_000,
         promptPattern ?? BOOTSTRAP_PROMPT_PATTERN,
+        !config.host,
       );
     }
   }

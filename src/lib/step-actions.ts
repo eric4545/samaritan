@@ -3,10 +3,12 @@
  * behind `?`. Every key keeps working whether shown or not — this only decides
  * the hint line, so muscle memory never breaks.
  *
- * Shown: the keys of the usual sidecar flow (`[p]` → `[y]` → `↵`, `[v]`), skip,
- * rollback, `[t]` while no pane is attached (attaching is the first thing
- * to do then) and `[e]` while required evidence is missing. Everything else (copy, note, evidence, back, jump, global
- * rollback, abort, and `[t]` to swap an attached pane) is listed by `?`.
+ * Shown: the keys of the usual sidecar flow (`[!]` or `[p]` → `[y]` → `↵`,
+ * `[v]`), skip, rollback, `[t]` while no pane is attached (attaching is the
+ * first thing to do then) and `[e]` while required evidence is missing. The
+ * bar is ordered by what comes next (see `stepActionHints`). Everything else
+ * (copy, note, evidence, back, jump, global rollback, `q` stop, and `[t]` to
+ * swap an attached pane) is listed by `?`.
  */
 
 export interface KeyHint {
@@ -40,6 +42,13 @@ export interface StepActionContext {
   canJump: boolean;
   hasGlobalRollback: boolean;
   /**
+   * This step's command already ran from samaritan (`[!]`/`[y]` finished)
+   * or its verify passed: the next thing is `↵`, so the bar leads with it
+   * and offers the command again as `! run again` / `p paste again`.
+   * Optional: absent = not yet.
+   */
+  ran?: boolean;
+  /**
    * The bar of a rollback entry (`[r]`, nearest-upstream or `[g]` walks the
    * same loop as forward steps): there is no rollback of a rollback, and
    * `q` aborts the rollback, not the run. Optional: absent = forward step.
@@ -55,43 +64,82 @@ export function stepActionHints(ctx: StepActionContext): {
 } {
   const when = (cond: boolean, hint: KeyHint): KeyHint[] =>
     cond ? [hint] : [];
+  // At most five buttons, led by the one the operator most likely presses
+  // next: a pending paste (`y`), the command not run yet (`!`, else `p`, else
+  // `t` to attach a pane), required evidence (`↵` would refuse), else `↵`.
+  // Once the command ran it comes back behind `↵`/`v` as "run again".
+  // Everything else is one `?` away and works unshown.
+  const fresh = !ctx.ran || ctx.armed;
+  const hasPaste = ctx.sidecar && ctx.hasCommand;
+  const canRun = ctx.sidecar && !ctx.armed && !!ctx.canRun;
+  const pasteIsTheRun = hasPaste && ctx.paneAttached && !canRun && !ctx.armed;
+  const attachFirst = ctx.sidecar && !ctx.paneAttached;
+  const next: KeyHint[] =
+    ctx.armed && ctx.sidecar
+      ? [{ key: 'y', label: 'run it' }]
+      : !fresh
+        ? []
+        : canRun
+          ? [{ key: '!', label: 'paste + run' }]
+          : pasteIsTheRun
+            ? [{ key: 'p', label: 'paste' }]
+            : attachFirst
+              ? [{ key: 't', label: 'attach pane' }]
+              : [];
+  const again: KeyHint[] = fresh
+    ? []
+    : canRun
+      ? [{ key: '!', label: 'run again' }]
+      : pasteIsTheRun
+        ? [{ key: 'p', label: 'paste again' }]
+        : [];
   const primary: KeyHint[] = [
-    ...when(ctx.sidecar && ctx.armed, { key: 'y', label: 'run it' }),
-    ...when(ctx.sidecar && !ctx.armed && !!ctx.canRun, {
-      key: '!',
-      label: 'paste + run',
-    }),
-    { key: '↵', label: 'done' },
-    ...when(ctx.sidecar && ctx.hasCommand, { key: 'p', label: 'paste' }),
-    ...when(ctx.hasExpect, { key: 'v', label: 'verify' }),
+    ...next,
     ...when(!!ctx.evidenceMissing, { key: 'e', label: 'evidence' }),
-    ...when(ctx.sidecar && !ctx.paneAttached, {
-      key: 't',
-      label: 'attach pane',
-    }),
+    { key: '↵', label: 'done' },
+    ...when(ctx.hasExpect, { key: 'v', label: 'verify' }),
+    ...again,
     { key: 's', label: 'skip' },
-    ...when(!ctx.inRollback, { key: 'r', label: 'rollback' }),
     ...when(!!ctx.inRollback, { key: 'q', label: 'abort rollback' }),
     MORE_KEY,
   ];
+  const shown = new Set(primary.map((h) => h.key));
   const more: KeyHint[] = [
+    ...when(hasPaste && !shown.has('p'), { key: 'p', label: 'paste only' }),
     ...when(ctx.hasCommand, { key: 'c', label: 'copy' }),
     { key: 'n', label: 'note' },
     ...when(!ctx.evidenceMissing, { key: 'e', label: 'evidence' }),
     ...when(ctx.hasEvidence, { key: 'x', label: 'remove evidence' }),
-    ...when(ctx.sidecar && ctx.paneAttached, {
+    ...when(ctx.sidecar && !shown.has('t'), {
       key: 't',
-      label: 'attach another pane',
+      label: ctx.paneAttached ? 'attach another pane' : 'attach pane',
     }),
     ...when(ctx.canGoBack, { key: 'b', label: 'back' }),
     ...when(ctx.canJump, { key: 'j', label: 'jump' }),
+    ...when(!ctx.inRollback, { key: 'r', label: 'rollback' }),
     ...when(ctx.hasGlobalRollback && !ctx.inRollback, {
       key: 'g',
       label: 'global rollback',
     }),
-    ...when(!ctx.inRollback, { key: 'abort', label: 'abort' }),
+    ...when(!ctx.inRollback, QUIT_HINT),
   ];
   return { primary, more };
+}
+
+/**
+ * `q` on every forward bar (step, approval, ?): it stops the run and saves
+ * it for `resume`. One name for one key — the bars said `quit`, `abort` and
+ * `abort abort` before. A rollback walk's `q` is `abort rollback`.
+ */
+export const QUIT_HINT: KeyHint = { key: 'q', label: 'stop (resumable)' };
+
+/**
+ * Every yes/no question of the run loop, in one shape: what `y` does and what
+ * `N` — also a bare Enter, the default — does. They used to read `[y/N]`,
+ * `[y / n=go back]`, `[y=proceed / Enter=go back …]`, and some needed Enter.
+ */
+export function yesNoPrompt(question: string, yes: string, no: string): string {
+  return `${question} [y = ${yes} / N = ${no}]: `;
 }
 
 /**
@@ -101,10 +149,10 @@ export function stepActionHints(ctx: StepActionContext): {
  */
 export function sidecarFlowLegend(ctx: StepActionContext): string | undefined {
   if (!ctx.sidecar || !ctx.hasCommand || !ctx.paneAttached) return undefined;
-  const verify = ctx.hasExpect ? ' (verify follows)' : '';
+  const verify = ctx.hasExpect ? ' and verifies it' : '';
   if (ctx.canRun)
-    return `ℹ️  Flow: ! pastes the command into the pane and runs it${verify} → ↵ marks the step done. To look before it runs: p pastes only, then y runs it. ? lists more keys.`;
-  return `ℹ️  Flow: p pastes the command into the pane → y runs it${verify} → ↵ marks the step done. ? lists more keys.`;
+    return `ℹ️  ! runs the command in the pane${verify}, then ↵ marks the step done. ? shows every key.`;
+  return `ℹ️  p pastes the command into the pane, y runs it${verify}, then ↵ marks the step done. ? shows every key.`;
 }
 
 /**
@@ -123,8 +171,8 @@ export function evidenceGateMessage(
 }
 
 /**
- * The step-heading line above the command box. With a pane attached in sidecar
- * mode it points at the fast path (`[p]`) instead of "your terminal".
+ * The line above the command box in sidecar mode: where the command runs (the
+ * attached pane, or your terminal). The keys are on the bar below it.
  */
 export function runCommandHeader(opts: {
   /** `undefined` = no pane attached. */
@@ -134,11 +182,9 @@ export function runCommandHeader(opts: {
   canRun?: boolean;
 }): string {
   const what = opts.script ? 'Run' : 'Command';
-  if (opts.paneTarget && opts.canRun)
-    return `${what} — [!] pastes and runs it in ${opts.paneTarget} ([p] pastes only):`;
-  if (opts.paneTarget)
-    return `${what} — [p] pastes it into ${opts.paneTarget}:`;
-  return `Run this ${opts.script ? '' : 'command '}in your terminal ([t] attaches a pane for [p]/[v]):`;
+  // The bar under it names the keys; the header only says where it runs.
+  if (opts.paneTarget) return `${what} → ${opts.paneTarget}`;
+  return `${what} (in your terminal · [t] attaches a pane)`;
 }
 
 /**
@@ -200,4 +246,22 @@ export function unavailableKeyMessage(
   return reason
     ? `[${key}] — ${reason}. The ${ctx.inRollback ? 'entry' : 'step'} is not marked done (↵ does that).`
     : undefined;
+}
+
+/**
+ * Printed after `[r]` rolled the current step back: the run stays on the step
+ * (undone is not done), so say so and name the ways forward. The redo key is
+ * the one the bar offers for this step.
+ */
+export function afterStepRollbackLine(
+  stepRef: string,
+  ctx: StepActionContext,
+): string {
+  const redo =
+    ctx.sidecar && ctx.canRun
+      ? '! runs it again'
+      : ctx.sidecar && ctx.hasCommand && ctx.paneAttached
+        ? 'p pastes it again'
+        : '↵ marks it done';
+  return `↩  Still on ${stepRef} — not done. ${redo} · s skips it · q stops the run (resumable).`;
 }

@@ -491,14 +491,42 @@ export function renderHighlightedBlock(
   return [top, ...codeLines, bottom].join('\n');
 }
 
+/** Key caps need colour: off for `NO_COLOR` and when stdout is not a terminal. */
+export function keyCapsEnabled(
+  env: NodeJS.ProcessEnv = process.env,
+  tty: boolean = !!process.stdout.isTTY,
+): boolean {
+  return tty && !env.NO_COLOR;
+}
+
+const KEYCAP = INVERSE;
+// The next action: black on cyan, so the eye lands on it first.
+const KEYCAP_NEXT = '\x1b[1;30;46m';
+
+/**
+ * A row of keys drawn as buttons: each key a key cap (inverse video), the
+ * first one, the likely next action, highlighted unless `plainFirst`.
+ * Without colour (NO_COLOR, a pipe) it is the plain `key label  ·  …` row.
+ */
 export function renderKeyHints(
   hints: Array<{ key: string; label: string }>,
+  opts: { plainFirst?: boolean; caps?: boolean } = {},
 ): string {
-  const separator = `  ${DIM}·${RESET}  `;
-  const parts = hints.map(
-    ({ key, label }) => `${BOLD}${key}${RESET} ${DIM}${label}${RESET}`,
+  const word = (label: string) => (label ? ` ${label}` : '');
+  if (!(opts.caps ?? keyCapsEnabled())) {
+    const separator = `  ${DIM}·${RESET}  `;
+    return `  ${hints
+      .map(
+        ({ key, label }) => `${BOLD}${key}${RESET}${DIM}${word(label)}${RESET}`,
+      )
+      .join(separator)}`;
+  }
+  const parts = hints.map(({ key, label }, i) =>
+    i === 0 && !opts.plainFirst
+      ? `${KEYCAP_NEXT} ${key} ${RESET}${BOLD}${label}${RESET}`
+      : `${KEYCAP} ${key} ${RESET}${DIM}${label}${RESET}`,
   );
-  return `  ${parts.join(separator)}`;
+  return `  ${parts.join('   ')}`;
 }
 
 const ASSERT_ACTUAL_TAIL_LINES = 8;

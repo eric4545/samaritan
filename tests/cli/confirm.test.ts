@@ -217,8 +217,9 @@ describe('confirm: validate, manuals, run', () => {
     const out = runSequenced(
       ['run', op, '--env', 'staging'],
       // step 1: ↵ → n · ↵ → y → result · step 2: r → ↵ (entry done) → y → ↵
-      // (no result); a rolled-back step is left, so step 3: ↵
-      ['', 'n', '', 'y', 'rate 0.3 over 5 minutes', 'r', '', 'y', '', ''],
+      // (no result); the run stays on the rolled-back step: s skips it ·
+      // step 3: ↵
+      ['', 'n', '', 'y', 'rate 0.3 over 5 minutes', 'r', '', 'y', '', 's', ''],
     );
     assert.match(
       out,

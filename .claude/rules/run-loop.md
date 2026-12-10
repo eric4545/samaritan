@@ -20,17 +20,30 @@ collection is NOT implemented. (Check `ROADMAP.md`.)
 
 ## Action keys
 
-The forward step bar (sidecar + manual) is COMPACT: `stepActionHints()` in
-`src/lib/step-actions.ts` (pure, unit-tested) splits keys into `primary`
-(`y` armed · `↵` · `p` · `v` · `e` only while required evidence is missing ·
-`t` only while no pane attached · `s` · `r` · `?`) and `more` (printed by `?`: `c n e x`, `t` attach another pane, `b j g
-abort`). The bar only decides HINTS — every key keeps working unshown, never
-gate a handler on the hint list. `sidecarFlowLegend(ctx)` prints a one-time
-`p → y → ↵` line (`flowLegendShown`) the first time the bar offers `[p]` with
-a pane. `runCommandHeader()` gives the sidecar
-command header (`Command — [p] pastes it into <pane>:` when a pane is
-attached). CLI tests asserting a `more` key must send `?` first and keep to
-one `?` per piped run (readline gotcha drops the lines after it).
+The forward step bar (sidecar + manual) is AT MOST FIVE BUTTONS + `?`:
+`stepActionHints()` in `src/lib/step-actions.ts` (pure, unit-tested) builds
+`primary` = the NEXT action (`y` armed · `!` when `canRun` · `p` when the pane
+cannot take Enter · `t` while no pane) · `e` only while required evidence is
+missing (before `↵`: it would refuse) · `↵` · `v` with `expect` · `s` · (`q
+abort rollback` in a rollback walk) · `?`; and `more` (printed by `?`: `p`
+paste only, `c n e x`, `t`, `b j`, `r`, `g`, `q` = `QUIT_HINT` `stop
+(resumable)`). `ctx.ran` (the loop's per-step `ranHere`: `!`/`y` finished
+with no `expect`, or a verify PASS; reset by `[r]`) moves `↵` first and offers
+`! run again` / `p paste again`. The bar only decides HINTS — every key keeps
+working unshown, never gate a handler on the hint list. `renderKeyHints`
+(`src/lib/tui.ts`) draws key caps (inverse; the first, the next action, black
+on cyan) when `keyCapsEnabled()` (TTY and no `NO_COLOR`), else the plain
+`key label  ·  …` row — piped CLI tests see the plain row. `?` passes
+`plainFirst`. `sidecarFlowLegend(ctx)` prints a one-time line
+(`flowLegendShown`). `runCommandHeader()` gives the sidecar command header for
+automatic AND manual steps (`Command → <pane>`, else `Command (in your
+terminal · [t] attaches a pane)`). `Expected:`/`Confirm before done:` print
+with the step and again only after a `SCROLLING_ACTIONS` key (`! y v r g e t
+?`), not after `c`/`n`/a refused key. Every y/n question goes through
+`yesNoPrompt(q, yes, no)` → `[y = … / N = …]` + `confirmKey` (one key; Enter
+= N): never `question()` + `[y/N]`. The failed-verify prompt is a
+`renderKeyHints` row too. CLI tests asserting a `more` key must send `?` first
+and keep to one `?` per piped run (readline gotcha drops the lines after it).
 
 - `[n]` note (`readMultiline`), `[e]` evidence, `[x]`
   remove evidence (only shown once evidence exists — deletes from the session
@@ -46,6 +59,15 @@ one `?` per piped run (readline gotcha drops the lines after it).
 - `[b]` back (not on first step), `[j]` jump forward (not on last step),
   `[r]` per-step rollback, `[g]` global rollback (when `operation.rollback`
   exists), `q`/`quit`/`Ctrl+C` abort. See "Rollback delivery" below.
+- **`[r]` stays on the step.** The bar handles `r` itself (like `g`):
+  `doRollback` (returns true when a rollback was walked) then
+  `afterStepRollbackLine` (`↩  Still on Step N: … — not done. …`) and
+  `continue` the SAME bar. It used to `break` like ↵ and the `for` moved on:
+  the step stayed `pending`, the run went on as if it stood, and `resume`
+  finished "successfully" around it. The report's `isRolledBack` covers
+  `pending` AND `skipped` (rolled back, then `s`). Test:
+  `tests/cli/step-rollback-stay.test.ts`. The non-sidecar `automatic`
+  branches' `r` still move on (not the operator-driven bar).
 
 ## One loop: `walkSteps(track)` walks steps AND rollback entries
 
@@ -241,7 +263,7 @@ through to "done" — `[v]` on a no-expect step marked it complete.
 prints why and the bar `continue`s. Only `↵`/free-text notes complete.
 `confirmDoneWithNothingRun()` (sidecar, runnable command, pane attached, NO
 `captureRef.pasteAnchor` this step, `captureSinceStepStart()` empty) makes a
-bare `↵` ask `Mark done anyway? [y / n=go back]`; `y` →
+bare `↵` ask `Mark done anyway? [y = mark done / N = go back]`; `y` →
 `user_input`/`done_without_run` → ⚠️ step note in `foldEvents`. A command
 typed by hand produces output, so it never asks. e2e (2nd half of "failed
 verify: y=re-run").
@@ -576,7 +598,7 @@ site passes `quitKey`, so only `q` stops the run there and Enter re-prompts,
 unless stdin is closed). `stillRunning` (`paneLooksBusy(captureRef.pasteAnchor,
 paneState)`, pure in `pane-enter-guard.ts`; the anchor stores the pre-paste
 `promptRow` + `shell`) retitles it `⏳ Command may still be running — output
-not final yet.`, puts `v` first and withholds `y=re-run`. `waitForCommand`'s
+not final yet.`, puts `v` first and withholds `y re-run`. `waitForCommand`'s
 `quiet` result prints `⏸ … may still be running` instead of `✔ Finished.`
 when `paneLooksBusy(watch, …)` (seen with a polling loop's `sleep` behind
 ssh/`script`: the foreground program never changes). Still verifies. `y=re-run` is
@@ -623,7 +645,13 @@ key is the YAML name, only the window name (`-n`) and pipe file are
 sanitized. (3) The prompt wait only knew `$`: a root `#`, zsh `%` or `❯`
 prompt waited the full 10 s PER session (`BOOTSTRAP_PROMPT_PATTERN`, for the
 bootstrap wait only; `waitForPrompt`'s default is unchanged because `>` at a
-line end is common in command output). (5) `env` was never applied:
+line end is common in command output). Any prompt the pattern does not know
+(`➜  ~`) still waited the full timeout per session (20 s for two sessions):
+both bootstrap waits now go through `waitForBootstrapShell`, which takes the
+prompt OR, for a local session (`allowSettle = !config.host`), a non-empty
+screen unchanged for `BOOTSTRAP_SETTLE_MS` (400 ms); the decision is the pure
+`bootstrapShellReady` (tested). An `ssh` session waits for the prompt only:
+a remote banner can pause longer than the settle window. (5) `env` was never applied:
 `bootstrapSessions` now validates every name (`SHELL_VAR_NAME`) before any
 pane opens, and after the connect + prompt wait types one `envExportLine`
 per entry (leading space, single-quoted literal, `send-keys -l` then

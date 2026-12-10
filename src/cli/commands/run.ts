@@ -115,11 +115,14 @@ import {
 } from '../../lib/session-persistence';
 import { SessionState } from '../../lib/session-state';
 import {
+  afterStepRollbackLine,
   evidenceGateMessage,
+  QUIT_HINT,
   runCommandHeader,
   sidecarFlowLegend,
   stepActionHints,
   unavailableKeyMessage,
+  yesNoPrompt,
 } from '../../lib/step-actions';
 import {
   buildStepDepGraph,
@@ -237,6 +240,21 @@ type WalkEnd = 'done' | 'aborted' | 'rejected';
 
 // Single-key answers for a y/n confirmation (fire without Enter on a TTY).
 const CONFIRM_KEYS: ReadonlySet<string> = new Set(['y', 'n']);
+// Step-bar actions whose output can scroll the step's `Expected:` line off
+// screen: the bar prints it again after them (not after `c`, `n`, …).
+const SCROLLING_ACTIONS: ReadonlySet<string> = new Set([
+  '?',
+  'more',
+  '!',
+  'y',
+  'v',
+  'verify',
+  'r',
+  'g',
+  'e',
+  'evidence',
+  't',
+]);
 // Single-key actions on the all-steps-done completion screen.
 const COMPLETION_KEYS: ReadonlySet<string> = new Set(['r', 'g']);
 // Single-key actions on an approval step. `r` (rollback) and `g` (global
@@ -1487,7 +1505,11 @@ class OperationRunner {
       console.log(
         `\n${indent}⚠️  The command pasted into ${stale.backend.describeTarget(stale.sessionName)} was not run. It is still on the pane's input line: ${pastePreview(stale.command)}`,
       );
-      if (!(await confirmKey(`${indent}Mark done anyway? [y / n=go back]: `))) {
+      if (
+        !(await confirmKey(
+          yesNoPrompt(`${indent}Mark done anyway?`, 'mark done', 'go back'),
+        ))
+      ) {
         return false;
       }
       logger.emit({
@@ -1519,7 +1541,11 @@ class OperationRunner {
         prompt: confirm.prompt,
       };
       console.log(`\n    ☑️  Confirm: ${confirm.prompt}`);
-      if (!(await confirmKey('    Confirmed? [y / n=not yet]: '))) {
+      if (
+        !(await confirmKey(
+          yesNoPrompt('    Confirmed?', 'confirmed', 'not yet'),
+        ))
+      ) {
         logger.emit({ ...base, action: 'confirm_declined' });
         console.log(
           '    ↩  Not confirmed — not marked done. Check again, or skip / roll back.',
@@ -2189,7 +2215,8 @@ class OperationRunner {
       return status;
     };
 
-    const doRollback = async (step: Step, i: number): Promise<void> => {
+    /** Offers / walks a step's rollback; true when a rollback was walked. */
+    const doRollback = async (step: Step, i: number): Promise<boolean> => {
       // The rollback entries that apply to this environment (at every level).
       const envRollback = filterRollbackByEnv(step.rollback ?? [], targetEnv);
       const stateSteps = executor.getState().steps;
@@ -2197,7 +2224,7 @@ class OperationRunner {
       if (envRollback.length > 0) {
         console.log('    🔄 Initiating rollback...');
         await runRollback(step.rollback ?? [], i, 'rollback', step.variables);
-        return;
+        return true;
       }
 
       // This step has no rollback applicable to this environment — offer the
@@ -2210,7 +2237,7 @@ class OperationRunner {
       );
       if (!nearest) {
         console.log('    ℹ️  No rollback defined for this step.');
-        return;
+        return false;
       }
       const sourceStep = stateSteps[nearest.stepIndex].step;
       const label = flatSteps[nearest.stepIndex].label;
@@ -2218,23 +2245,25 @@ class OperationRunner {
       printRollbackPreview(
         rollbackPlan(sourceStep.rollback ?? [], sourceStep.variables),
       );
-      const ans = (
-        await question(
-          `    Nearest rollback comes from step [${label}] "${sourceStep.name}" — run it? [y/N]: `,
+      if (
+        await confirmKey(
+          yesNoPrompt(
+            `    Nearest rollback comes from step [${label}] "${sourceStep.name}" — run it?`,
+            'run it',
+            'skip',
+          ),
         )
-      )
-        .trim()
-        .toLowerCase();
-      if (ans === 'y' || ans === 'yes') {
+      ) {
         await runRollback(
           sourceStep.rollback ?? [],
           i,
           'nearest',
           sourceStep.variables,
         );
-        return;
+        return true;
       }
       console.log('    ↩  Skipped.');
+      return false;
     };
 
     // Jump to the global rollback: build the consolidated recovery from the
@@ -2262,7 +2291,11 @@ class OperationRunner {
 
       if (
         !(await confirmKey(
-          '\n    Run global rollback and abort the operation? [y/N]: ',
+          yesNoPrompt(
+            '\n    Run global rollback and abort the operation?',
+            'roll back',
+            'cancel',
+          ),
         ))
       ) {
         console.log('    ↩  Global rollback cancelled.');
@@ -2337,24 +2370,27 @@ class OperationRunner {
         if (opts?.allowReVerify) keys.add('v');
         if (allowRerun) keys.add('y');
         if (opts?.quitKey) keys.add('q');
-        const reverify = opts?.allowReVerify ? ['v=re-verify'] : [];
-        const labels = [
+        // The same button row as the step bar (it read `[y=re-run / …]`).
+        const reverify = opts?.allowReVerify
+          ? [{ key: 'v', label: 're-verify' }]
+          : [];
+        const hints = [
           ...(running ? reverify : []),
-          ...(allowRerun ? ['y=re-run'] : []),
-          'o=override with reason',
-          ...(canRollback ? ['r=rollback'] : []),
-          ...(opts?.commandToCopy ? ['c=copy command'] : []),
-          ...(opts?.allowMore ? ['m=more'] : []),
+          ...(allowRerun ? [{ key: 'y', label: 're-run' }] : []),
+          opts?.quitKey
+            ? { key: 'q', label: 'stop the run' }
+            : { key: '↵', label: 'back to step' },
+          { key: 'o', label: 'override with reason' },
+          ...(canRollback ? [{ key: 'r', label: 'rollback' }] : []),
+          ...(opts?.commandToCopy ? [{ key: 'c', label: 'copy command' }] : []),
+          ...(opts?.allowMore ? [{ key: 'm', label: 'full output' }] : []),
           ...(running ? [] : reverify),
-          opts?.quitKey ? 'q=stop the run' : 'Enter=back to step',
         ];
         const title = running
           ? '⏳ Command may still be running — output not final yet.'
           : '⚠️  Assertion failed.';
-        const overrideAns = await readActionKey(
-          keys,
-          `    ${title} [${labels.join(' / ')}]: `,
-        );
+        console.log(`    ${title}\n${renderKeyHints(hints)}`);
+        const overrideAns = await readActionKey(keys);
         const oc = overrideAns.trim().toLowerCase();
         if (allowRerun && (oc === 'y' || oc === 're-run' || oc === 'rerun'))
           return 'rerun';
@@ -2890,7 +2926,7 @@ class OperationRunner {
           console.log(
             advanceOnPass
               ? '    ✅ Verify passed.'
-              : '    ✅ Verify passed. The step is not done yet: ↵ completes it ([v] re-checks).',
+              : '    ✅ Verify passed — ↵ marks the step done.',
           );
           return;
         }
@@ -3155,10 +3191,9 @@ class OperationRunner {
         : IMMEDIATE_ACTION_CHARS;
       const isQuitHere = (c: string): boolean =>
         isQuit(c) || (inRollback && (c === 'a' || c === 'abort'));
-      const quitMenuItem = {
-        key: 'q',
-        label: inRollback ? 'abort rollback' : 'quit',
-      };
+      const quitMenuItem = inRollback
+        ? { key: 'q', label: 'abort rollback' }
+        : QUIT_HINT;
       const rollbackMenuItems = inRollback
         ? []
         : [{ key: 'r', label: 'rollback' }, ...globalRollbackMenuItem];
@@ -3323,14 +3358,15 @@ class OperationRunner {
           console.log(`\n${DIVIDER}`);
           console.log(`${stepNum} ${typeLabel}: ${step.name}`);
           console.log(`    ⚠️  This step needs: ${missingLabels}`);
-          const proceed = (
-            await question(
-              `    Start anyway? [y=proceed / Enter=go back to "${steps[firstUnmet].step.name}"]: `,
+          if (
+            await confirmKey(
+              yesNoPrompt(
+                '    Start anyway?',
+                'start anyway',
+                `go back to "${steps[firstUnmet].step.name}"`,
+              ),
             )
-          )
-            .trim()
-            .toLowerCase();
-          if (proceed === 'y' || proceed === 'yes') {
+          ) {
             logger.emit({
               type: 'user_input',
               action: 'needs_override',
@@ -3660,6 +3696,14 @@ class OperationRunner {
                 session: sessionName,
                 command: resolvedCommand,
               });
+            } else if (mode === 'sidecar') {
+              // A manual step shows its command under the same header as an
+              // automatic one: it said "Command reference:" before.
+              const sessionName = step.session ?? 'default';
+              console.log(
+                `\n    ${runCommandHeader({ paneTarget: attachedPaneTarget(sessionName), canRun: paneCanRun(sessionName) })}`,
+              );
+              console.log(renderCodeBlock(resolvedCommand));
             } else {
               console.log('\n    Command reference:');
               console.log(renderCodeBlock(resolvedCommand));
@@ -3885,7 +3929,11 @@ class OperationRunner {
             console.log(
               `\n    ⚠️  Nothing was pasted or run in ${backend.describeTarget(sessionName)} since this step started.`,
             );
-            if (!(await confirmKey('    Mark done anyway? [y / n=go back]: ')))
+            if (
+              !(await confirmKey(
+                yesNoPrompt('    Mark done anyway?', 'mark done', 'go back'),
+              ))
+            )
               return false;
             logger.emit({
               type: 'user_input',
@@ -3978,21 +4026,30 @@ class OperationRunner {
               }
             }
           }
+          // The command ran from this bar ([!]/[y] finished) or its verify
+          // passed: the bar then leads with ↵ (stepActionHints `ran`).
+          let ranHere = verifiedBeforeStop;
+          // `Expected:` / `Confirm before done:` print above the bar again
+          // only after an action that scrolls the screen (verify, run,
+          // rollback, evidence, attach, `?`), not after a one-line answer
+          // (copy, note, a refused key): the screen was mostly repeats.
+          let checksShown = false;
           while (true) {
             // Stopped from inside this bar (a rejection in a rollback walked
             // from a failed verify): nothing more on this step.
             if (executor.getState().status === 'cancelled') break;
             const evidenceForStep = stepEvidence(site);
-            if (stepConfirm && !advance) {
+            if (stepConfirm && !advance && !checksShown) {
               console.log(
                 `\n    ☑️  Confirm before done: ${stepConfirm.prompt}${stepConfirm.result === 'required' ? ' (result required)' : ''}`,
               );
             }
-            if (step.expect && !advance) {
+            if (step.expect && !advance && !checksShown) {
               console.log(
                 `\n    Expected: ${renderExpectDescription(resolvedExpect)}`,
               );
             }
+            checksShown = true;
             // Compact bar: the usual flow keys + `?` for the rest. Every key
             // works whether shown or not (see src/lib/step-actions.ts).
             const barContext = {
@@ -4008,6 +4065,7 @@ class OperationRunner {
               canJump: i < steps.length - 1,
               hasGlobalRollback: hasGlobalRollback && !inRollback,
               inRollback,
+              ran: ranHere,
             };
             const hints = stepActionHints(barContext);
             const legend =
@@ -4025,8 +4083,9 @@ class OperationRunner {
               console.log('    ⏩ Completing the step (run.advance_on_pass).');
             }
             const inputChoice = input.trim().toLowerCase();
+            if (SCROLLING_ACTIONS.has(inputChoice)) checksShown = false;
             if (inputChoice === '?' || inputChoice === 'more') {
-              console.log(renderKeyHints(hints.more));
+              console.log(renderKeyHints(hints.more, { plainFirst: true }));
               continue;
             }
             if (isQuitHere(inputChoice)) {
@@ -4077,6 +4136,7 @@ class OperationRunner {
               (inputChoice === 'v' || inputChoice === 'verify')
             ) {
               advance = await verifyThenMaybeAdvance();
+              ranHere = verifyPassedStep === site.key;
               continue;
             }
             if (
@@ -4153,8 +4213,13 @@ class OperationRunner {
               // while the pane provably still holds it unrun (pressArmedEnter),
               // then wait for it to finish and auto-verify `expect`.
               const end = await runArmedStepPaste();
-              if (step.expect && (end === 'prompt' || end === 'quiet'))
-                advance = await verifyThenMaybeAdvance();
+              if (end === 'prompt' || end === 'quiet') {
+                // With an expect, only a PASS makes ↵ the next key.
+                if (step.expect) {
+                  advance = await verifyThenMaybeAdvance();
+                  ranHere = verifyPassedStep === site.key;
+                } else ranHere = true;
+              }
               continue;
             }
             if (mode === 'sidecar' && runnableCommand && inputChoice === '!') {
@@ -4166,8 +4231,13 @@ class OperationRunner {
                 if (!isArmedAt(site.where)) continue;
               }
               const end = await runArmedStepPaste();
-              if (step.expect && (end === 'prompt' || end === 'quiet'))
-                advance = await verifyThenMaybeAdvance();
+              if (end === 'prompt' || end === 'quiet') {
+                // With an expect, only a PASS makes ↵ the next key.
+                if (step.expect) {
+                  advance = await verifyThenMaybeAdvance();
+                  ranHere = verifyPassedStep === site.key;
+                } else ranHere = true;
+              }
               continue;
             }
             if (i > 0 && (inputChoice === 'b' || inputChoice === 'back')) {
@@ -4186,7 +4256,11 @@ class OperationRunner {
               // re-run only the picked step and come back here instead.
               if (navTarget < i - 1) {
                 navRerunOnly = await confirmKey(
-                  `    Re-run only ${ref(navTarget)}, then come back to ${ref(i)}? [y / n=rewind: everything from ${noun} ${labelOf(navTarget)} to ${noun} ${labelOf(i)} runs again]: `,
+                  yesNoPrompt(
+                    `    Re-run only ${ref(navTarget)}, then come back to ${ref(i)}?`,
+                    're-run only it',
+                    `rewind: everything from ${noun} ${labelOf(navTarget)} to ${noun} ${labelOf(i)} runs again`,
+                  ),
                 );
               }
               break;
@@ -4222,6 +4296,23 @@ class OperationRunner {
               }
               continue;
             }
+            if (!inRollback && isRollback(inputChoice)) {
+              // [r] — roll this step back and STAY on it: undone is not done.
+              // It used to leave the bar like ↵ did, so the run moved on to
+              // the next step with this one still `pending` (and `resume`
+              // then finished "successfully" around it). The failed-verify
+              // `r` and the approval bar already came back here.
+              if (
+                (await doRollback(step, i)) &&
+                executor.getState().status !== 'cancelled'
+              ) {
+                ranHere = false;
+                console.log(
+                  `\n    ${afterStepRollbackLine(ref(i), { ...barContext, armed: false })}`,
+                );
+              }
+              continue;
+            }
             // A known action key that does not apply here ([v] without
             // expect, [p] without a command, …) used to fall through to
             // "done". Say why and stay on the bar.
@@ -4233,11 +4324,10 @@ class OperationRunner {
             // About to complete this step (any non-action input = confirm or
             // free-text notes). If it requires evidence and none is captured,
             // refuse inline and stay on THIS bar — no sub-menu, no step
-            // re-entry. Skip/rollback/abort still fall through to break.
+            // re-entry. Skip/abort still fall through to break.
             const pending = input.trim().toLowerCase();
             if (
               !isSkip(pending) &&
-              !isRollback(pending) &&
               pending !== 'abort' &&
               needsEvidenceGate(site, step)
             ) {
@@ -4248,7 +4338,6 @@ class OperationRunner {
             }
             if (
               !isSkip(pending) &&
-              !isRollback(pending) &&
               pending !== 'abort' &&
               !(await confirmDoneWithUnrunPaste(site))
             ) {
@@ -4259,7 +4348,6 @@ class OperationRunner {
             }
             if (
               !isSkip(pending) &&
-              !isRollback(pending) &&
               pending !== 'abort' &&
               !(await askConfirm(site, stepConfirm))
             ) {
@@ -4319,10 +4407,6 @@ class OperationRunner {
             abortWalk(i);
             break;
           }
-          if (!inRollback && isRollback(choice)) {
-            await doRollback(step, i);
-            continue;
-          }
           if (isSkip(choice)) {
             executor.skipStep(i);
             // Logged, or the report shows an operator skip as an unfinished step.
@@ -4358,8 +4442,8 @@ class OperationRunner {
             if (executor.getState().status === 'cancelled') break stepLoop;
             const choice = await promptAction(
               [
-                { key: 'approve↵', label: 'approve' },
-                { key: 'reject↵', label: 'reject (stops the run)' },
+                { key: 'approve ↵', label: '' },
+                { key: 'reject ↵', label: 'stops the run' },
                 { key: 'e', label: 'evidence' },
                 { key: 'n', label: 'note' },
                 ...(inRollback
@@ -4579,7 +4663,7 @@ class OperationRunner {
       `   Description: ${summarizeDescription(operation.description)}`,
     );
     console.log(
-      `   Environment: ${environment.name} (${environment.description})`,
+      `   Environment: ${environment.name}${environment.description ? ` (${environment.description})` : ''}`,
     );
     console.log(
       `   Steps: ${operation.steps.length - notForThisEnv}${notForThisEnv > 0 ? ` (${notForThisEnv} only for other environments)` : ''}`,

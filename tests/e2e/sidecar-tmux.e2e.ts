@@ -216,7 +216,9 @@ describe('sidecar e2e (real tmux)', () => {
         // type-ahead is discarded, deterministically.
         tmux(['send-keys', '-t', d.main, 'v', 'Enter']);
         await d.waitFor('✅ contains: E2E_DEPLOY_OK', { timeoutMs: 15_000 });
-        await d.waitFor('The step is not done yet', { timeoutMs: 10_000 });
+        await d.waitFor('Verify passed — ↵ marks the step done', {
+          timeoutMs: 10_000,
+        });
         await sleep(800);
         assert.ok(
           !d.capture().includes('Step marked complete'),
@@ -260,7 +262,7 @@ describe('sidecar e2e (real tmux)', () => {
       const d = TmuxDriver.create({ split: true });
       try {
         d.type(launch(ws.dir, `run ${ws.op} --env staging --attach ${d.work}`));
-        await d.waitFor('p paste', { timeoutMs: 40_000 });
+        await d.waitFor('! paste + run', { timeoutMs: 40_000 });
 
         // Step 1: paste, do NOT run it, press ↵ here.
         d.key('p');
@@ -469,7 +471,7 @@ describe('sidecar e2e (real tmux)', () => {
         await d.waitFor('[↩ Rollback 1 · 1/1] MANUAL: Undo in app pane', {
           timeoutMs: 15_000,
         });
-        await d.waitFor('p paste', { timeoutMs: 15_000 });
+        await d.waitFor('? more', { timeoutMs: 15_000 });
         d.key('p');
         await d.waitFor('undo E2E_RBS_UNDO', {
           pane: appPane,
@@ -486,7 +488,12 @@ describe('sidecar e2e (real tmux)', () => {
         });
         d.enter(); // ↵ done
         await d.waitFor('Rollback complete', { timeoutMs: 15_000 });
-        // The only step was rolled back: the run ends and writes its log.
+        // A rolled-back step is not done: the run stays on it (it used to
+        // move on, and `resume` then called the operation complete).
+        await d.waitFor('Still on Step 1: Deploy in app pane — not done', {
+          timeoutMs: 15_000,
+        });
+        d.key('q');
         await d.waitFor('Execution Summary', { timeoutMs: 15_000 });
 
         const events = readFileSync(
@@ -721,7 +728,7 @@ describe('sidecar e2e (real tmux)', () => {
         await d.waitFor('Checking the output it left in the pane', {
           timeoutMs: 30_000,
         });
-        const failed = await d.waitFor('Enter=back to step', {
+        const failed = await d.waitFor('back to step', {
           timeoutMs: 15_000,
         });
         assert.ok(!failed.includes('It already ran and passed'));
@@ -1105,12 +1112,10 @@ describe('sidecar e2e (real tmux)', () => {
         const work = d.work as string;
         d.type(launch(ws.dir, `run ${ws.op} --env staging --attach ${work}`));
         await d.waitFor('Paste check', { timeoutMs: 40_000 });
-        // With a pane attached the header points at [p], and the compact bar
-        // shows the flow keys + `?` (copy/note/… live under it).
-        await d.waitFor(
-          `Command — [!] pastes and runs it in tmux pane ${work} ([p] pastes only):`,
-        );
-        await d.waitFor(/↵ done .*p paste .*v verify .*\? more/);
+        // With a pane attached the header names it, and the compact bar
+        // leads with [!] (paste-only [p], copy, note, … live under `?`).
+        await d.waitFor(`Command → tmux pane ${work}`);
+        await d.waitFor(/! paste \+ run .*↵ done .*v verify .*\? more/);
 
         d.key('p');
         await d.waitFor('[y] to run it', { timeoutMs: 15_000 });
@@ -1211,7 +1216,9 @@ describe('sidecar e2e (real tmux)', () => {
         await d.waitFor('[y] to run it', { timeoutMs: 15_000 });
         d.key('y');
         // First run: still LAUNCHING → the failure prompt offers y=re-run.
-        await d.waitFor('Assertion failed. [y=re-run', { timeoutMs: 15_000 });
+        await d.waitFor(/Assertion failed\.\s+y +re-run/, {
+          timeoutMs: 15_000,
+        });
         await d.waitFor(/^STATUS_LAUNCHING$/m, { pane: work });
 
         // ONE key: paste again + guarded Enter + wait + verify again.
@@ -1449,22 +1456,20 @@ describe('sidecar e2e (real tmux)', () => {
         d.type(launch(ws.dir, `run ${ws.op} --env staging --attach ${work}`));
         await d.waitFor('Wait for web-server', { timeoutMs: 40_000 });
         assert.ok(
-          d
-            .capture()
-            .includes('Flow: ! pastes the command into the pane and runs it'),
+          d.capture().includes('! runs the command in the pane'),
           'the run flow legend is spelled out once',
         );
         d.key('p');
         await d.waitFor('[y] to run it', { timeoutMs: 15_000 });
         d.key('y');
         const dialog = await d.waitFor(
-          '⏳ Command may still be running — output not final yet. [v=re-verify',
+          /Command may still be running — output not final yet\.\s+v +re-verify/,
           { timeoutMs: 20_000 },
         );
         assert.ok(dialog.includes('the command may still be running'));
         assert.ok(!dialog.includes('Assertion failed'), 'not called a failure');
         assert.ok(
-          !/may still be running.*y=re-run/.test(dialog),
+          !/may still be running[^\n]*\n[^\n]*y +re-run/.test(dialog),
           'no re-run into a running command',
         );
         d.enter(); // Enter = back to the step, the run goes on
@@ -1916,7 +1921,7 @@ describe('sidecar e2e (real tmux)', () => {
         d.type(launch(ws.dir, `resume ${sessionId}`));
         await d.waitFor('[Step 1 · 1/2]');
         // The evidence survived: [e] is not pushed into the bar as missing.
-        await d.waitFor(/↵ done {2}· {2}s skip/);
+        await d.waitFor(/↵ done .*s skip/);
         d.key('x');
         await d.waitFor(`1) screenshot (`);
         await d.waitFor('Remove which?');
@@ -2010,14 +2015,16 @@ describe('sidecar e2e (real tmux)', () => {
           { timeoutMs: 40_000 },
         );
         d.enter();
-        await d.waitFor('Confirmed? [y / n=not yet]');
+        await d.waitFor('Confirmed? [y = confirmed / N = not yet]');
         d.key('n');
         await d.waitFor('Not confirmed — not marked done');
         assert.ok(!d.capture().includes('Step marked complete'));
 
         await sleep(ENTER_DEBOUNCE_MS + 100);
         d.enter();
-        await d.waitFor(/Confirmed\? \[y \/ n=not yet\]:[\s\S]*Confirmed\?/);
+        await d.waitFor(
+          /Confirmed\? \[y = confirmed \/ N = not yet\]:[\s\S]*Confirmed\?/,
+        );
         d.key('y');
         await d.waitFor('Result (required: what you saw)');
         d.enter(); // an empty required result is asked for once more
@@ -2066,7 +2073,7 @@ describe('sidecar e2e (real tmux)', () => {
       try {
         const work = d.work as string;
         d.type(launch(ws.dir, `run ${ws.op} --env staging --attach ${work}`));
-        await d.waitFor(/! paste \+ run .*↵ done .*p paste/, {
+        await d.waitFor(/! paste \+ run .*↵ done .*\? more/, {
           timeoutMs: 40_000,
         });
         // One key: paste, guarded Enter, verify PASS, step done.
@@ -2089,7 +2096,7 @@ describe('sidecar e2e (real tmux)', () => {
         await d.waitFor('[Step 3');
         d.key('!');
         await d.waitFor(/^PLAIN_MARK$/m, { pane: work });
-        await d.waitFor(/Finished\.[\s\S]*! paste \+ run/);
+        await d.waitFor(/Finished\.[\s\S]*! run again/);
         assert.ok(!d.capture().includes('Operation completed'));
         await sleep(ENTER_DEBOUNCE_MS + 100);
         d.enter();
@@ -2217,7 +2224,7 @@ describe('sidecar e2e (real tmux)', () => {
         await d.waitFor('APPROVAL: Change window approval', {
           timeoutMs: 40_000,
         });
-        await d.waitFor('reject (stops the run)', { timeoutMs: 15_000 });
+        await d.waitFor('reject ↵ stops the run', { timeoutMs: 15_000 });
         // A bare Enter used to skip the approval and run the next step.
         d.enter();
         await d.waitFor('Not a decision: type approve or reject', {

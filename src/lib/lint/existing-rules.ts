@@ -2,7 +2,10 @@ import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import yaml from 'js-yaml';
 import type { Operation, Step } from '../../models/operation';
-import { OPERATION_TOP_LEVEL_KEYS } from '../../validation/schema-validator';
+import {
+  OPERATION_TOP_LEVEL_KEYS,
+  STEP_KEYS,
+} from '../../validation/schema-validator';
 import { BUILTIN_VARIABLE_NAMES } from '../builtin-variables';
 import {
   findDiscardedVerifyKeysInFile,
@@ -172,6 +175,85 @@ function unknownTopLevelKeys(file: string): string[] {
   } catch {
     return [];
   }
+}
+
+/** Step keys the parser already reports as an error (renamed or removed). */
+const PARSER_REPORTED_STEP_KEYS = new Set([
+  'template',
+  'use',
+  'evidence_required',
+  'evidence_types',
+]);
+
+/** Misspellings an edit distance does not reach. */
+const STEP_KEY_HINTS: Record<string, string> = {
+  steps: 'sub_steps',
+  substeps: 'sub_steps',
+  children: 'sub_steps',
+  cmd: 'command',
+  run: 'command',
+  expected: 'expect',
+  expects: 'expect',
+  verify_output: 'expect',
+};
+
+function nearestKey(key: string, known: readonly string[]): string | undefined {
+  if (STEP_KEY_HINTS[key]) return STEP_KEY_HINTS[key];
+  let best: { k: string; d: number } | undefined;
+  for (const k of known) {
+    const d = editDistance(k, key);
+    if (d <= 2 && (!best || d < best.d)) best = { k, d };
+  }
+  return best?.k;
+}
+
+interface UnknownStepKey {
+  path: (string | number)[];
+  key: string;
+  near?: string;
+  /** `step "Deploy"`. */
+  where: string;
+}
+
+/**
+ * Keys of the operation file's own steps (and their `sub_steps`) that
+ * samaritan does not read, in file order. Rollback entries and
+ * `variants.<env>` are strict in the schema: `validate` rejects theirs.
+ */
+function unknownStepKeys(file: string): UnknownStepKey[] {
+  let raw: any;
+  try {
+    raw = yaml.load(readFileSync(file, 'utf8'));
+  } catch {
+    return [];
+  }
+  const hits: UnknownStepKey[] = [];
+  const unknownIn = (obj: Record<string, unknown>) =>
+    Object.keys(obj).filter(
+      (k) =>
+        !k.startsWith('x-') &&
+        !STEP_KEYS.includes(k) &&
+        !PARSER_REPORTED_STEP_KEYS.has(k),
+    );
+  const walk = (list: unknown, path: (string | number)[]) => {
+    if (!Array.isArray(list)) return;
+    list.forEach((step, i) => {
+      if (!step || typeof step !== 'object' || Array.isArray(step)) return;
+      const at = [...path, i];
+      const label = `step "${typeof step.name === 'string' ? step.name : `#${i + 1}`}"`;
+      for (const key of unknownIn(step))
+        hits.push({
+          path: at,
+          key,
+          near: nearestKey(key, STEP_KEYS),
+          where: label,
+        });
+      walk((step as any).sub_steps, [...at, 'sub_steps']);
+    });
+  };
+  if (raw && typeof raw === 'object' && !Array.isArray(raw))
+    walk(raw.steps, ['steps']);
+  return hits;
 }
 
 /**
@@ -562,9 +644,9 @@ export const EXISTING_RULES: OperationRule[] = [
     defaultSeverity: 'warning',
     inValidate: 'warning',
     description:
-      'A top-level key samaritan does not read (a typo such as `rolback:` silently drops the rollback plan). `x-` keys are allowed.',
-    check: (ctx) =>
-      unknownTopLevelKeys(ctx.operationFile).map((key) => {
+      "A key samaritan does not read, at the top level or in a step or sub-step (a typo such as `rolback:` silently drops the rollback plan, `expct:` the step's check, `steps:` under a step its sub-steps). `x-` keys are allowed.",
+    check: (ctx) => [
+      ...unknownTopLevelKeys(ctx.operationFile).map((key) => {
         const near = OPERATION_TOP_LEVEL_KEYS.find(
           (k) => editDistance(k, key) <= 2,
         );
@@ -576,6 +658,14 @@ export const EXISTING_RULES: OperationRule[] = [
           field: key,
         };
       }),
+      ...unknownStepKeys(ctx.operationFile).map((hit) => ({
+        message: hit.near
+          ? `${hit.where}: unknown key \`${hit.key}\` (did you mean \`${hit.near}\`?): samaritan ignores it`
+          : `${hit.where}: unknown key \`${hit.key}\`: samaritan ignores it. Prefix it with \`x-\` if it only holds notes.`,
+        path: hit.path,
+        field: hit.key,
+      })),
+    ],
   },
   {
     kind: 'operation',

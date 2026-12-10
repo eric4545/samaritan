@@ -15,6 +15,7 @@ import {
   attachHintLines,
   BOOTSTRAP_PROMPT_PATTERN,
   bootstrapSessions,
+  bootstrapShellReady,
   buildPasteBufferArgs,
   capturePaneCursorLine,
   capturePaneScreen,
@@ -980,6 +981,27 @@ describe('bootstrapSessions — real tmux', () => {
         web: { env: { 'BAD-NAME': 'x' } },
       }),
       /env name "BAD-NAME" in session "web" is not a shell variable name/,
+    );
+  });
+});
+
+describe('bootstrapShellReady — a spawned pane is ready without a known prompt', () => {
+  const re = new RegExp(BOOTSTRAP_PROMPT_PATTERN, 'm');
+  it('a known prompt sigil is ready at once', () => {
+    assert.strictEqual(bootstrapShellReady('$ ', re, 0, true), 'prompt');
+  });
+
+  it('a theme prompt (no sigil) is ready once the screen settles', () => {
+    // `➜  ~` never matched: every session waited the full 10 s.
+    assert.strictEqual(bootstrapShellReady('➜  ~ ', re, 100, true), undefined);
+    assert.strictEqual(bootstrapShellReady('➜  ~ ', re, 400, true), 'settled');
+  });
+
+  it('a blank screen is never ready, and ssh waits for the prompt only', () => {
+    assert.strictEqual(bootstrapShellReady('\n\n', re, 5000, true), undefined);
+    assert.strictEqual(
+      bootstrapShellReady('user@host password:', re, 5000, false),
+      undefined,
     );
   });
 });

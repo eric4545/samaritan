@@ -21,7 +21,12 @@ import { cleanTerminalOutput, stripControlChars } from './assertions';
 import { escapeTableText } from './markdown-table';
 import { redactLocalPaths } from './path-redact';
 import { imageDataUri, reportMarkdownToHtml } from './report-html';
-import { foldEvents, readEvents, type SessionEvent } from './session-log';
+import {
+  foldEvents,
+  lastSessionEnd,
+  readEvents,
+  type SessionEvent,
+} from './session-log';
 
 /** Redacts operator-local path prefixes; identity when no bases are known. */
 type Redact = (text: string) => string;
@@ -78,7 +83,7 @@ export function renderReport(
   options: ReportOptions = {},
 ): string {
   const sessionStart = events.find((e) => e.type === 'session_start');
-  const sessionEnd = events.find((e) => e.type === 'session_end');
+  const sessionEnd = lastSessionEnd(events);
 
   const sessionId = events[0]?.session_id ?? 'unknown';
   const opFile = (sessionStart?.op as string) ?? 'unknown';
@@ -317,8 +322,11 @@ interface StepMarks {
   stoppedByRejection?: boolean;
 }
 
+// Pending (rolled back, then the run stopped) or skipped after it: `[r]`
+// stays on the step, so the operator then skips it or stops.
 const isRolledBack = (step: StepRecord, marks: StepMarks): boolean =>
-  step.status === 'pending' && marks.rolledBack.has(step.index);
+  (step.status === 'pending' || step.status === 'skipped') &&
+  marks.rolledBack.has(step.index);
 
 /** One-word outcome per step for the overview table. */
 function stepOutcome(step: StepRecord, marks: StepMarks): string {
@@ -564,7 +572,9 @@ function renderStep(
   const stepNum = stepNumber(step);
   const rolledBackSuffix = isRolledBack(step, marks) ? ' ↩ (rolled back)' : '';
   const firstCmd = step.commands[0];
-  const skippedSuffix = step.status === 'skipped' ? ' ⏭ (skipped)' : '';
+  // Skipped after `[r]`: the heading says rolled back (the overview too).
+  const skippedSuffix =
+    step.status === 'skipped' && !rolledBackSuffix ? ' ⏭ (skipped)' : '';
   const overriddenSuffix =
     step.verification?.override && !step.verification.pass
       ? ' ⚠️ (verification overridden)'

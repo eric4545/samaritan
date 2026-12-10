@@ -115,6 +115,31 @@ describe('postmortemFromRun', () => {
     assert.equal(fail?.kind, 'cause');
   });
 
+  it('reads the LAST session_end of a resumed run', () => {
+    const resumed = join(dir, 'resumed.jsonl');
+    const lines = [
+      { ts: '2026-01-01T00:00:00.000Z', type: 'session_start', op: 'a.yaml' },
+      {
+        ts: '2026-01-01T00:01:00.000Z',
+        type: 'session_end',
+        status: 'cancelled',
+      },
+      { ts: '2026-01-01T00:02:00.000Z', type: 'session_start', op: 'a.yaml' },
+      {
+        ts: '2026-01-01T00:03:00.000Z',
+        type: 'session_end',
+        status: 'completed',
+      },
+    ];
+    writeFileSync(
+      resumed,
+      `${lines.map((e) => JSON.stringify({ session_id: 'r1', ...e })).join('\n')}\n`,
+      'utf-8',
+    );
+    const pm = postmortemFromRun(resumed);
+    assert.match(pm.impact?.scope ?? '', /Run ended: completed/);
+  });
+
   it('back-references the operation and run log', () => {
     const pm = postmortemFromRun(jsonlPath);
     assert.equal(pm.operation, 'deployment.yaml');

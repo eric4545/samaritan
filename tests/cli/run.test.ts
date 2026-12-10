@@ -467,20 +467,20 @@ describe('run command: manual-step note/evidence/verify actions', () => {
     );
   });
 
-  it('re-renders "Expected:" before each prompt so it never scrolls off', () => {
+  it('re-renders "Expected:" after an action that scrolls, not after a one-liner', () => {
     const fixture = fixturePath('manualStepActions');
-    // Copy (single-prompt action) re-displays the prompt; the Expected line
-    // must reappear above it rather than scrolling away after the first render.
-    const result = runCli(['run', fixture, '--env', 'default'], {
-      input: 'c\nabort\n',
-    });
-    const combined = result.stdout + result.stderr;
-    const occurrences =
-      combined.split('Expected: contains: successfully rolled out').length - 1;
-    assert.ok(
-      occurrences >= 2,
-      `Expected criteria should re-render before every prompt; saw ${occurrences}\n${combined.slice(-1000)}`,
-    );
+    const count = (input: string) => {
+      const r = runCli(['run', fixture, '--env', 'default'], { input });
+      return (
+        `${r.stdout}${r.stderr}`.split(
+          'Expected: contains: successfully rolled out',
+        ).length - 1
+      );
+    };
+    // `?` prints the key list: the Expected line comes back above the bar.
+    assert.strictEqual(count('?\nabort\n'), 2);
+    // `c` prints one line: no repeat of the Expected line.
+    assert.strictEqual(count('c\nabort\n'), 1);
   });
 
   it('[v] verify without an attached capture shows the attach hint, not a verify outcome', () => {
@@ -494,7 +494,7 @@ describe('run command: manual-step note/evidence/verify actions', () => {
       'should warn that verify needs an attached capture',
     );
     assert.ok(
-      !combined.includes('re-verify') && !combined.includes('m=more'),
+      !combined.includes('re-verify') && !combined.includes('full output'),
       'failure menu hints must not appear without a captured outcome',
     );
   });
@@ -761,11 +761,11 @@ describe('run command: sidecar verify UX (--attach + tmux)', () => {
         'shows the missing expected text',
       );
       assert.ok(
-        combined.includes('m=more') && combined.includes('v=re-verify'),
+        combined.includes('full output') && combined.includes('re-verify'),
         `failure menu should offer [m] more and [v] re-verify; output:\n${combined.slice(-1500)}`,
       );
       assert.ok(
-        combined.includes('c=copy command'),
+        combined.includes('copy command'),
         `failure menu should offer [c] copy command; output:\n${combined.slice(-1500)}`,
       );
     },
@@ -798,7 +798,7 @@ describe('run command: sidecar verify UX (--attach + tmux)', () => {
         `pressing c must trigger the copy branch; output:\n${combined.slice(-1500)}`,
       );
       // Copy is not terminal: the failure menu must render again afterwards.
-      const menuCount = combined.split('c=copy command').length - 1;
+      const menuCount = combined.split('copy command').length - 1;
       assert.ok(
         menuCount >= 2,
         `failure menu must re-render after copy (saw ${menuCount}); output:\n${combined.slice(-1500)}`,
@@ -1084,16 +1084,21 @@ describe('run command: sidecar mode', () => {
     );
   });
 
-  it('[p] send to pane hint appears in sidecar mode for a step with a command', () => {
+  it('sidecar without a pane leads with [t] attach (then [p]/[!] apply)', () => {
     const fixture = fixturePath('sidecar');
     const result = runCli(['run', fixture, '--env', 'staging'], {
       input: 'q\n',
       timeout: 15_000,
     });
-    const combined = result.stdout + result.stderr;
+    // biome-ignore lint/suspicious/noControlCharactersInRegex: strip SGR colour codes
+    const combined = (result.stdout + result.stderr).replace(
+      /\x1b\[[0-9;]*m/g,
+      '',
+    );
     assert.ok(
-      combined.includes('send to pane') || combined.includes('[p]'),
-      'sidecar mode should show the [p] send-to-pane hint',
+      combined.includes('[t] attaches a pane') &&
+        combined.includes('t attach pane'),
+      `sidecar mode without a pane should point at [t]; output:\n${combined.slice(-800)}`,
     );
   });
 
@@ -1139,9 +1144,7 @@ describe('run command: sidecar mode', () => {
     });
     const combined = r.stdout + r.stderr;
     assert.ok(
-      combined.includes(
-        'Run this command in your terminal ([t] attaches a pane for [p]/[v]):',
-      ),
+      combined.includes('Command (in your terminal · [t] attaches a pane)'),
       combined.slice(-800),
     );
   });

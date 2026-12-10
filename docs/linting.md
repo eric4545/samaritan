@@ -64,11 +64,15 @@ and its rollback list, reported as `<step> [variants.<env>]`), each step's
 `set -e` there is normal error handling: scripts go to shellcheck
 (`validate --lint`, or the `shell/shellcheck` rule), not to the command rules.
 
-`schema/unknown-key` warns about a top-level key samaritan does not read:
-a typo such as `rolback:` or `variabels:` used to pass `validate` and silently
-drop the rollback plan or the variables. It suggests the key you probably
-meant (`did you mean \`rollback\`?`). Keys starting with `x-` are allowed, for
-a block that only holds YAML anchors or notes (`x-anchors:`).
+`schema/unknown-key` warns about a key samaritan does not read, at the top
+level or in a step or sub-step: a typo such as `rolback:` or `variabels:` used
+to pass `validate` and silently drop the rollback plan or the variables, and
+`comand:` / `expct:` left a step with nothing to run or check (`steps:` under
+a step instead of `sub_steps:` dropped its sub-steps). It suggests the key you
+probably meant (`did you mean \`rollback\`?`, `did you mean \`sub_steps\`?`).
+Keys starting with `x-` are allowed, for a block that only holds YAML anchors
+or notes (`x-anchors:`). Rollback entries and `variants.<env>` are strict in
+the schema, so `validate` rejects an unknown key there as an error.
 
 `compat/unused-field` warns about step fields that are accepted but change
 nothing: `retry:` on a step (samaritan never re-runs a command; to poll until a

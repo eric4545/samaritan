@@ -12,6 +12,7 @@ import { SessionState } from '../../src/lib/session-state';
 import {
   getTerminalSize,
   interpolateExpect,
+  keyCapsEnabled,
   renderAssertOutcome,
   renderCodeBlock,
   renderHighlightedBlock,
@@ -134,14 +135,49 @@ describe('renderKeyHints', () => {
     assert.ok(out.includes('quit'), 'label quit present');
   });
 
-  it('separates hints with dots', () => {
+  it('separates hints with dots without colour', () => {
     const out = stripAnsi(
-      renderKeyHints([
-        { key: 'a', label: 'alpha' },
-        { key: 'b', label: 'beta' },
-      ]),
+      renderKeyHints(
+        [
+          { key: 'a', label: 'alpha' },
+          { key: 'b', label: 'beta' },
+        ],
+        { caps: false },
+      ),
     );
-    assert.ok(out.includes('·'), 'separator · present');
+    assert.strictEqual(out, '  a alpha  ·  b beta');
+  });
+
+  it('draws keys as key caps with colour, the first one highlighted', () => {
+    const out = renderKeyHints(
+      [
+        { key: '!', label: 'paste + run' },
+        { key: '↵', label: 'done' },
+      ],
+      { caps: true },
+    );
+    assert.ok(
+      out.includes('\x1b[1;30;46m ! \x1b[0m'),
+      'next action highlighted',
+    );
+    assert.ok(out.includes('\x1b[7m ↵ \x1b[0m'), 'other keys inverse');
+    assert.strictEqual(
+      stripAnsi(out),
+      '   ! paste + run    ↵ done',
+      'one space between key and label',
+    );
+    assert.ok(
+      !renderKeyHints([{ key: 'y', label: 'x' }], {
+        caps: true,
+        plainFirst: true,
+      }).includes('46m'),
+    );
+  });
+
+  it('key caps follow NO_COLOR and the terminal', () => {
+    assert.strictEqual(keyCapsEnabled({}, true), true);
+    assert.strictEqual(keyCapsEnabled({ NO_COLOR: '1' }, true), false);
+    assert.strictEqual(keyCapsEnabled({}, false), false);
   });
 
   it('starts with two-space indent', () => {
