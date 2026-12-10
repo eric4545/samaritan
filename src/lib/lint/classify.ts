@@ -98,3 +98,40 @@ export function editDistance(a: string, b: string): number {
   }
   return dp[b.length];
 }
+
+/**
+ * Does `path` match a file glob? `*` and `?` stay inside one path component,
+ * `**` spans components. A glob without `/` is matched against the last
+ * component only (`*.key` matches `/etc/ssl/web.key`). Case is ignored.
+ */
+export function globMatches(glob: string, path: string): boolean {
+  const clean = path.replace(/^["']|["']$/g, '');
+  const target = glob.includes('/') ? clean : baseName(clean);
+  return globRegExp(glob).test(target);
+}
+
+/** Globs come from a handful of config lists: compile each once. */
+const GLOB_CACHE = new Map<string, RegExp>();
+
+function globRegExp(glob: string): RegExp {
+  let re = GLOB_CACHE.get(glob);
+  if (!re) {
+    const body = glob
+      .split('**/')
+      .map((part) =>
+        part
+          .split('**')
+          .map((piece) =>
+            piece
+              .replace(/[.+^${}()|[\]\\]/g, '\\$&')
+              .replace(/\*/g, '[^/]*')
+              .replace(/\?/g, '[^/]'),
+          )
+          .join('.*'),
+      )
+      .join('(?:.*/)?');
+    re = new RegExp(`^${body}$`, 'i');
+    GLOB_CACHE.set(glob, re);
+  }
+  return re;
+}

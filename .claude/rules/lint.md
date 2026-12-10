@@ -12,14 +12,14 @@ paths:
 
 | Piece | File | Holds |
 |---|---|---|
-| Lexer | `shell-lexer.ts` | Shell text → simple commands. No expansion, ever (determinism). Marks `background` (ended by `&`) and `assignedTo` (commands inside a `NAME=$( … )` that is the whole value, also after `export`/`local`/`declare`/`readonly`/`typeset`). |
+| Lexer | `shell-lexer.ts` | Shell text → simple commands. No expansion, ever (determinism). Marks `background` (ended by `&`), `loop` (in a `while`/`until`/`for`/`select` condition or body; a `$( … )` there inherits it from its word; a `for` list and what follows `done` do not) and `assignedTo` (commands inside a `NAME=$( … )` that is the whole value, also after `export`/`local`/`declare`/`readonly`/`typeset`). |
 | Command model | `command-model.ts` | argv → executable / options / operands / assignments / redirects, using a `SpecLookup`. Patterns (`banned:`/`required:`). |
 | Tool profiles | `tools/*.ts`, `tools/registry.ts` | Everything lint knows about a program, as data: option spec, verbs that mutate / back up / delete data / read / print a secret / hide their input, resource options, how an invocation names its resource (`resources`, `scopeOptions`, `kindAliases`), output format. |
 | Resource keys | `resource-key.ts` | `resourceKeyOf(cmd, profile)` → `{kind, names, whole, scope}` from a profile's `resources`; `compareKeys` → `same` / `different` / `unknown` (variable on one side, scope on one side, kind `*`). Generic: never names a tool. |
 | Rules | `command-lint.ts` (family A), `step-dataflow.ts` (B), `expect-consistency.ts` (C), `instruction-lint.ts` (step prose: `instruction/vague-decision`, `style/terminology`; phrase lists and the glossary are data), `existing-rules.ts` (validate checks) | One rule = id + tier + default severity + `check`. |
 | Registry, presets | `rules.ts` | The canonical list of rule ids; `samaritan:recommended|strict|all`. |
 | Engine | `engine.ts` | Builds step infos (variants included), runs rules, locates (`source-index.ts`), suppresses, sorts. Wraps a crashing rule in `LintRuleError`. |
-| Config | `config.ts` | `lint:` section, `extends`, `tools`, ajv-validated. |
+| Config | `config.ts` | `lint:` section, `extends`, `tools`, ajv-validated. `rules` entries are ESLint-style (`id: severity` or `[severity, ...options]`, `warn`/`0`/`1`/`2` accepted); options → `LintConfig.ruleOptions`. |
 
 ## Rules never name a tool's verbs or options
 
@@ -27,9 +27,16 @@ Ask `ctx.tools` (a `ToolRegistry`: built-in profiles + the team's
 `lint.tools`): `isMutating`, `isBackup` (via `classify.ts`), `isDataDeletion`,
 `resourceIds`, `outputFormat`, `verbDepth`, `specOf`, and for pairing two
 commands about one resource `isRead`, `needsReadBack`, `resourceKey`,
-`sameTool`, `isSecretRead`, `hidesInput`, `pairsOpenedBy` / `closes`
+`sameTool`, `isSecretRead`, `hidesInput`, `showsContent`, `outcomeOf`,
+`knownOptionsOf`, `pairsOpenedBy` / `closes`
 (set-up / undo pairs; a matching `keep` pair returns none), `settingsOf`
-(values a restore puts back). `resourceIds` (loose, used by the
+(values a restore puts back). `sameTool` = some declared profile lists
+both programs (compared by profile id, so a profile that adds to `cat`
+does not split it from `ls`); `showsContent` is already false when
+`hidesInput` matches (`grep -q`, `grep -l`). Defaults that depend on the
+declaring profile (`pairs[].closeBinaries`, `outcomes[].family`) are
+filled in by `withDefaults` before profiles merge; `resourceKey` is
+memoized per command. `resourceIds` (loose, used by the
 ordering heuristics) and `resourceKey` (kind + names + scope, used by
 `flow/read-back`) are separate on purpose: changing `resourceIds` moves the
 output of existing rules. To teach lint a tool,
@@ -44,6 +51,59 @@ Team profiles are data only (`lint.tools`, shareable through `extends`).
 There is no JavaScript plugin loading: a config file in a cloned repository
 must never run code, and the checker stays a small deterministic kernel.
 
+## Rule options (ESLint style)
+
+A rule that takes options declares `options: { schema, description, check? }`
+(`RuleOptionsSpec`, like ESLint's `meta.schema`): `schema` is a JSON Schema
+for the options ARRAY (everything after the severity), `description` is the
+Markdown the generated reference prints (`formatRuleOptions`), `check` catches
+what a schema cannot (a pattern that must parse). The registry exposes them
+as `LINT_REGISTRY.options`; `config.ts` validates at load time (bad options
+→ `LintConfigError`, exit 2; options for a rule without a spec → "takes no
+options"). The engine hands each rule its own `ctx.options` (`[]` when
+unset); a rule reads `ctx.options[0]` and applies its own defaults. Merge: a
+later layer's severity-only entry keeps earlier options, an array replaces
+them. **New per-rule settings go in options, never as a new top-level
+`lint:` key** (the old flat keys — `known_binaries`, `aws_create_allowlist`,
+`glossary`, … — stay for compatibility). Option keys are snake_case like the
+rest of the file. Tool knowledge stays in profiles (`lint.tools`), policy in
+options: `shell/secret-printed` gets the programs that print files from
+`shows_content` and the secret path globs from its options.
+
+Entries that pick commands (`banned`, `step/restricted`) take `loop:
+inside|outside` (schema `LOOP_SELECTOR` in `config.ts`, `loopMatches` in `command-model.ts`). Context
+selectors go on the entry, never as a tool special case in a rule (a loop's
+`sleep` is not exempt unless the team says `loop: outside`).
+
+`step/restricted` is the data-only way for a team to write its own rule
+(ESLint `no-restricted-syntax`): entries `{command, class, in, unless,
+message}`; `class` asks the registry (`isRead`, `isMutating`, …), `unless`
+reads step fields (a variant's base step's count; a rollback entry satisfies
+`rollback`). Extend `RESTRICTED_CLASSES` / `RESTRICTED_UNLESS` rather than
+adding a JS hook.
+
+## Review-feedback rules
+
+- `flow/duplicate-command`: per env, over `sequencesIn(ctx, env, true)`
+  (command-less steps kept; a step with only `sub_steps` is transparent,
+  any other command-less step resets). Identity = parsed command with the
+  step's own variables substituted, options sorted, + the step's `expect`
+  for its output command. Only `isRead`/`isMutating` commands are reported;
+  every non-read resets what was seen.
+- `flow/read-without-verify`: no mutating command in the step, a top-level
+  `isRead`, no `expect`/`confirm`/`capture`/required evidence (base step's
+  count), not `type: approval`, last command not redirected. Disjoint from
+  `flow/mutate-without-verify` by construction.
+- `expect/verb-token`: profile `outcomes` (`registry.outcomeOf` → tokens +
+  the family's other tokens). Candidate change = nearest earlier (or own)
+  command with an outcome, of the same tool as some command of the expect
+  step, keys not `different`. Positive fields only; tokens matched as whole
+  words without building a RegExp from config text.
+- `cmd/unknown-option`: `registry.knownOptionsOf` (first `knownOptions`
+  entry whose verb matches + `globalOptions`); `--no-x` passes for `--x`.
+  Lists never change parsing (value-taking options still need
+  `value_options`).
+
 ## Adding a rule
 
 1. Implement it in the family file; `inValidate: 'warning'` if `validate`
@@ -51,7 +111,8 @@ must never run code, and the checker stays a small deterministic kernel.
 2. Add a firing sample to `tests/lib/lint-conformance.test.ts` (coverage is
    enforced) and must-not-fire cases to `tests/lib/lint-rules-negative.test.ts`.
 3. Default `off` means it is in the locked opt-in list in the conformance test.
-4. `docs/reference/lint-rules.md` is generated; update `docs/linting.md` prose
+4. Settings for the rule are `options` (above), not a new `lint:` key.
+5. `docs/reference/lint-rules.md` is generated; update `docs/linting.md` prose
    and the skill's `reference/cli.md` when behaviour users see changes.
 
 Refactors must keep `samaritan lint --format json` identical over

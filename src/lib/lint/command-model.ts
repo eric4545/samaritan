@@ -36,6 +36,8 @@ export interface NormalizedCommand {
   prefix: string;
   /** Ended by `&`. */
   background: boolean;
+  /** In a `while` / `until` / `for` / `select` condition or body. */
+  loop: boolean;
   /** The variable a `NAME=$( … )` around it assigns its output to. */
   assignedTo?: string;
 }
@@ -207,6 +209,7 @@ export function normalizeCommand(
     line: cmd.line,
     prefix: cmd.prefix,
     background: cmd.background === true,
+    loop: cmd.loop,
     ...(cmd.assignedTo ? { assignedTo: cmd.assignedTo } : {}),
   };
 }
@@ -245,6 +248,24 @@ export function compilePattern(
     throw new Error(`pattern must be one simple command: '${pattern}'`);
   }
   return normalizeCommand(parsed.commands[0], specOf);
+}
+
+/** Does `cmd` sit where an entry's `loop:` asks (any place when unset)? */
+export const loopMatches = (
+  loop: 'inside' | 'outside' | undefined,
+  cmd: NormalizedCommand,
+): boolean => loop === undefined || (loop === 'inside') === cmd.loop;
+
+/** Why the first of `patterns` that does not parse fails; undefined if all do. */
+export function patternError(patterns: readonly string[]): string | undefined {
+  for (const pattern of patterns) {
+    try {
+      compilePattern(pattern);
+    } catch (error) {
+      return (error as Error).message;
+    }
+  }
+  return undefined;
 }
 
 const tokenMatches = (want: string, have: string | undefined): boolean =>

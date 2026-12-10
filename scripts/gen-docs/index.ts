@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { formatRuleList } from '../../src/cli/commands/lint';
+import { formatRuleList, formatRuleOptions } from '../../src/cli/commands/lint';
 import { buildProgram } from '../../src/cli/program';
 import { renderCliReference } from './cli';
 import { renderSchemaReference } from './schema';
@@ -53,6 +53,14 @@ function renderLintRules(): string {
     'see [Linting](/linting).',
     '',
     formatRuleList(undefined, true),
+    '',
+    '## Rule options',
+    '',
+    'These rules take options, written as in ESLint:',
+    '`rule-id: [severity, ...options]`. A later entry that gives only a',
+    'severity keeps the options set before it.',
+    '',
+    formatRuleOptions(true),
     '',
   ].join('\n');
 }

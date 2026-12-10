@@ -18,6 +18,14 @@ const ALL: LintConfig = {
   required: [{ pattern: 'kubectl *', flags: ['--context'] }],
   identities: ['alice'],
   glossary: { revert: 'rollback' },
+  ruleOptions: {
+    'step/restricted': [
+      {
+        command: 'kubectl delete *',
+        message: 'deletes go through the pipeline',
+      },
+    ],
+  },
 };
 
 type Sample = { steps: unknown[]; extra?: Record<string, unknown> };
@@ -60,6 +68,19 @@ const SAMPLES: Record<string, Sample> = {
   'cmd/unknown-binary': cmd('kubeclt get pods'),
   'style/full-width-space': cmd('echo　hi'),
   'cmd/banned': cmd('git add -Av'),
+  'cmd/unknown-option': cmd(
+    'aws ec2 describe-instances --filter Name=tag:app,Values=web',
+  ),
+  'step/restricted': cmd('kubectl delete pod web-0'),
+  'flow/read-without-verify': cmd('kubectl get pods -n web'),
+  'flow/duplicate-command': steps([
+    { name: 'A', type: 'manual', command: 'kubectl get pods -n web' },
+    { name: 'B', type: 'manual', command: 'kubectl get pods -n web' },
+  ]),
+  'expect/verb-token': cmd(
+    'aws cloudformation create-stack --stack-name web --template-body file://t.yaml',
+    { expect: { contains: 'UPDATE_COMPLETE' } },
+  ),
   'cmd/required-flag': cmd('kubectl get pods'),
   'analysis/unsupported': cmd('echo `date`'),
   'flow/forward-var': steps([
@@ -383,6 +404,7 @@ describe('opt-in rules (product decision: off by default, on through a preset)',
     'style/hardcoded-env': 'warning',
     'shell/shellcheck': 'warning',
     'flow/read-back': 'warning',
+    'flow/read-without-verify': 'warning',
     'flow/cleanup': 'error',
     'flow/hold-release': 'error',
     'flow/restore-original': 'warning',

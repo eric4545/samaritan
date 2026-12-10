@@ -7,6 +7,49 @@ All notable changes to this project are documented here. This project follows
 
 ### Added
 
+- **`loop: outside` / `loop: inside` on bans.** A `lint.banned` entry (and a
+  `step/restricted` entry) can apply only to commands outside, or inside, a
+  `while` / `until` / `for` loop. `pattern: 'sleep *'` with `loop: outside`
+  reports a fixed wait (`sleep 30 && aws … describe-stacks`) and leaves the
+  tick of a polling or sampling loop (`while sleep 0.2; do …; done`) alone,
+  with no suppression comment per loop. Without `loop:` a ban applies
+  everywhere, as before.
+- **ESLint-style rule entries in `lint.rules`.** A rule is `id: severity` or
+  `id: [severity, ...options]`, and `warn`, `0`, `1` and `2` are accepted as
+  in ESLint. Each rule that takes options declares their schema; bad options,
+  or options for a rule that takes none, are a config error (exit `2`). A
+  later preset or file that sets only a severity keeps the options set
+  before it. The rules that take options are listed on the generated lint
+  rules page. No new top-level `lint:` keys.
+- **Team rules as data (`step/restricted`).** Like ESLint's
+  `no-restricted-syntax`: each option entry picks commands by pattern
+  and/or by what the tool profiles say they do (`read`, `mutating`, `backup`,
+  `deletes-data`, `secret-read`), limits them to forward steps or rollback
+  entries, names the step fields that make them fine (`expect`, `confirm`,
+  `capture`, `evidence`, `rollback`) and gives the message. No code runs.
+- **`flow/duplicate-command`.** A command an earlier step already ran, with
+  the same `expect`, when only reads happened in between: usually a
+  copy-paste leftover. A change, a `sleep`, an unknown script or a manual
+  step in between resets it; each step's own `${VAR}`s (`foreach` items) are
+  put in first. Repeats on purpose go in its `allow` option.
+- **`flow/read-without-verify` (opt-in).** A step that only reads state and
+  has no `expect`, `confirm`, `capture` or required evidence. Steps that
+  change state stay with `flow/mutate-without-verify`: one finding per step.
+  A warning under `samaritan:strict` and `samaritan:all`.
+- **`expect/verb-token`.** An `expect` that waits for the status of another
+  kind of change: `CREATE_COMPLETE` after an `update-stack`. Statuses are
+  tool-profile data (`outcomes`), built in for CloudFormation stacks, RDS,
+  ElastiCache and ECS services; teams add their own in `lint.tools`.
+- **`cmd/unknown-option`.** An option an invocation does not take, with the
+  closest valid one (`--filter` → `--filters`). Checked only where a tool
+  profile gives the complete list (`known_options` + `global_options`):
+  built in for a few stable `aws` reads.
+- **`shell/secret-printed` covers secret files.** `cat`, `head`, `tail`,
+  `less`, `base64`, `xxd` and `grep` (without `-q`/`-c`/`-l`) of a path that
+  looks secret (`*credentials*`, `*.key`, `.env`, `id_rsa`, …) is reported;
+  the patterns are the rule's options (`paths`, `ignore_paths`,
+  `default_paths`). `*.pem` is not a default: public certificates use it.
+
 - **Read back what you changed (`flow/read-back`, opt-in).** A step that
   changes a named resource (`kubectl create deployment web-server`,
   `aws secretsmanager put-secret-value --secret-id x`, `systemctl restart

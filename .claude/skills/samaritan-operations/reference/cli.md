@@ -54,8 +54,29 @@ directory or example ships with this repo today.
   or the next entry of the same rollback list; a bare `git log` reads
   `HEAD`, not a pushed ref), opt-in `shell/secret-printed`
   (`get-secret-value`, `ssm get-parameter --with-decryption`, `kubectl get
-  secret -o yaml|json|jsonpath` not piped into a digest / `grep -q` / `wc`,
-  not in `$( )`, not redirected), opt-in `flow/cleanup` and
+  secret -o yaml|json|jsonpath`, and a file printer — profile
+  `shows_content`: `cat`/`head`/`tail`/`less`/`base64`/`xxd`/`grep` w/o
+  `-q`/`-c`/`-l` — of a path matching a secret glob (defaults
+  `*credentials*`, `*secret*`, `.env`, `*.env`, `*.key`, `id_rsa`, … not
+  `*.pem`; options `paths`/`ignore_paths`/`default_paths`), not piped into a
+  digest / `grep -q` / `wc`, not in `$( )`, not redirected),
+  `flow/duplicate-command` (on: a read/change an earlier step already ran
+  with the same `expect`, only reads in between, compared after the step's
+  own `${VAR}`s, option order ignored, per env and per rollback list; a
+  change, `sleep`, unknown script or command-less step resets; option
+  `allow`), opt-in `flow/read-without-verify` (warning under strict/all: a
+  read-only step with no expect/confirm/capture/required evidence; mutating
+  steps left to mutate-without-verify, one finding per step),
+  `expect/verb-token` (on: an expect looking for another change's status —
+  profile `outcomes` per family, nearest earlier change of the same tool on
+  the same resource or the step's own; built in CloudFormation stacks, RDS,
+  ElastiCache, ECS services), `cmd/unknown-option` (on: an option missing
+  from a profile's complete `known_options` list + `global_options`, with
+  did-you-mean; built in for a few stable `aws` reads; no list, no finding),
+  `step/restricted` (team rules as options, like ESLint
+  `no-restricted-syntax`: entries `{command, class: read|mutating|backup|deletes-data|secret-read,
+  in: forward|rollback, unless: [expect|confirm|capture|evidence|rollback],
+  message}`; no entries, no findings), opt-in `flow/cleanup` and
   `flow/hold-release` (errors under all: profile `pairs` — mktemp→rm,
   `kubectl run` w/o `--rm`→delete, background `port-forward &`→kill, SG
   authorize→revoke, iam access key, amtool silence add→expire;
@@ -103,8 +124,13 @@ directory or example ships with this repo today.
   scalar is shell, not a directive; unknown rule → `lint/invalid-directive`.
 - Config: `lint:` in the nearest `samaritan.config.yaml` above the file, or the
   global `--config <path>` when given: `extends` (`samaritan:recommended|strict|all`
-  or a local file, relative), `rules` (`off|warning|error`), `banned`
-  (`{pattern, message}`), `required` (`{pattern, flags, message}`),
+  or a local file, relative), `rules` (ESLint style: `id: severity` with
+  `off|warn|warning|error|0|1|2`, or `id: [severity, ...options]`; options
+  validated against the rule's schema, a rule without one rejects options; a
+  later severity-only entry keeps earlier options), `banned`
+  (`{pattern, message, loop}`; `loop: outside|inside` = only commands
+  outside / inside a `while`/`until`/`for` condition or body, e.g. `sleep *`
+  with `loop: outside` leaves a loop's tick alone), `required` (`{pattern, flags, message}`),
   `protected_branches`, `identities`, `known_binaries`, `aws_sessions`,
   `aws_create_allowlist`, `vague_phrases` (adds up across `extends`),
   `glossary` (`{term: replacement}`; adds up, a later key replaces the same
@@ -137,7 +163,8 @@ directory or example ships with this repo today.
   `name_options`, `name_options_match`, `name_matches`, `name_pattern`,
   `default_name`),
   `scope_options`, `kind_aliases`, `read_back_exempt`, `secret_reads`,
-  `hides_input`, `pairs` (`family`, `open`, `close`, `close_binaries`,
+  `hides_input`, `shows_content`, `outcomes` (`family`, `verb`, `tokens`),
+  `known_options` (`verb`, `options`), `global_options`, `pairs` (`family`, `open`, `close`, `close_binaries`,
   `keep`), `settings` (`verb`, `options`, `operand_pattern`); verb objects
   also take `background` and `without_option`, resources
   `from_assignment`). Teams add/extend with `lint.tools` (`binaries`,

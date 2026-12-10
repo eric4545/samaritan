@@ -1,0 +1,51 @@
+# Review checks for the operations in this directory, written the ESLint
+# way: every rule is `id: severity` or `id: [severity, ...options]`.
+# Severities: off | warn | warning | error (or 0 | 1 | 2).
+#
+#   samaritan lint examples/lint/review-checks/create-cache-stack.yaml
+#   samaritan lint --list-rules        # every rule, its levels and tier
+#
+# A rule's options are its own (see docs/reference/lint-rules.md). A later
+# preset or file that sets only a severity keeps the options set before it.
+
+lint:
+  rules:
+    # A read whose output nobody checks (opt-in).
+    flow/read-without-verify: warn
+
+    # Copy-paste repeats; the identity check may run again on purpose.
+    flow/duplicate-command: [warn, { allow: ['aws sts get-caller-identity'] }]
+
+    # Printing a secret file: the defaults (*credentials*, *.key, .env, …)
+    # plus this team's vault files; the public CA bundle never counts.
+    shell/secret-printed:
+      - warn
+      - paths: ['*.vault']
+        ignore_paths: ['/etc/ssl/certs/*']
+
+    # Team rules as data, like ESLint's no-restricted-syntax: pick commands
+    # by pattern and/or by class, say what makes them fine, and why.
+    step/restricted:
+      - error
+      - command: 'aws cloudformation delete-stack'
+        in: forward
+        message: stacks are deleted by the platform pipeline; only a rollback may delete one here
+      - class: mutating
+        in: forward
+        unless: [rollback]
+        message: every change in this directory carries its own rollback
+
+  # What lint knows about a team CLI: the statuses its changes end in
+  # (expect/verb-token) and the complete options of a read
+  # (cmd/unknown-option).
+  tools:
+    - binaries: [web-ctl]
+      value_options: [--cluster, --app]
+      mutating: ['deploy|undeploy']
+      reads: [status]
+      outcomes:
+        - { family: web-app, verb: deploy, tokens: [DEPLOYED] }
+        - { family: web-app, verb: undeploy, tokens: [REMOVED] }
+      known_options:
+        - { verb: status, options: [--app] }
+      global_options: [--cluster]
