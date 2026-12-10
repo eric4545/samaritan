@@ -46,7 +46,7 @@ export interface SimpleCommand {
    * In the condition or body of a `while` / `until` / `for` / `select`
    * loop (`while sleep 1; do …; done`): runs once per pass, not once.
    */
-  loop?: boolean;
+  loop: boolean;
   /**
    * Inside a `$( … )` that is the whole value of an assignment
    * (`TMP=$(mktemp -d)`, `export ID=$(…)`): the variable its output goes to.
@@ -384,8 +384,8 @@ export function parseShell(
   const assignedBy = new Map<number, string>();
   /** Open loops: `while`/`until`/`for`/`select` not yet closed by `done`. */
   let loops = 0;
-  /** Token index of each word → whether it sits in a loop. */
-  const inLoop = new Map<number, boolean>();
+  /** Token indexes of the words in a loop (read for their `$( … )`). */
+  const loopedWords = new Set<number>();
 
   const commands: SimpleCommand[] = [];
   const contexts: CommandContext[] = [context];
@@ -424,11 +424,13 @@ export function parseShell(
       argv = argv.slice(1);
     }
     // `for x in $(seq 3)`: the list is read once, before the first pass.
-    for (const w of words) inLoop.set(w.token, loops > 0);
-    if (argv[0] === 'for' || argv[0] === 'select') loops++;
+    if (loops > 0 && state.nested.length > 0) {
+      for (const w of words) loopedWords.add(w.token);
+    }
+    const listLoop = argv[0] === 'for' || argv[0] === 'select';
+    if (listLoop) loops++;
     const skip =
-      argv[0] === 'for' ||
-      argv[0] === 'select' ||
+      listLoop ||
       argv[0] === '[[' ||
       argv[0] === 'case' ||
       argv[0] === 'function';
@@ -452,7 +454,7 @@ export function parseShell(
         context: current,
         line,
         prefix: lastOp,
-        ...(loops > 0 ? { loop: true } : {}),
+        loop: loops > 0,
       });
     }
     words = [];
@@ -505,13 +507,13 @@ export function parseShell(
   state.nested.forEach((nested, k) => {
     const offset = state.nestedLines[k];
     const assignedTo = assignedBy.get(state.nestedOwners[k]);
-    const looped = inLoop.get(state.nestedOwners[k]);
+    const looped = loopedWords.has(state.nestedOwners[k]);
     for (const cmd of nested.commands) {
       commands.push({
         ...cmd,
         line: cmd.line + offset,
         ...(assignedTo ? { assignedTo: cmd.assignedTo ?? assignedTo } : {}),
-        ...(looped ? { loop: true } : {}),
+        loop: cmd.loop || looped,
       });
     }
     for (const u of nested.unsupported) state.unsupported.add(u);

@@ -71,7 +71,7 @@ options: `shell/secret-printed` gets the programs that print files from
 `shows_content` and the secret path globs from its options.
 
 Entries that pick commands (`banned`, `step/restricted`) take `loop:
-inside|outside` (`LOOP_SELECTOR`, `loopMatches` in `config.ts`). Context
+inside|outside` (schema `LOOP_SELECTOR` in `config.ts`, `loopMatches` in `command-model.ts`). Context
 selectors go on the entry, never as a tool special case in a rule (a loop's
 `sleep` is not exempt unless the team says `loop: outside`).
 

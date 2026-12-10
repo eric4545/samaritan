@@ -107,6 +107,10 @@ describe('lint config', () => {
     ],
     ['lint:\n  banned:\n    - pattern: "a && b"\n', /one simple command/],
     [
+      'lint:\n  banned:\n    - pattern: sleep *\n      loop: never\n',
+      /lint\.banned\.0\.loop: must be equal to one of the allowed values \(inside, outside\)/,
+    ],
+    [
       'lint:\n  required:\n    - pattern: aws\n      flags: [region]\n',
       /flags/,
     ],

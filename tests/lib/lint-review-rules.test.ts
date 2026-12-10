@@ -614,22 +614,16 @@ describe("loop: inside | outside on bans (a loop's sleep is its tick)", () => {
           '    # samaritan-lint-disable-next-line cmd/banned\n',
         ),
     );
-    const banned = findings.filter((f) => f.ruleId === 'cmd/banned');
     assert.deepStrictEqual(
-      banned.map((f) => f.message.match(/step "([^"]+)"/)?.[1] ?? f.message),
+      of('cmd/banned', findings).map((m) => m.match(/step "([^"]+)"/)?.[1]),
       ['fixed wait', 'then read'],
     );
   });
 
-  it('without loop: the ban still fires everywhere (zero sleeps)', async () => {
-    const findings = await lintFiles(
-      'lint:\n  banned:\n    - pattern: sleep *\n',
-      OP_HEADER + step('sample', 'while sleep 0.2; do date; done'),
-    );
-    assert.strictEqual(
-      findings.filter((f) => f.ruleId === 'cmd/banned').length,
-      1,
-    );
+  it('without loop: the ban still fires everywhere (zero sleeps)', () => {
+    fires('cmd/banned', [s('A', 'while sleep 0.2; do date; done')], {
+      banned: [{ pattern: 'sleep *' }],
+    });
   });
 
   it('loop: inside picks only loop commands', () => {
@@ -660,16 +654,6 @@ describe("loop: inside | outside on bans (a loop's sleep is its tick)", () => {
       'step/restricted',
       [s('A', 'while sleep 1; do date; done')],
       restricted('inside'),
-    );
-  });
-
-  it('an unknown loop value is a config error', async () => {
-    await assert.rejects(
-      lintFiles(
-        'lint:\n  banned:\n    - pattern: sleep *\n      loop: never\n',
-        OP_HEADER + step('a', 'date'),
-      ),
-      /lint\.banned\.0\.loop: must be equal to one of the allowed values \(inside, outside\)/,
     );
   });
 });

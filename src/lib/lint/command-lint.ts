@@ -10,17 +10,13 @@ import {
 import {
   compilePattern,
   hasOption,
+  loopMatches,
   matchesPattern,
   type NormalizedCommand,
   normalizeCommand,
   patternError,
 } from './command-model';
-import {
-  LOOP_SELECTOR,
-  type LoopSelector,
-  loopMatches,
-  STRING_LIST,
-} from './config';
+import { LOOP_SELECTOR, type LoopSelector, STRING_LIST } from './config';
 import {
   type CommandRule,
   type CommandRuleContext,
@@ -871,7 +867,7 @@ const banned: CommandRule = {
   check(ctx) {
     const hits: RuleHit[] = [];
     for (const entry of ctx.config.banned) {
-      const pattern = compilePattern(entry.pattern, ctx.tools.specOf);
+      const pattern = entryPattern(entry, entry.pattern, ctx.tools);
       for (const cmd of ctx.commands) {
         if (!loopMatches(entry.loop, cmd)) continue;
         if (!matchesPattern(pattern, cmd)) continue;
@@ -899,7 +895,7 @@ const requiredFlags: CommandRule = {
   check(ctx) {
     const hits: RuleHit[] = [];
     for (const entry of ctx.config.required) {
-      const pattern = compilePattern(entry.pattern, ctx.tools.specOf);
+      const pattern = entryPattern(entry, entry.pattern, ctx.tools);
       for (const cmd of ctx.commands) {
         if (!matchesPattern(pattern, cmd)) continue;
         const missing = entry.flags.filter((f) => !hasOption(cmd, f));
@@ -993,28 +989,28 @@ interface Restriction {
   message?: string;
 }
 
-/** Each entry's `command` pattern, parsed once per tool registry. */
-const restrictionPatterns = new WeakMap<
+/** Each config entry's pattern, parsed once per tool registry. */
+const compiledPatterns = new WeakMap<
   ToolRegistry,
-  WeakMap<Restriction, NormalizedCommand>
+  WeakMap<object, NormalizedCommand>
 >();
 
-function restrictionPattern(
-  entry: Restriction,
+function entryPattern(
+  entry: object,
+  pattern: string,
   tools: ToolRegistry,
-): NormalizedCommand | undefined {
-  if (entry.command === undefined) return undefined;
-  let byEntry = restrictionPatterns.get(tools);
+): NormalizedCommand {
+  let byEntry = compiledPatterns.get(tools);
   if (!byEntry) {
     byEntry = new WeakMap();
-    restrictionPatterns.set(tools, byEntry);
+    compiledPatterns.set(tools, byEntry);
   }
-  let pattern = byEntry.get(entry);
-  if (!pattern) {
-    pattern = compilePattern(entry.command, tools.specOf);
-    byEntry.set(entry, pattern);
+  let compiled = byEntry.get(entry);
+  if (!compiled) {
+    compiled = compilePattern(pattern, tools.specOf);
+    byEntry.set(entry, compiled);
   }
-  return pattern;
+  return compiled;
 }
 
 /** `(\`kubectl delete\`, a mutating command) without expect / confirm`. */
@@ -1075,7 +1071,10 @@ const restricted: CommandRule = {
       if (entry.unless?.some((field) => RESTRICTED_UNLESS[field]?.(ctx))) {
         continue;
       }
-      const pattern = restrictionPattern(entry, ctx.tools);
+      const pattern =
+        entry.command === undefined
+          ? undefined
+          : entryPattern(entry, entry.command, ctx.tools);
       const isClass = entry.class ? RESTRICTED_CLASSES[entry.class] : undefined;
       const cmd = ctx.commands.find(
         (c) =>

@@ -209,7 +209,7 @@ export function normalizeCommand(
     line: cmd.line,
     prefix: cmd.prefix,
     background: cmd.background === true,
-    loop: cmd.loop === true,
+    loop: cmd.loop,
     ...(cmd.assignedTo ? { assignedTo: cmd.assignedTo } : {}),
   };
 }
@@ -249,6 +249,12 @@ export function compilePattern(
   }
   return normalizeCommand(parsed.commands[0], specOf);
 }
+
+/** Does `cmd` sit where an entry's `loop:` asks (any place when unset)? */
+export const loopMatches = (
+  loop: 'inside' | 'outside' | undefined,
+  cmd: NormalizedCommand,
+): boolean => loop === undefined || (loop === 'inside') === cmd.loop;
 
 /** Why the first of `patterns` that does not parse fails; undefined if all do. */
 export function patternError(patterns: readonly string[]): string | undefined {

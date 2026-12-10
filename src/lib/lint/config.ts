@@ -33,7 +33,7 @@ export interface RuleOptionsSpec {
 }
 
 /** Where a command sits, for entries that pick commands (`loop: outside`). */
-export type LoopSelector = 'inside' | 'outside';
+export type LoopSelector = (typeof LOOP_SELECTOR.enum)[number];
 
 export interface BannedPattern {
   pattern: string;
@@ -109,12 +109,6 @@ export function defaultLintConfig(): LintConfig {
 
 /** `loop: inside | outside` on an entry that picks commands. */
 export const LOOP_SELECTOR = { enum: ['inside', 'outside'] } as const;
-
-/** Does `cmd` sit where `loop` asks (any place when unset)? */
-export const loopMatches = (
-  loop: LoopSelector | undefined,
-  cmd: { loop: boolean },
-): boolean => loop === undefined || (loop === 'inside') === cmd.loop;
 
 /** A list of non-empty strings (also used by rule option schemas). */
 export const STRING_LIST = {
