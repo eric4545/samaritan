@@ -1,0 +1,22 @@
+# Turns on the paired-action rules for the operations in this directory.
+#
+#   samaritan lint examples/lint/paired-actions/rotate-db-password.yaml
+#   samaritan lint examples/lint/paired-actions/node-maintenance.yaml
+#
+# All five are off by default; `samaritan:all` turns them on at the levels
+# below.
+lint:
+  rules:
+    # A change to a named resource must be read back by the same step or the
+    # next one (a get / describe / status / cat of that resource).
+    flow/read-back: warning
+    # A command that reads a secret's value must not print it.
+    shell/secret-printed: warning
+    # Set up for the run → removed later or in a rollback (temp dirs, debug
+    # pods, background port-forwards, temporary firewall rules, silences).
+    flow/cleanup: error
+    # Paused → resumed later or in a rollback (cordon/uncordon, suspended
+    # autoscaling, deregistered targets, stopped services, read-only DBs).
+    flow/hold-release: error
+    # A value put back must be the recorded one, not a number typed in.
+    flow/restore-original: warning

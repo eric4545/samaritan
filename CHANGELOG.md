@@ -7,6 +7,49 @@ All notable changes to this project are documented here. This project follows
 
 ### Added
 
+- **Read back what you changed (`flow/read-back`, opt-in).** A step that
+  changes a named resource (`kubectl create deployment web-server`,
+  `aws secretsmanager put-secret-value --secret-id x`, `systemctl restart
+  nginx`, `sed -i … app.conf`) must be followed, in the same step or the
+  next, by a command that reads that same resource back (`kubectl rollout
+  status deployment/web-server`, `describe-secret --secret-id x`,
+  `systemctl is-active nginx`, `grep … app.conf`). An `expect` on the change
+  alone does not count, a read of another kind, name, namespace or region
+  does not count, and it is checked per environment. When the text cannot
+  tell (a variable on one side, `kubectl apply -f`), it passes. Turn it on
+  with `flow/read-back: warning` or `samaritan:all`.
+- **Secrets read back without printing them (`shell/secret-printed`,
+  opt-in).** `aws secretsmanager get-secret-value`, `aws ssm get-parameter
+  --with-decryption` and `kubectl get secret -o yaml|json|jsonpath` print the
+  value into the pane, the evidence and `report.md`. Piping into a digest
+  (`| sha256sum`), `grep -q` or `wc`, capturing with `$( … )`, or
+  redirecting to a file passes.
+- **Tool profiles describe resources.** `lint.tools` takes `reads`,
+  `resources` (how an invocation names its kind and name), `scope_options`,
+  `kind_aliases`, `read_back_exempt`, `secret_reads` and `hides_input`, so a
+  team's own CLI is checked like `kubectl`. See `docs/linting.md` and
+  `examples/lint/paired-actions/`.
+- **Undo what the run set up (`flow/cleanup`, `flow/hold-release`,
+  opt-in, errors under `samaritan:all`).** A temporary path
+  (`TMP=$(mktemp -d)`), a debug pod without `--rm`, a background
+  `port-forward`, a temporary security-group rule, an access key or an
+  Alertmanager silence must be removed later in the run or in any rollback;
+  a `cordon`/`drain`, `rollout pause`, suspended autoscaling, deregistered
+  targets, a stopped/disabled/masked unit, a read-only MySQL or `crontab -r`
+  must be released the same way. The two halves must name the same resource
+  when both name one; checked per environment. `keep: true` on a team pair
+  marks one left in place on purpose.
+- **Put back the value that was there (`flow/restore-original`, opt-in).**
+  `scale --replicas=0` then `--replicas=3`, or a rollback that sets a
+  written image tag, is flagged unless a read of the same resource saved the
+  old value to a file or as required evidence first, or the restore puts back
+  the captured `${NAME}` (an unused capture is named in the message). Scaling
+  3 → 6 is a rollout, not a restore.
+- **The lint parser sees background jobs and assigned substitutions.** A
+  command ended by `&` and the commands inside `NAME=$( … )` (also after
+  `export`/`local`) carry that, so tool profiles can match
+  `{ background: true }` and name a resource `$NAME` (`from_assignment`).
+
 - **A minimal Markdown manual.** `generate manual --env <name> --minimal`
   writes a plain cheat sheet: a one-line `#` heading per step, the raw
   command with variables resolved, and one `### expect <check>` line per

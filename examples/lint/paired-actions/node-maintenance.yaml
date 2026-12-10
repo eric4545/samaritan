@@ -1,0 +1,105 @@
+# Take one node out for a kernel patch and put everything back. Each thing
+# the run pauses or sets up has its undo (later and in the rollback plan),
+# and the worker count put back is the one recorded first. Try breaking it,
+# then run
+#   samaritan lint examples/lint/paired-actions/node-maintenance.yaml
+# - delete the "Uncordon the node" step and the plan's uncordon
+#                                     → flow/hold-release on the drain
+# - delete "Expire the silence" and the plan's expire → flow/cleanup
+# - write `--replicas=3` in "Resume the batch worker" → flow/restore-original
+#   (unless it is `${WORKER_REPLICAS}`, the value recorded first)
+name: Patch a node kernel
+version: 1.0.0
+description: Drain one node, patch and reboot it, then return it and its workloads to service
+author: ops@example.com
+category: maintenance
+
+environments:
+  - name: staging
+    description: Staging cluster
+    variables:
+      CLUSTER: web-staging
+      NODE: node-1
+  - name: production
+    description: Production cluster
+    variables:
+      CLUSTER: web-production
+      NODE: node-7
+
+steps:
+  - name: Silence the node's alerts
+    type: manual
+    instruction: The silence id stays in SILENCE_ID in this shell until the last step.
+    command: SILENCE_ID=$(amtool silence add instance=${NODE} -d 2h -c "kernel patch")
+  - name: Check the silence
+    type: manual
+    command: amtool silence query instance=${NODE}
+    expect:
+      contains: kernel patch
+
+  - name: Record the batch worker's replicas
+    type: manual
+    command: kubectl --context ${CLUSTER} -n batch get deployment/batch-worker -o jsonpath='{.spec.replicas}'
+    capture:
+      WORKER_REPLICAS:
+        line: last
+  - name: Pause the batch worker
+    type: manual
+    command: kubectl --context ${CLUSTER} -n batch scale deployment/batch-worker --replicas=0
+  - name: Check the worker is paused
+    type: manual
+    command: kubectl --context ${CLUSTER} -n batch get deployment/batch-worker
+    expect:
+      contains: 0/0
+
+  - name: Drain the node
+    type: manual
+    command: kubectl --context ${CLUSTER} drain ${NODE} --ignore-daemonsets --delete-emptydir-data
+    rollback:
+      - command: kubectl --context ${CLUSTER} uncordon ${NODE}
+  - name: Check the node is out of service
+    type: manual
+    command: kubectl --context ${CLUSTER} get node ${NODE}
+    expect:
+      contains: SchedulingDisabled
+
+  - name: Patch and reboot
+    type: manual
+    instruction: Install the kernel update on the node and reboot it from the node's console.
+    confirm: The node came back with the new kernel
+
+  - name: Uncordon the node
+    type: manual
+    command: kubectl --context ${CLUSTER} uncordon ${NODE}
+  - name: Check the node is schedulable
+    type: manual
+    command: kubectl --context ${CLUSTER} get node ${NODE}
+    expect:
+      contains: Ready
+
+  - name: Resume the batch worker
+    type: manual
+    command: kubectl --context ${CLUSTER} -n batch scale deployment/batch-worker --replicas=${WORKER_REPLICAS}
+  - name: Wait for the worker
+    type: manual
+    command: kubectl --context ${CLUSTER} -n batch rollout status deployment/batch-worker --timeout=5m
+    expect:
+      contains: successfully rolled out
+
+  - name: Expire the silence
+    type: manual
+    command: amtool silence expire "$SILENCE_ID"
+  - name: Check the silence is gone
+    type: manual
+    command: amtool silence query instance=${NODE}
+    expect:
+      not_contains: kernel patch
+
+rollback:
+  steps:
+    - name: Return the node
+      command: kubectl --context ${CLUSTER} uncordon ${NODE}
+    - name: Resume the batch worker
+      command: kubectl --context ${CLUSTER} -n batch scale deployment/batch-worker --replicas=${WORKER_REPLICAS}
+    - name: Expire the silence
+      command: amtool silence expire "$SILENCE_ID"

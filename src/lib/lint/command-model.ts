@@ -34,6 +34,10 @@ export interface NormalizedCommand {
   line: number;
   /** Operator before this command (`&&`, `||`, `|`, `;`, …; '' at the start). */
   prefix: string;
+  /** Ended by `&`. */
+  background: boolean;
+  /** The variable a `NAME=$( … )` around it assigns its output to. */
+  assignedTo?: string;
 }
 
 /** Wrappers and the options of theirs that take a value. */
@@ -202,6 +206,8 @@ export function normalizeCommand(
     context: cmd.context,
     line: cmd.line,
     prefix: cmd.prefix,
+    background: cmd.background === true,
+    ...(cmd.assignedTo ? { assignedTo: cmd.assignedTo } : {}),
   };
 }
 

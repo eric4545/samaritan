@@ -46,6 +46,8 @@ export const AWS: ToolProfile = {
       '--summarize',
       '--force',
       '--delete',
+      '--with-decryption',
+      '--no-with-decryption',
     ],
   },
   mutating: [
@@ -61,4 +63,71 @@ export const AWS: ToolProfile = {
   ],
   resourceOperands: { matches: '^s3://' },
   output: { options: ['--output'] },
+  reads: ['* describe-*|get-*|list-*|head-*|wait', 's3 ls'],
+  resources: [
+    {
+      // `aws <service> …`: the service is the kind, every identifier option
+      // a name (`create-secret --name x` and `describe-secret --secret-id x`
+      // both name `x`), and `s3://…` operands.
+      kindAt: 0,
+      kindPrefix: 'aws:',
+      nameOptions: [
+        '--name',
+        '--bucket',
+        '--key',
+        '--function-name',
+        '--service',
+        '--services',
+      ],
+      nameOptionsMatch: '^--[a-z-]*-(names?|ids?|identifiers?|arns?|urls?)$',
+      nameMatches: '^s3://',
+    },
+  ],
+  scopeOptions: [['--region'], ['--profile'], ['--cluster']],
+  pairs: [
+    {
+      family: 'cleanup',
+      open: 'ec2 authorize-security-group-ingress',
+      close: 'ec2 revoke-security-group-ingress',
+    },
+    {
+      family: 'cleanup',
+      open: 'ec2 authorize-security-group-egress',
+      close: 'ec2 revoke-security-group-egress',
+    },
+    {
+      family: 'cleanup',
+      open: 'iam create-access-key',
+      close: 'iam delete-access-key',
+    },
+    {
+      family: 'hold',
+      open: 'autoscaling suspend-processes',
+      close: 'autoscaling resume-processes',
+    },
+    {
+      family: 'hold',
+      open: 'autoscaling enter-standby',
+      close: 'autoscaling exit-standby',
+    },
+    {
+      family: 'hold',
+      open: 'elbv2 deregister-targets',
+      close: 'elbv2 register-targets',
+    },
+  ],
+  settings: [
+    {
+      verb: 'autoscaling update-auto-scaling-group',
+      options: ['--desired-capacity', '--min-size', '--max-size'],
+    },
+    { verb: 'ecs update-service', options: ['--desired-count'] },
+  ],
+  secretReads: [
+    'secretsmanager get-secret-value',
+    {
+      verb: 'ssm get-parameter|get-parameters|get-parameters-by-path',
+      option: '--with-decryption',
+    },
+  ],
 };

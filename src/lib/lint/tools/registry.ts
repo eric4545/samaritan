@@ -1,7 +1,21 @@
 import type { NormalizedCommand } from '../command-model';
+import { type ResourceKey, resourceKeyOf } from '../resource-key';
 import { BUILTIN_PROFILES } from './index';
-import { anyVerbMatches } from './match';
-import type { BinarySpec, ToolProfile } from './types';
+import { anyVerbMatches, verbMatches } from './match';
+import type { ActionPair, BinarySpec, ToolProfile } from './types';
+
+/** A pair as it applies to one command: who may close it. */
+export interface OpenedPair {
+  pair: ActionPair;
+  /** Programs whose invocations can close it. */
+  closeBinaries: string[];
+}
+
+/** A value an invocation sets: `--replicas` → `0`, `web` → `nginx:1.27`. */
+export interface SettingValue {
+  setting: string;
+  value: string;
+}
 
 const unique = <T>(list: T[]): T[] => [...new Set(list)];
 
@@ -31,6 +45,16 @@ function mergeSpec(a?: BinarySpec, b?: BinarySpec): BinarySpec | undefined {
   };
 }
 
+/** A pair's closers default to the programs of the profile that declared it. */
+function withCloseBinaries(
+  pairs: ActionPair[] | undefined,
+  binaries: string[],
+): ActionPair[] {
+  return (pairs ?? []).map((p) =>
+    p.closeBinaries ? p : { ...p, closeBinaries: binaries },
+  );
+}
+
 /** Two profiles for one program: lists add up, the later spec settings win. */
 function mergeProfiles(a: ToolProfile, b: ToolProfile): ToolProfile {
   return {
@@ -47,6 +71,19 @@ function mergeProfiles(a: ToolProfile, b: ToolProfile): ToolProfile {
       ...(b.resourceOptions ?? []),
     ]),
     resourceOperands: b.resourceOperands ?? a.resourceOperands,
+    reads: [...(a.reads ?? []), ...(b.reads ?? [])],
+    readBackExempt: [...(a.readBackExempt ?? []), ...(b.readBackExempt ?? [])],
+    // First match wins: the later profile's (a team's) entries come first.
+    resources: [...(b.resources ?? []), ...(a.resources ?? [])],
+    scopeOptions: [...(a.scopeOptions ?? []), ...(b.scopeOptions ?? [])],
+    kindAliases: { ...(a.kindAliases ?? {}), ...(b.kindAliases ?? {}) },
+    secretReads: [...(a.secretReads ?? []), ...(b.secretReads ?? [])],
+    hidesInput: [...(a.hidesInput ?? []), ...(b.hidesInput ?? [])],
+    pairs: [
+      ...withCloseBinaries(a.pairs, a.binaries),
+      ...withCloseBinaries(b.pairs, b.binaries),
+    ],
+    settings: [...(a.settings ?? []), ...(b.settings ?? [])],
     output:
       a.output || b.output
         ? {
@@ -112,6 +149,87 @@ export class ToolRegistry {
       anyVerbMatches(profile?.mutating, cmd) &&
       !anyVerbMatches(profile?.dryRun, cmd)
     );
+  }
+
+  /** An invocation that only reads state (`kubectl get`, `aws … describe-*`). */
+  isRead(cmd: NormalizedCommand): boolean {
+    return anyVerbMatches(this.profile(cmd.executable)?.reads, cmd);
+  }
+
+  /** A state change whose result a later read should show (`flow/read-back`). */
+  needsReadBack(cmd: NormalizedCommand): boolean {
+    return (
+      this.isMutating(cmd) &&
+      !anyVerbMatches(this.profile(cmd.executable)?.readBackExempt, cmd)
+    );
+  }
+
+  /** What the command acts on, as its text says; undefined when unknown. */
+  resourceKey(cmd: NormalizedCommand): ResourceKey | undefined {
+    return resourceKeyOf(cmd, this.profile(cmd.executable));
+  }
+
+  /** An invocation that prints a secret's value. */
+  isSecretRead(cmd: NormalizedCommand): boolean {
+    return anyVerbMatches(this.profile(cmd.executable)?.secretReads, cmd);
+  }
+
+  /** Consumes its input without printing it (`sha256sum`, `grep -q`). */
+  hidesInput(cmd: NormalizedCommand): boolean {
+    return anyVerbMatches(this.profile(cmd.executable)?.hidesInput, cmd);
+  }
+
+  /**
+   * The set-up / undo pairs `cmd` opens; none when a matching pair is marked
+   * `keep` (left in place on purpose).
+   */
+  pairsOpenedBy(cmd: NormalizedCommand): OpenedPair[] {
+    const profile = this.profile(cmd.executable);
+    const matching = (profile?.pairs ?? []).filter((p) =>
+      verbMatches(p.open, cmd),
+    );
+    if (matching.some((p) => p.keep)) return [];
+    return matching
+      .filter((p) => p.close !== undefined)
+      .map((pair) => ({
+        pair,
+        closeBinaries: pair.closeBinaries ?? profile?.binaries ?? [],
+      }));
+  }
+
+  /** Does `cmd` close `opened` (whatever resource it names)? */
+  closes(opened: OpenedPair, cmd: NormalizedCommand): boolean {
+    return (
+      opened.closeBinaries.includes(cmd.executable) &&
+      opened.pair.close !== undefined &&
+      verbMatches(opened.pair.close, cmd)
+    );
+  }
+
+  /** The values `cmd` sets that a later step may put back. */
+  settingsOf(cmd: NormalizedCommand): SettingValue[] {
+    const out: SettingValue[] = [];
+    for (const spec of this.profile(cmd.executable)?.settings ?? []) {
+      if (!verbMatches(spec.verb, cmd)) continue;
+      for (const option of cmd.options) {
+        if (option.value !== undefined && spec.options?.includes(option.name))
+          out.push({ setting: option.name, value: option.value });
+      }
+      if (spec.operandPattern !== undefined) {
+        const re = new RegExp(spec.operandPattern);
+        for (const word of cmd.operands) {
+          const m = re.exec(word);
+          if (m) out.push({ setting: m[1], value: m[2] ?? '' });
+        }
+      }
+    }
+    return out;
+  }
+
+  /** Both programs are described by the same (merged) profile. */
+  sameTool(a: NormalizedCommand, b: NormalizedCommand): boolean {
+    const profile = this.profile(a.executable);
+    return profile !== undefined && profile === this.profile(b.executable);
   }
 
   isBackup(cmd: NormalizedCommand): boolean {

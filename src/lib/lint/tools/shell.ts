@@ -20,10 +20,112 @@ export const FILE_AND_PROCESS: ToolProfile = {
   mutating: [''],
 };
 
+/** `mv`, `chmod`, …: the paths they change can be read back. */
+export const FILE_CHANGES: ToolProfile = {
+  id: 'file-changes',
+  binaries: ['mv', 'truncate'],
+  resources: [{ kind: 'path', nameAt: 0, nameRest: true }],
+};
+
+/** `chmod 600 f`, `chown app:app f`: the first operand is the mode/owner. */
+export const FILE_MODES: ToolProfile = {
+  id: 'file-modes',
+  binaries: ['chmod', 'chown'],
+  spec: { combineShort: true },
+  resources: [{ kind: 'path', nameAt: 1, nameRest: true }],
+};
+
 export const RM: ToolProfile = {
   id: 'rm',
-  binaries: ['rm'],
+  binaries: ['rm', 'rmdir'],
   spec: { combineShort: true },
+  // Removing a file needs no read-back; it is what closes a cleanup pair.
+  readBackExempt: [''],
+  resources: [{ kind: 'path', nameAt: 0, nameRest: true }],
+};
+
+/** `TMP=$(mktemp -d)`: a temporary path the run must remove. */
+export const MKTEMP: ToolProfile = {
+  id: 'mktemp',
+  binaries: ['mktemp'],
+  resources: [{ kind: 'path', fromAssignment: true }],
+  pairs: [
+    {
+      family: 'cleanup',
+      open: '',
+      close: '',
+      closeBinaries: ['rm', 'rmdir'],
+    },
+  ],
+};
+
+/** Programs that read the files they are given. */
+export const FILE_READS: ToolProfile = {
+  id: 'file-reads',
+  binaries: [
+    'ls',
+    'cat',
+    'head',
+    'tail',
+    'less',
+    'stat',
+    'file',
+    'diff',
+    'cmp',
+    'test',
+    '[',
+    'sha256sum',
+    'sha1sum',
+    'sha512sum',
+    'md5sum',
+    'shasum',
+  ],
+  reads: [''],
+  resources: [{ kind: 'path', nameAt: 0, nameRest: true }],
+};
+
+/** `head -n 5 file`: the count is not a path. */
+export const HEAD_TAIL: ToolProfile = {
+  id: 'head-tail',
+  binaries: ['head', 'tail'],
+  spec: { valueOptions: ['-n', '-c', '--lines', '--bytes'] },
+};
+
+/** `grep pattern file`: the pattern is the first operand unless `-e` gives it. */
+export const GREP: ToolProfile = {
+  id: 'grep',
+  binaries: ['grep', 'egrep', 'fgrep'],
+  spec: {
+    valueOptions: ['-e', '-f', '-m', '-A', '-B', '-C', '--regexp', '--file'],
+  },
+  reads: [''],
+  resources: [
+    { verb: { option: '-e' }, kind: 'path', nameAt: 0, nameRest: true },
+    { verb: { option: '--regexp' }, kind: 'path', nameAt: 0, nameRest: true },
+    { kind: 'path', nameAt: 1, nameRest: true },
+  ],
+  hidesInput: [
+    { option: '-q' },
+    { option: '--quiet' },
+    { option: '-c' },
+    { option: '--count' },
+  ],
+};
+
+/** Digests and counters: what is piped in is not printed. */
+export const DIGESTS: ToolProfile = {
+  id: 'digests',
+  binaries: [
+    'sha256sum',
+    'sha1sum',
+    'sha512sum',
+    'md5sum',
+    'shasum',
+    'b2sum',
+    'cksum',
+    'wc',
+  ],
+  hidesInput: [''],
 };
 
 export const CRONTAB: ToolProfile = {
@@ -32,6 +134,11 @@ export const CRONTAB: ToolProfile = {
   // `crontab -r`, or `crontab <file>` / `crontab -` (replace).
   mutating: [{ option: '-r' }, '*'],
   backup: [{ option: '-l', redirect: true }],
+  reads: [{ option: '-l' }],
+  // The table as a whole: `crontab -l` shows what `crontab my.cron` set.
+  resources: [{ kind: 'crontab' }],
+  // `crontab -r` stops every job until a table is installed again.
+  pairs: [{ family: 'hold', open: { option: '-r' }, close: '*' }],
 };
 
 export const SED: ToolProfile = {
@@ -39,6 +146,12 @@ export const SED: ToolProfile = {
   binaries: ['sed'],
   spec: { valueOptions: ['-e', '-f'], attachedValueOnly: ['-i'] },
   mutating: [{ option: '-i' }, { option: '--in-place' }],
+  resources: [
+    // The script is the first operand unless `-e` / `-f` gives it.
+    { verb: { option: '-e' }, kind: 'path', nameAt: 0, nameRest: true },
+    { verb: { option: '-f' }, kind: 'path', nameAt: 0, nameRest: true },
+    { kind: 'path', nameAt: 1, nameRest: true },
+  ],
 };
 
 export const SET: ToolProfile = {

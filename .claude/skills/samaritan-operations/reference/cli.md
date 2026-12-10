@@ -45,7 +45,26 @@ directory or example ships with this repo today.
   `var/colon-unresolved`, `cmd/*`, `analysis/unsupported`), between steps
   (`flow/*`: forward-var, unproduced-capture (per env, "may not execute"),
   capture-group-oob, session-undeclared, mutate-without-verify,
-  no-rollback-on-mutate, + opt-in ordering heuristics), expect vs command
+  no-rollback-on-mutate, + opt-in ordering heuristics and opt-in
+  `flow/read-back`: a change to a named resource must be read back (get /
+  describe / status / cat of the SAME kind + name, same `-n`/`--context`/
+  `--region`) later in its step or in the next one, per env; an `expect` on
+  the change alone does not count; unknown (variable on one side, no name,
+  `apply -f`) passes; `rm` exempt), opt-in `shell/secret-printed`
+  (`get-secret-value`, `ssm get-parameter --with-decryption`, `kubectl get
+  secret -o yaml|json|jsonpath` not piped into a digest / `grep -q` / `wc`,
+  not in `$( )`, not redirected), opt-in `flow/cleanup` and
+  `flow/hold-release` (errors under all: profile `pairs` — mktemp→rm,
+  `kubectl run` w/o `--rm`→delete, background `port-forward &`→kill, SG
+  authorize→revoke, iam access key, amtool silence add→expire;
+  cordon/drain→uncordon, rollout pause→resume, ASG suspend/standby, elbv2
+  deregister→register, systemctl stop/disable/mask, mysql read_only ON→OFF,
+  `crontab -r`; the close may be a later step or ANY rollback, same resource
+  when both name one, per env, `keep: true` exempts), opt-in
+  `flow/restore-original` (a restore — a rollback set, or a later set after
+  a 0/false/off one — of a written value with no earlier read of the same
+  resource saved to a file or as required evidence; a `capture:` counts only
+  when the restore uses `${NAME}`, an unused one is named), expect vs command
   (`expect/contains-vs-matches`, `json-shape`, `multiline-contains`),
   instruction prose (`instruction/vague-decision`: "consider pausing",
   "surface them", "as needed"/"as appropriate"/"if necessary" next to an
@@ -110,8 +129,16 @@ directory or example ships with this repo today.
 - Tool profiles (`src/lib/lint/tools/`): per-program data (option spec,
   `mutating` / `backup` / `deletes_data` verbs, `dry_run` (invocations that only
   preview, e.g. kubectl `--dry-run` built in), `resource_options`,
-  `output_options`). Teams add/extend with `lint.tools` (`binaries`,
-  `value_options`, `verb_depth`, …); verbs: words vs operands, `*` in a word,
+  `output_options`, and for read-back `reads`, `resources` (first matching
+  entry: `kind`, `kind_at`, `kind_prefix`, `name_at`, `name_rest`,
+  `name_options`, `name_options_match`, `name_matches`, `name_pattern`),
+  `scope_options`, `kind_aliases`, `read_back_exempt`, `secret_reads`,
+  `hides_input`, `pairs` (`family`, `open`, `close`, `close_binaries`,
+  `keep`), `settings` (`verb`, `options`, `operand_pattern`); verb objects
+  also take `background` and `without_option`, resources
+  `from_assignment`). Teams add/extend with `lint.tools` (`binaries`,
+  `value_options`, `verb_depth`, …; name and scope options take a value
+  automatically); verbs: words vs operands, `*` in a word,
   `a|b`, lone `*` = a word, `''` = any; or `{verb, option, matches,
   any_operand, redirect}`. Same-program profiles merge (lists add). No JS
   plugins (configs never run code).
