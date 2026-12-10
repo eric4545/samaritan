@@ -53,14 +53,21 @@ function mergeSpec(a?: BinarySpec, b?: BinarySpec): BinarySpec | undefined {
   };
 }
 
-/** A pair's closers default to the programs of the profile that declared it. */
-function withCloseBinaries(
-  pairs: ActionPair[] | undefined,
-  binaries: string[],
-): ActionPair[] {
-  return (pairs ?? []).map((p) =>
-    p.closeBinaries ? p : { ...p, closeBinaries: binaries },
-  );
+/**
+ * Defaults that depend on the declaring profile, filled in before profiles
+ * merge: a pair's closers are that profile's programs, an outcome's family is
+ * that profile's id.
+ */
+function withDefaults(profile: ToolProfile): ToolProfile {
+  return {
+    ...profile,
+    pairs: profile.pairs?.map((p) =>
+      p.closeBinaries ? p : { ...p, closeBinaries: profile.binaries },
+    ),
+    outcomes: profile.outcomes?.map((o) =>
+      o.family ? o : { ...o, family: profile.id },
+    ),
+  };
 }
 
 /** Two profiles for one program: lists add up, the later spec settings win. */
@@ -89,19 +96,13 @@ function mergeProfiles(a: ToolProfile, b: ToolProfile): ToolProfile {
     hidesInput: [...(a.hidesInput ?? []), ...(b.hidesInput ?? [])],
     showsContent: [...(a.showsContent ?? []), ...(b.showsContent ?? [])],
     // First match wins: the later profile's (a team's) entries come first.
-    outcomes: [
-      ...(b.outcomes ?? []).map((o) => ({ ...o, family: o.family ?? b.id })),
-      ...(a.outcomes ?? []).map((o) => ({ ...o, family: o.family ?? a.id })),
-    ],
+    outcomes: [...(b.outcomes ?? []), ...(a.outcomes ?? [])],
     knownOptions: [...(b.knownOptions ?? []), ...(a.knownOptions ?? [])],
     globalOptions: unique([
       ...(a.globalOptions ?? []),
       ...(b.globalOptions ?? []),
     ]),
-    pairs: [
-      ...withCloseBinaries(a.pairs, a.binaries),
-      ...withCloseBinaries(b.pairs, b.binaries),
-    ],
+    pairs: [...(a.pairs ?? []), ...(b.pairs ?? [])],
     settings: [...(a.settings ?? []), ...(b.settings ?? [])],
     output:
       a.output || b.output
@@ -130,15 +131,21 @@ const GENERIC_ID_OPTION =
  */
 export class ToolRegistry {
   private byBinary = new Map<string, ToolProfile>();
+  /** The ids of the profiles that describe each program. */
+  private idsByBinary = new Map<string, Set<string>>();
+  private keys = new WeakMap<NormalizedCommand, ResourceKey | undefined>();
 
   constructor(private readonly profiles: readonly ToolProfile[]) {
-    for (const profile of profiles) {
+    for (const declared of profiles) {
+      const profile = withDefaults(declared);
       for (const binary of profile.binaries) {
         const known = this.byBinary.get(binary);
         this.byBinary.set(
           binary,
           known ? mergeProfiles(known, profile) : profile,
         );
+        const ids = this.idsByBinary.get(binary) ?? new Set<string>();
+        this.idsByBinary.set(binary, ids.add(profile.id));
       }
     }
   }
@@ -185,7 +192,10 @@ export class ToolRegistry {
 
   /** What the command acts on, as its text says; undefined when unknown. */
   resourceKey(cmd: NormalizedCommand): ResourceKey | undefined {
-    return resourceKeyOf(cmd, this.profile(cmd.executable));
+    if (this.keys.has(cmd)) return this.keys.get(cmd);
+    const key = resourceKeyOf(cmd, this.profile(cmd.executable));
+    this.keys.set(cmd, key);
+    return key;
   }
 
   /** An invocation that prints a secret's value. */
@@ -198,9 +208,15 @@ export class ToolRegistry {
     return anyVerbMatches(this.profile(cmd.executable)?.hidesInput, cmd);
   }
 
-  /** Prints the content of the files it names (`cat`, `head`, `grep`). */
+  /**
+   * Prints the content of the files it names (`cat`, `head`, `grep`), unless
+   * this invocation hides it (`grep -q`, `grep -l`).
+   */
   showsContent(cmd: NormalizedCommand): boolean {
-    return anyVerbMatches(this.profile(cmd.executable)?.showsContent, cmd);
+    return (
+      anyVerbMatches(this.profile(cmd.executable)?.showsContent, cmd) &&
+      !this.hidesInput(cmd)
+    );
   }
 
   /**
@@ -208,16 +224,15 @@ export class ToolRegistry {
    * family; undefined when no `outcomes` entry matches.
    */
   outcomeOf(cmd: NormalizedCommand): Outcome | undefined {
-    const profile = this.profile(cmd.executable);
-    const outcomes = profile?.outcomes ?? [];
-    const familyOf = (o: { family?: string }) => o.family ?? profile?.id ?? '';
+    const outcomes = this.profile(cmd.executable)?.outcomes ?? [];
     const entry = outcomes.find((o) => verbMatches(o.verb, cmd));
     if (!entry) return undefined;
-    const family = familyOf(entry);
+    // `withDefaults` set every family.
+    const family = entry.family as string;
     const own = new Set(entry.tokens);
     const others = unique(
       outcomes
-        .filter((o) => familyOf(o) === family)
+        .filter((o) => o.family === family)
         .flatMap((o) => o.tokens)
         .filter((t) => !own.has(t)),
     );
@@ -249,7 +264,8 @@ export class ToolRegistry {
       .filter((p) => p.close !== undefined)
       .map((pair) => ({
         pair,
-        closeBinaries: pair.closeBinaries ?? profile?.binaries ?? [],
+        // `withDefaults` set every pair's closers.
+        closeBinaries: pair.closeBinaries ?? [],
       }));
   }
 
@@ -282,10 +298,11 @@ export class ToolRegistry {
     return out;
   }
 
-  /** Both programs are described by the same (merged) profile. */
+  /** Some profile describes both programs (`cat` and `ls`: file reads). */
   sameTool(a: NormalizedCommand, b: NormalizedCommand): boolean {
-    const profile = this.profile(a.executable);
-    return profile !== undefined && profile === this.profile(b.executable);
+    const ids = this.idsByBinary.get(a.executable);
+    const other = this.idsByBinary.get(b.executable);
+    return !!ids && !!other && [...ids].some((id) => other.has(id));
   }
 
   isBackup(cmd: NormalizedCommand): boolean {

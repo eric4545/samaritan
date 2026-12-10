@@ -2,8 +2,10 @@ import { describeCommand } from './classify';
 import type { NormalizedCommand } from './command-model';
 import { compareKeys, type ResourceKey } from './resource-key';
 import {
+  envsOf,
   expectChecks,
   type OperationRule,
+  outputCommand,
   type RuleHit,
   type StepInfo,
   stepAt,
@@ -73,12 +75,6 @@ const containsVsMatches: OperationRule = {
     return hits;
   },
 };
-
-/** The command whose output the step's `expect` sees (last top-level one). */
-function outputCommand(info: StepInfo): NormalizedCommand | undefined {
-  const top = info.commands.filter((c) => c.context !== 'substitution');
-  return top[top.length - 1];
-}
 
 const TEXT_FIELDS = [...LITERAL_FIELDS, ...REGEX_FIELDS, 'equals'];
 
@@ -160,14 +156,7 @@ const multilineContains: OperationRule = {
 };
 
 /** Checks that pass when the text IS there (not `not_contains`, …). */
-const POSITIVE_FIELDS = [
-  'contains',
-  'any_line_contains',
-  'equals',
-  'matches',
-  'all_lines_match',
-  'any_line_matches',
-];
+const POSITIVE_FIELDS = TEXT_FIELDS.filter((f) => !/^not?_/.test(f));
 
 /** `token` as a whole word of `text` (`_` is part of a word). */
 function hasWord(text: string, token: string): boolean {
@@ -199,8 +188,7 @@ const verbToken: OperationRule = {
   description:
     "An `expect` waiting for the status of another kind of change than the one the run made: after `aws cloudformation update-stack`, a check for `CREATE_COMPLETE` never passes (the stack ends in `UPDATE_COMPLETE`). The change is the nearest earlier one (or the step's own) of the same tool on the same resource; the statuses each change leads to are tool-profile data (`outcomes`: built in for CloudFormation stacks, RDS, ElastiCache and ECS services; more with `lint.tools`). A command with no known outcome is not checked. Negative checks (`not_contains`, …) are not read.",
   check(ctx) {
-    const envs: (string | undefined)[] =
-      ctx.environments.length > 0 ? ctx.environments : [undefined];
+    const envs = envsOf(ctx);
     const hits: RuleHit[] = [];
     for (const env of envs) {
       for (const steps of sequencesIn(ctx, env)) {
@@ -220,19 +208,20 @@ const verbToken: OperationRule = {
           if (info.step.expect === undefined) continue;
           // The latest change this step's own commands can show: the same
           // tool, a resource that is not another one.
-          const change = [...changes].reverse().find((c) =>
+          const shows = (c: Change) =>
             info.commands.some((read) => {
-              if (read !== c.cmd && !ctx.tools.sameTool(read, c.cmd)) {
-                return false;
-              }
+              if (!ctx.tools.sameTool(read, c.cmd)) return false;
               const readKey = ctx.tools.resourceKey(read);
               return (
                 !c.key ||
                 !readKey ||
                 compareKeys(c.key, readKey) !== 'different'
               );
-            }),
-          );
+            });
+          let change: Change | undefined;
+          for (let k = changes.length - 1; k >= 0 && !change; k--) {
+            if (shows(changes[k])) change = changes[k];
+          }
           if (!change) continue;
           for (const check of expectChecks(info.step.expect)) {
             for (const field of POSITIVE_FIELDS) {

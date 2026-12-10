@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import Ajv from 'ajv';
 import yaml from 'js-yaml';
-import { compilePattern } from './command-model';
+import { patternError } from './command-model';
 import type {
   ActionPair,
   ResourceRule,
@@ -102,7 +102,8 @@ export function defaultLintConfig(): LintConfig {
   };
 }
 
-const STRING_LIST = {
+/** A list of non-empty strings (also used by rule option schemas). */
+export const STRING_LIST = {
   type: 'array',
   items: { type: 'string', minLength: 1 },
 } as const;
@@ -306,7 +307,8 @@ const LINT_SCHEMA = {
   },
 } as const;
 
-const validateLintSection = new Ajv({ allErrors: true }).compile(LINT_SCHEMA);
+const ajv = new Ajv({ allErrors: true });
+const validateLintSection = ajv.compile(LINT_SCHEMA);
 
 /** `lint.tools` entries as written in YAML. */
 interface RawVerb {
@@ -391,8 +393,11 @@ const SEVERITY_OF: Record<string, RuleSetting> = {
   '2': 'error',
 };
 
-const ajv = new Ajv({ allErrors: true });
-const optionValidators = new Map<string, ReturnType<typeof ajv.compile>>();
+/** Each rule's options schema, compiled once. */
+const optionValidators = new WeakMap<
+  RuleOptionsSpec,
+  ReturnType<typeof ajv.compile>
+>();
 
 /** ajv errors as `lint.rules.<id>…: message`. */
 function describeAjvErrors(
@@ -447,10 +452,10 @@ function normalizeRules(
       }
       continue;
     }
-    let validate = optionValidators.get(id);
+    let validate = optionValidators.get(spec);
     if (!validate) {
       validate = ajv.compile(spec.schema);
-      optionValidators.set(id, validate);
+      optionValidators.set(spec, validate);
     }
     if (!validate(options)) {
       const problems = describeAjvErrors(validate.errors ?? [], [
@@ -673,13 +678,10 @@ function checkSection(
       throw new LintConfigError(`${label}: lint.rules: unknown rule '${id}'`);
     }
   }
-  for (const entry of [...(raw.banned ?? []), ...(raw.required ?? [])]) {
-    try {
-      compilePattern(entry.pattern);
-    } catch (error) {
-      throw new LintConfigError(`${label}: ${(error as Error).message}`);
-    }
-  }
+  const badPattern = patternError(
+    [...(raw.banned ?? []), ...(raw.required ?? [])].map((e) => e.pattern),
+  );
+  if (badPattern) throw new LintConfigError(`${label}: ${badPattern}`);
   if (raw.rules === undefined) return raw as LintSection;
   return { ...raw, ...normalizeRules(raw.rules, label, registry) };
 }

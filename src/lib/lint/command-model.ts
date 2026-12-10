@@ -247,6 +247,18 @@ export function compilePattern(
   return normalizeCommand(parsed.commands[0], specOf);
 }
 
+/** Why the first of `patterns` that does not parse fails; undefined if all do. */
+export function patternError(patterns: readonly string[]): string | undefined {
+  for (const pattern of patterns) {
+    try {
+      compilePattern(pattern);
+    } catch (error) {
+      return (error as Error).message;
+    }
+  }
+  return undefined;
+}
+
 const tokenMatches = (want: string, have: string | undefined): boolean =>
   want === '*' ? have !== undefined : want === have;
 

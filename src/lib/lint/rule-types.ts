@@ -83,6 +83,37 @@ export function sessionOf(info: StepInfo): string | undefined {
   return info.step.session ?? info.inheritedSession;
 }
 
+/** The environments a per-environment check walks (`[undefined]`: none declared). */
+export function envsOf(ctx: {
+  environments: string[];
+}): (string | undefined)[] {
+  return ctx.environments.length > 0 ? ctx.environments : [undefined];
+}
+
+/** The step's commands outside `$( … )`: what it prints. */
+export const topLevel = (info: StepInfo): NormalizedCommand[] =>
+  info.commands.filter((c) => c.context !== 'substitution');
+
+/** The command whose output the step's `expect` sees (last top-level one). */
+export function outputCommand(info: StepInfo): NormalizedCommand | undefined {
+  const top = topLevel(info);
+  return top[top.length - 1];
+}
+
+/** Step fields that look at what the step printed. */
+export const OUTPUT_CHECKS = {
+  expect: (s: AnyStep) => s.expect !== undefined,
+  confirm: (s: AnyStep) => s.confirm !== undefined,
+  capture: (s: AnyStep) => (s as Step).capture !== undefined,
+  evidence: (s: AnyStep) => !!s.evidence?.required,
+} as const;
+
+/** `check` holds on the step, or on a variant's base step. */
+export const stepOrBase = (
+  info: Pick<StepInfo, 'step' | 'base'>,
+  check: (s: AnyStep) => boolean,
+): boolean => check(info.step) || (!!info.base && check(info.base.step));
+
 /**
  * The value of `field` for this step in `env`: a base step's field does not
  * apply in an environment whose variant sets the same field.

@@ -66,7 +66,6 @@ const AWS_KNOWN_OPTIONS = [
       '--filters',
       '--instance-ids',
       '--dry-run',
-      '--no-dry-run',
       '--max-results',
       '--next-token',
       ...PAGINATION,
@@ -82,7 +81,7 @@ const AWS_KNOWN_OPTIONS = [
   },
   {
     verb: 'ssm get-parameter',
-    options: ['--name', '--with-decryption', '--no-with-decryption'],
+    options: ['--name', '--with-decryption'],
   },
   { verb: 'secretsmanager describe-secret', options: ['--secret-id'] },
   {

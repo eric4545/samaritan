@@ -30,7 +30,13 @@ commands about one resource `isRead`, `needsReadBack`, `resourceKey`,
 `sameTool`, `isSecretRead`, `hidesInput`, `showsContent`, `outcomeOf`,
 `knownOptionsOf`, `pairsOpenedBy` / `closes`
 (set-up / undo pairs; a matching `keep` pair returns none), `settingsOf`
-(values a restore puts back). `resourceIds` (loose, used by the
+(values a restore puts back). `sameTool` = some declared profile lists
+both programs (compared by profile id, so a profile that adds to `cat`
+does not split it from `ls`); `showsContent` is already false when
+`hidesInput` matches (`grep -q`, `grep -l`). Defaults that depend on the
+declaring profile (`pairs[].closeBinaries`, `outcomes[].family`) are
+filled in by `withDefaults` before profiles merge; `resourceKey` is
+memoized per command. `resourceIds` (loose, used by the
 ordering heuristics) and `resourceKey` (kind + names + scope, used by
 `flow/read-back`) are separate on purpose: changing `resourceIds` moves the
 output of existing rules. To teach lint a tool,

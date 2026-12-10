@@ -14,22 +14,29 @@ import {
   matchesPattern,
   type NormalizedCommand,
   parseCommands,
+  patternError,
 } from './command-model';
+import { STRING_LIST } from './config';
 import { compareKeys, describeKey, type ResourceKey } from './resource-key';
 import {
   type AnyStep,
   commandHit,
+  envsOf,
   expectChecks,
   expectStrings,
   fieldIn,
   type OperationRule,
   type OperationRuleContext,
+  OUTPUT_CHECKS,
+  outputCommand,
   type RuleHit,
   runsIn,
   type StepInfo,
   sessionOf,
   stepAt,
+  stepOrBase,
   templateRefs,
+  topLevel,
 } from './rule-types';
 import { awsOperation } from './tools/aws';
 import type { OpenedPair } from './tools/registry';
@@ -322,17 +329,8 @@ const mutateWithoutVerify: OperationRule = {
  * Something looks at what the step printed: `expect`, `confirm`, `capture`
  * or required evidence (a variant's base step's count too).
  */
-function checksOutput(info: StepInfo): boolean {
-  const has = (s: AnyStep) =>
-    s.expect !== undefined ||
-    s.confirm !== undefined ||
-    (s as Step).capture !== undefined ||
-    !!s.evidence?.required;
-  return has(info.step) || (info.base !== undefined && has(info.base.step));
-}
-
-const topLevel = (info: StepInfo): NormalizedCommand[] =>
-  info.commands.filter((c) => c.context !== 'substitution');
+const checksOutput = (info: StepInfo): boolean =>
+  Object.values(OUTPUT_CHECKS).some((check) => stepOrBase(info, check));
 
 const readWithoutVerify: OperationRule = {
   kind: 'operation',
@@ -367,12 +365,14 @@ const readWithoutVerify: OperationRule = {
   },
 };
 
-/** Variables a step sees from itself and the steps around it (`foreach` items). */
+/**
+ * Variables a step sees from itself and the steps around it (`foreach`
+ * items). A variant already carries its base step's.
+ */
 function stepVariables(info: StepInfo): Record<string, unknown> {
   const chain = [
     ...info.ancestors,
     ...(info.owner ? [info.owner] : []),
-    ...(info.base ? [info.base.step] : []),
     info.step,
   ];
   return Object.assign(
@@ -388,7 +388,7 @@ function commandIdentity(
 ): string {
   const sub = (word: string) =>
     word.replace(/\$\{(\w+)\}/g, (whole, name: string) =>
-      name in vars ? String(vars[name]) : whole,
+      Object.hasOwn(vars, name) ? String(vars[name]) : whole,
     );
   return JSON.stringify([
     cmd.executable,
@@ -419,34 +419,37 @@ const duplicateCommand: OperationRule = {
         type: 'object',
         additionalProperties: false,
         properties: {
-          allow: {
-            type: 'array',
-            items: { type: 'string', minLength: 1 },
-          },
+          allow: STRING_LIST,
         },
       },
     },
     description:
       '`{ allow: [<pattern>, …] }`: commands that may repeat, as `cmd/banned`-style patterns (`aws sts get-caller-identity`).',
-    check(options) {
-      for (const pattern of (options[0] as { allow?: string[] })?.allow ?? []) {
-        try {
-          compilePattern(pattern);
-        } catch (error) {
-          return (error as Error).message;
-        }
-      }
-      return undefined;
-    },
+    check: (options) =>
+      patternError(
+        (options[0] as { allow?: string[] } | undefined)?.allow ?? [],
+      ),
   },
   check(ctx) {
     const allow = (
       (ctx.options[0] as { allow?: string[] } | undefined)?.allow ?? []
     ).map((p) => compilePattern(p, ctx.tools.specOf));
-    const envs: (string | undefined)[] =
-      ctx.environments.length > 0 ? ctx.environments : [undefined];
+    // A step's commands keep their identity in every environment.
+    const identities = new Map<NormalizedCommand, string>();
+    const identityOf = (info: StepInfo, cmd: NormalizedCommand) => {
+      let identity = identities.get(cmd);
+      if (identity === undefined) {
+        identity =
+          commandIdentity(cmd, stepVariables(info)) +
+          (cmd === outputCommand(info)
+            ? JSON.stringify(info.step.expect ?? null)
+            : '');
+        identities.set(cmd, identity);
+      }
+      return identity;
+    };
     const found = new Map<NormalizedCommand, RuleHit>();
-    for (const env of envs) {
+    for (const env of envsOf(ctx)) {
       for (const steps of sequencesIn(ctx, env, true)) {
         /** What ran since the last possible change, by identity. */
         let seen = new Map<string, StepInfo>();
@@ -455,13 +458,8 @@ const duplicateCommand: OperationRule = {
             if (!groupsOnly(info)) seen = new Map();
             continue;
           }
-          const vars = stepVariables(info);
-          const top = topLevel(info);
-          const output = top[top.length - 1];
-          for (const cmd of top) {
-            const identity =
-              commandIdentity(cmd, vars) +
-              (cmd === output ? JSON.stringify(info.step.expect ?? null) : '');
+          for (const cmd of topLevel(info)) {
+            const identity = identityOf(info, cmd);
             const earlier = seen.get(identity);
             if (
               earlier &&
@@ -551,7 +549,9 @@ export function sequencesIn(
   const byOwner = new Map<Step | undefined, StepInfo[]>();
   for (const info of ctx.all) {
     if (!info.rollback || info.base) continue;
-    byOwner.set(info.owner, [...(byOwner.get(info.owner) ?? []), info]);
+    const list = byOwner.get(info.owner);
+    if (list) list.push(info);
+    else byOwner.set(info.owner, [info]);
   }
   const variantOf = variantsIn(ctx, env, true);
   return [
@@ -600,8 +600,7 @@ const readBack: OperationRule = {
   description:
     "A change to a named resource (`kubectl create deployment web`, `aws secretsmanager create-secret --name x`, `systemctl restart nginx`, `sed -i … app.conf`) that no later command in the same step or the next one reads back (`kubectl get deployment web`, `describe-secret --secret-id x`, `systemctl is-active nginx`, `cat app.conf`). An `expect` on the change itself does not count: it checks what the command printed, not the resource. Checked per environment. Rollback entries are checked inside their own list (a step's `rollback:`, or `rollback.steps`): the read must be in that entry or the next. Commands whose resource the text does not name (`kubectl apply -f`) are left to `flow/mutate-without-verify`.",
   check(ctx) {
-    const envs: (string | undefined)[] =
-      ctx.environments.length > 0 ? ctx.environments : [undefined];
+    const envs = envsOf(ctx);
     /** Per changing command: the environments it runs in, and those not read back. */
     const seen = new Map<
       NormalizedCommand,
@@ -697,8 +696,7 @@ function pairRule(
     kind: 'operation',
     ...meta,
     check(ctx) {
-      const envs: (string | undefined)[] =
-        ctx.environments.length > 0 ? ctx.environments : [undefined];
+      const envs = envsOf(ctx);
       const seen = new Map<
         NormalizedCommand,
         {
@@ -825,8 +823,7 @@ const restoreOriginal: OperationRule = {
   description:
     'A value put back by hand: `kubectl scale --replicas=0` … `--replicas=3`, `set image web=…:1.26` in a rollback, `update-auto-scaling-group --desired-capacity 4`, when nothing recorded the value before it was changed. Record it first with a read of the same resource: `capture:` it and put back `${NAME}` (a capture the restore does not use is named in the message), save it to a file (`> before.yaml`), or keep it as required evidence. A later set counts as a restore when it is in a rollback, or when the first set turned the thing off (`0`, `false`); scaling 3 → 5 → 10 is a rollout, not a restore.',
   check(ctx) {
-    const envs: (string | undefined)[] =
-      ctx.environments.length > 0 ? ctx.environments : [undefined];
+    const envs = envsOf(ctx);
     const seen = new Map<
       NormalizedCommand,
       { info: StepInfo; message: string; missed: string[] }

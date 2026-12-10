@@ -13,13 +13,17 @@ import {
   matchesPattern,
   type NormalizedCommand,
   normalizeCommand,
+  patternError,
 } from './command-model';
+import { STRING_LIST } from './config';
 import {
   type CommandRule,
   type CommandRuleContext,
   commandHit,
+  OUTPUT_CHECKS,
   type RuleHit,
   stepAt,
+  stepOrBase,
 } from './rule-types';
 import { parseShell } from './shell-lexer';
 import { AWS_CREATE_ALLOWLIST, awsOperation } from './tools/aws';
@@ -215,11 +219,6 @@ interface SecretPathOptions {
   default_paths?: boolean;
 }
 
-const GLOB_LIST = {
-  type: 'array',
-  items: { type: 'string', minLength: 1 },
-} as const;
-
 /** The first file `cmd` prints that matches a secret path pattern. */
 function secretFilePrinted(
   cmd: NormalizedCommand,
@@ -233,14 +232,14 @@ function secretFilePrinted(
     // `cat < creds.env`
     ...cmd.redirects.filter((r) => /^\d*<$/.test(r.op)).map((r) => r.target),
   ];
+  if (files.length === 0) return undefined;
   const patterns = [
     ...(options.default_paths === false ? [] : DEFAULT_SECRET_PATHS),
     ...(options.paths ?? []),
   ];
+  const ignored = options.ignore_paths ?? [];
   for (const file of files) {
-    if ((options.ignore_paths ?? []).some((g) => globMatches(g, file))) {
-      continue;
-    }
+    if (ignored.some((g) => globMatches(g, file))) continue;
     const pattern = patterns.find((g) => globMatches(g, file));
     if (pattern) return { file, pattern };
   }
@@ -264,8 +263,8 @@ const secretPrinted: CommandRule = {
         type: 'object',
         additionalProperties: false,
         properties: {
-          paths: GLOB_LIST,
-          ignore_paths: GLOB_LIST,
+          paths: STRING_LIST,
+          ignore_paths: STRING_LIST,
           default_paths: { type: 'boolean' },
         },
       },
@@ -276,10 +275,11 @@ const secretPrinted: CommandRule = {
     const options = (ctx.options[0] ?? {}) as SecretPathOptions;
     const hits: RuleHit[] = [];
     ctx.commands.forEach((cmd, k) => {
-      const file = ctx.tools.isSecretRead(cmd)
+      const secretRead = ctx.tools.isSecretRead(cmd);
+      const file = secretRead
         ? undefined
         : secretFilePrinted(cmd, ctx.tools, options);
-      if (!ctx.tools.isSecretRead(cmd) && !file) return;
+      if (!secretRead && !file) return;
       // `X=$(…)` keeps the value in a variable.
       if (cmd.context === 'substitution') return;
       const pipeline = [cmd];
@@ -287,8 +287,10 @@ const secretPrinted: CommandRule = {
         if (next.prefix !== '|' || next.context !== cmd.context) break;
         pipeline.push(next);
       }
+      // Stage 0 hiding its own input (`grep -q`) is in `showsContent`.
       const hidden = pipeline.some(
-        (stage) => redirectsStdout(stage) || ctx.tools.hidesInput(stage),
+        (stage, i) =>
+          redirectsStdout(stage) || (i > 0 && ctx.tools.hidesInput(stage)),
       );
       if (hidden) return;
       hits.push(
@@ -958,14 +960,23 @@ const RESTRICTED_CLASSES: Record<
   'secret-read': (t, c) => t.isSecretRead(c),
 };
 
-/** Step fields a `step/restricted` entry's `unless` can name. */
-const RESTRICTED_UNLESS: Record<string, (step: Step) => boolean> = {
-  expect: (s) => s.expect !== undefined,
-  confirm: (s) => s.confirm !== undefined,
-  capture: (s) => s.capture !== undefined,
-  evidence: (s) => !!s.evidence?.required,
-  rollback: (s) => (s.rollback?.length ?? 0) > 0,
-};
+/**
+ * Step fields a `step/restricted` entry's `unless` can name, checked on the
+ * step or a variant's base step. A rollback entry is the rollback: it never
+ * needs one of its own.
+ */
+const RESTRICTED_UNLESS: Record<string, (ctx: CommandRuleContext) => boolean> =
+  {
+    ...Object.fromEntries(
+      Object.entries(OUTPUT_CHECKS).map(([field, check]) => [
+        field,
+        (ctx: CommandRuleContext) => stepOrBase(ctx, check),
+      ]),
+    ),
+    rollback: (ctx) =>
+      ctx.rollback ||
+      stepOrBase(ctx, (s) => ((s as Step).rollback?.length ?? 0) > 0),
+  };
 
 interface Restriction {
   command?: string;
@@ -973,6 +984,41 @@ interface Restriction {
   in?: 'forward' | 'rollback';
   unless?: string[];
   message?: string;
+}
+
+/** Each entry's `command` pattern, parsed once per tool registry. */
+const restrictionPatterns = new WeakMap<
+  ToolRegistry,
+  WeakMap<Restriction, NormalizedCommand>
+>();
+
+function restrictionPattern(
+  entry: Restriction,
+  tools: ToolRegistry,
+): NormalizedCommand | undefined {
+  if (entry.command === undefined) return undefined;
+  let byEntry = restrictionPatterns.get(tools);
+  if (!byEntry) {
+    byEntry = new WeakMap();
+    restrictionPatterns.set(tools, byEntry);
+  }
+  let pattern = byEntry.get(entry);
+  if (!pattern) {
+    pattern = compilePattern(entry.command, tools.specOf);
+    byEntry.set(entry, pattern);
+  }
+  return pattern;
+}
+
+/** `(\`kubectl delete\`, a mutating command) without expect / confirm`. */
+function restrictionReason(entry: Restriction): string {
+  const what = [
+    entry.command ? `\`${entry.command}\`` : '',
+    entry.class ? `a ${entry.class} command` : '',
+  ]
+    .filter(Boolean)
+    .join(', ');
+  return `(${what})${entry.unless ? ` without ${entry.unless.join(' / ')}` : ''}`;
 }
 
 const restricted: CommandRule = {
@@ -1005,37 +1051,22 @@ const restricted: CommandRule = {
     },
     description:
       'One entry per restriction: `command` (a pattern, as in `cmd/banned`) and/or `class` (`read`, `mutating`, `backup`, `deletes-data`, `secret-read`) pick the commands; `in` (`forward` or `rollback`) limits where; `unless` lists step fields that make it fine (`expect`, `confirm`, `capture`, `evidence` = required evidence, `rollback`: a step-level rollback, and rollback entries themselves); `message` is what the finding says.',
-    check(options) {
-      for (const entry of options as Restriction[]) {
-        if (entry.command === undefined) continue;
-        try {
-          compilePattern(entry.command);
-        } catch (error) {
-          return (error as Error).message;
-        }
-      }
-      return undefined;
-    },
+    check: (options) =>
+      patternError(
+        (options as Restriction[]).flatMap((e) =>
+          e.command === undefined ? [] : [e.command],
+        ),
+      ),
   },
   check(ctx) {
     const hits: RuleHit[] = [];
-    const steps = [ctx.step, ...(ctx.base ? [ctx.base.step] : [])] as Step[];
     for (const entry of ctx.options as Restriction[]) {
       if (entry.in === 'forward' && ctx.rollback) continue;
       if (entry.in === 'rollback' && !ctx.rollback) continue;
-      if (
-        entry.unless?.some(
-          (field) =>
-            // A rollback entry is the rollback: it never needs one of its own.
-            (field === 'rollback' && ctx.rollback) ||
-            steps.some((s) => RESTRICTED_UNLESS[field]?.(s)),
-        )
-      ) {
+      if (entry.unless?.some((field) => RESTRICTED_UNLESS[field]?.(ctx))) {
         continue;
       }
-      const pattern = entry.command
-        ? compilePattern(entry.command, ctx.tools.specOf)
-        : undefined;
+      const pattern = restrictionPattern(entry, ctx.tools);
       const isClass = entry.class ? RESTRICTED_CLASSES[entry.class] : undefined;
       const cmd = ctx.commands.find(
         (c) =>
@@ -1043,20 +1074,11 @@ const restricted: CommandRule = {
           (!isClass || isClass(ctx.tools, c)),
       );
       if (!cmd) continue;
-      const what = [
-        entry.command ? `\`${entry.command}\`` : '',
-        entry.class ? `a ${entry.class} command` : '',
-      ]
-        .filter(Boolean)
-        .join(', ');
-      const fix = entry.unless ? ` without ${entry.unless.join(' / ')}` : '';
       hits.push(
         commandHit(
           ctx,
           cmd,
-          entry.message
-            ? `\`${describeCommand(cmd, ctx.tools)}\`: ${entry.message}`
-            : `\`${describeCommand(cmd, ctx.tools)}\` is restricted (${what})${fix}`,
+          `\`${describeCommand(cmd, ctx.tools)}\`${entry.message ? `: ${entry.message}` : ` is restricted ${restrictionReason(entry)}`}`,
         ),
       );
     }

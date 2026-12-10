@@ -280,6 +280,7 @@ export function lintOperation(
     tools,
   };
   for (const rule of enabled) {
+    const settings = ruleOptions(rule, options.config);
     try {
       if (rule.kind === 'command') {
         for (const info of all) {
@@ -287,13 +288,13 @@ export function lintOperation(
           const ctx: CommandRuleContext = {
             ...info,
             config: options.config,
-            options: ruleOptions(rule, options.config),
+            options: settings,
             tools,
           };
           for (const hit of rule.check(ctx)) hits.push({ rule, hit });
         }
       } else {
-        const ctx = { ...opCtx, options: ruleOptions(rule, options.config) };
+        const ctx = { ...opCtx, options: settings };
         for (const hit of rule.check(ctx)) hits.push({ rule, hit });
       }
     } catch (error) {
