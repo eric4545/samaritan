@@ -287,6 +287,64 @@ steps:
       'built-in use must not trigger an undefined-variable warning',
     );
   });
+
+  it('does not warn "not defined" for a name a step captures', () => {
+    const file = writeOp(`name: Capture Use
+version: 1.0.0
+environments:
+  - name: staging
+    description: Staging
+    variables: {}
+steps:
+  - name: Read replicas
+    type: manual
+    command: kubectl get deployment web-server -o jsonpath='{.spec.replicas}'
+    capture:
+      OLD_REPLICAS:
+        line: last
+  - name: Restore replicas
+    type: manual
+    command: kubectl scale deployment web-server --replicas=\${OLD_REPLICAS}
+  - name: Nested
+    type: manual
+    sub_steps:
+      - name: Read image
+        type: manual
+        command: kubectl get deployment web-server -o name
+        capture:
+          OLD_IMAGE:
+            line: last
+  - name: Use image
+    type: manual
+    command: echo \${OLD_IMAGE}
+`);
+    const result = runCli(['validate', file]);
+    assert.strictEqual(result.status, 0, result.stderr);
+    assert.doesNotMatch(result.stdout, /OLD_REPLICAS.*not defined/);
+    assert.doesNotMatch(result.stdout, /OLD_IMAGE.*not defined/);
+  });
+
+  it('still warns for a name nothing defines or captures', () => {
+    const file = writeOp(`name: Missing Use
+version: 1.0.0
+environments:
+  - name: staging
+    description: Staging
+    variables: {}
+steps:
+  - name: Use it
+    type: manual
+    command: echo \${NOT_CAPTURED}
+    capture:
+      OTHER:
+        line: last
+`);
+    const result = runCli(['validate', file]);
+    assert.match(
+      result.stdout,
+      /Variable 'NOT_CAPTURED' used in steps but not defined in environment 'staging'/,
+    );
+  });
 });
 
 describe('validate step ID uniqueness', () => {

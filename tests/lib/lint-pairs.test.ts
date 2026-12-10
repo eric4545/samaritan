@@ -48,6 +48,39 @@ const hits = (rule: string, steps: StepSpec[], extra = {}, config = ON) =>
   lint(steps, extra, config).filter((f) => f.ruleId === rule);
 
 describe('flow/cleanup', () => {
+  it('a trap handler cleans up (after or before the mktemp)', () => {
+    for (const command of [
+      'WORK=$(mktemp -d)\ntrap \'rm -rf "$WORK"\' EXIT\ntar -xf app.tar -C "$WORK"',
+      'trap \'rm -f "$T"\' EXIT INT\nT=$(mktemp)\necho hi > "$T"',
+      'trap -- \'rm -f "$T"\' EXIT\nT=$(mktemp)',
+    ]) {
+      assert.deepStrictEqual(hits('flow/cleanup', [{ command }]), [], command);
+    }
+  });
+
+  it('a trap that resets or names no signal does not clean up', () => {
+    for (const trap of ['trap - EXIT', 'trap \'rm -rf "$WORK"\'']) {
+      assert.strictEqual(
+        hits('flow/cleanup', [{ command: `WORK=$(mktemp -d)\n${trap}` }])
+          .length,
+        1,
+        trap,
+      );
+    }
+  });
+
+  it('a trap handler that removes another path does not clean it up', () => {
+    assert.strictEqual(
+      hits('flow/cleanup', [
+        {
+          command:
+            "kubectl run debug --image=busybox\ntrap 'kubectl delete pod other' EXIT",
+        },
+      ]).length,
+      1,
+    );
+  });
+
   it('a temporary path with no rm', () => {
     const [hit] = hits('flow/cleanup', [
       { command: 'WORK=$(mktemp -d) && tar -xf app.tar -C "$WORK"' },

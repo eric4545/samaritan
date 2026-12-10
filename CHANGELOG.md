@@ -227,6 +227,19 @@ All notable changes to this project are documented here. This project follows
 
 ### Changed
 
+- **`flow/read-back` checks rollback entries.** A rollback entry that changes
+  a named resource (`kubectl rollout undo deployment/web-server`, `kubectl
+  scale … --replicas=3`, `helm rollback`) must be read back in that entry or
+  the next entry of the same rollback list (a step's `rollback:`, or
+  `rollback.steps`). A forward step or another step's rollback does not
+  count. Still opt-in.
+- **A bare `git log` no longer reads back a `git push`.** It reads `HEAD`,
+  not the pushed ref; `git log origin/main` and `git ls-remote origin` still
+  do. Tool profiles (and `lint.tools` `resources`) take `default_name`: the
+  name an invocation means when it names none.
+- **`flow/cleanup` and `flow/hold-release` read `trap` handlers.** `trap 'rm
+  -rf "$WORK"' EXIT` in the step that runs `WORK=$(mktemp -d)`, or later,
+  cleans it up. `trap - EXIT` and a trap with no signal do not.
 - **Approval steps fail closed.** `reject` on a `type: approval` step used
   to skip it and run the next step; a bare Enter or any other input skipped
   it too. Now `reject` stops the run (saved: `resume` asks for the approval
@@ -343,6 +356,9 @@ All notable changes to this project are documented here. This project follows
 
 ### Fixed
 
+- **`validate` warned that a captured variable was undefined.** A
+  `${NAME}` that a step's or sub-step's `capture:` sets printed `Variable 'NAME' used in steps but not defined in
+  environment '…'` once per environment. Captured names are now known.
 - **`when:` on a nested rollback sub-step was ignored** by the run and every
   manual: `generate manual --env staging` showed a production-only sub-step,
   and the multi-environment table showed it in the staging row. A top-level

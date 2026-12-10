@@ -28,7 +28,12 @@ import {
   lintOperationCommands,
 } from '../../lib/shell-lint';
 import { validateStepDeps } from '../../lib/step-deps';
-import { duplicateStepIds, formatDuplicateStepId } from '../../lib/step-walk';
+import {
+  capturedVariableNames,
+  duplicateStepIds,
+  formatDuplicateStepId,
+  walkOperationSteps,
+} from '../../lib/step-walk';
 import { resolveVariableChains } from '../../lib/variable-resolver';
 import type { Operation, Step } from '../../models/operation';
 import { parseOperation } from '../../operations/parser';
@@ -362,6 +367,9 @@ export class OperationValidator {
     const isBuiltin = (name: string): boolean =>
       ['DATE', 'TIME', 'USER', 'environment'].includes(name) ||
       (BUILTIN_VARIABLE_NAMES as readonly string[]).includes(name);
+    // A step's or sub-step's `capture:` defines its names at run time, so
+    // they need no environment definition.
+    const capturedNames = capturedVariableNames(walkOperationSteps(operation));
 
     // Collect variable references from steps. A step's own `variables:` are
     // defined for that step, so they are not reported as missing.
@@ -384,7 +392,7 @@ export class OperationValidator {
       for (const usedVar of usedVariables) {
         // Skip built-in variables (legacy names + run-time built-ins, which are
         // resolved late and never need an environment definition)
-        if (isBuiltin(usedVar)) continue;
+        if (isBuiltin(usedVar) || capturedNames.has(usedVar)) continue;
 
         if (!envVariables.has(usedVar)) {
           result.warnings.push(

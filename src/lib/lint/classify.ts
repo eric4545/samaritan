@@ -34,6 +34,22 @@ export function shellVarsIn(
 }
 
 /** Writes stdout to a file (`> out`, `>> out`, `1> out`, `&> out`). */
+/**
+ * `trap '<handler>' <signal>…` split into its handler text and signals;
+ * undefined for any other command, a reset (`trap - EXIT`) or a trap that
+ * names no signal. `trap --` is already dropped by the command model.
+ */
+export function trapParts(
+  cmd: NormalizedCommand,
+): { handler: string; signals: string[] } | undefined {
+  if (cmd.executable !== 'trap') return undefined;
+  const [handler, ...signals] = cmd.operands;
+  if (handler === undefined || handler === '-' || signals.length === 0) {
+    return undefined;
+  }
+  return { handler, signals };
+}
+
 export const redirectsStdout = (cmd: NormalizedCommand): boolean =>
   cmd.redirects.some((r) => /^(1?>>?|&>>?|>\|)$/.test(r.op));
 

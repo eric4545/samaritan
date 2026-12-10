@@ -6,8 +6,13 @@ import {
   isBackup,
   mentionsAny,
   redirectsStdout,
+  trapParts,
 } from './classify';
-import { hasOption, type NormalizedCommand } from './command-model';
+import {
+  hasOption,
+  type NormalizedCommand,
+  parseCommands,
+} from './command-model';
 import { compareKeys, describeKey, type ResourceKey } from './resource-key';
 import {
   type AnyStep,
@@ -311,26 +316,79 @@ const mutateWithoutVerify: OperationRule = {
 
 // ── read-back: a change is followed by a read of the same resource ─────────
 
+/** `variants.<env>` entries by the step (or rollback entry) they override. */
+function variantsIn(
+  ctx: OperationRuleContext,
+  env: string | undefined,
+  rollback: boolean,
+): Map<StepInfo, StepInfo> {
+  const variantOf = new Map<StepInfo, StepInfo>();
+  if (env === undefined) return variantOf;
+  for (const info of ctx.all) {
+    if (
+      info.base &&
+      info.rollback === rollback &&
+      info.onlyEnv === env &&
+      info.text
+    ) {
+      variantOf.set(info.base, info);
+    }
+  }
+  return variantOf;
+}
+
+/** `infos` that run in `env`, variants applied, those with a command. */
+function effectiveIn(
+  infos: StepInfo[],
+  env: string | undefined,
+  variantOf: Map<StepInfo, StepInfo>,
+): StepInfo[] {
+  return infos.flatMap((info) => {
+    if (env !== undefined && !runsIn(info, env)) return [];
+    const effective = variantOf.get(info) ?? info;
+    return effective.text ? [effective] : [];
+  });
+}
+
 /** The steps with a command that run in `env`, in run order, variants applied. */
 function commandStepsIn(
   ctx: OperationRuleContext,
   env: string | undefined,
 ): StepInfo[] {
-  const variantOf = new Map<StepInfo, StepInfo>();
-  if (env !== undefined) {
-    for (const info of ctx.all) {
-      if (info.base && !info.rollback && info.onlyEnv === env && info.text) {
-        variantOf.set(info.base, info);
-      }
-    }
+  return effectiveIn(ctx.forward, env, variantsIn(ctx, env, false));
+}
+
+/**
+ * Every list that runs as one walk in `env`, in run order, variants applied:
+ * the forward steps, then each rollback list (a step's `rollback:` entries
+ * with their sub-steps; the operation-level `rollback.steps`).
+ */
+function sequencesIn(
+  ctx: OperationRuleContext,
+  env: string | undefined,
+): StepInfo[][] {
+  const byOwner = new Map<Step | undefined, StepInfo[]>();
+  for (const info of ctx.all) {
+    if (!info.rollback || info.base) continue;
+    byOwner.set(info.owner, [...(byOwner.get(info.owner) ?? []), info]);
   }
-  const steps: StepInfo[] = [];
-  for (const info of ctx.forward) {
-    if (env !== undefined && !runsIn(info, env)) continue;
-    const effective = variantOf.get(info) ?? info;
-    if (effective.text) steps.push(effective);
+  const variantOf = variantsIn(ctx, env, true);
+  return [
+    commandStepsIn(ctx, env),
+    ...[...byOwner.values()].map((list) => effectiveIn(list, env, variantOf)),
+  ];
+}
+
+/** Each command of `steps` with its step and both positions. */
+function* commandsOf(steps: StepInfo[]): Generator<{
+  info: StepInfo;
+  k: number;
+  cmd: NormalizedCommand;
+  c: number;
+}> {
+  for (const [k, info] of steps.entries()) {
+    for (const [c, cmd] of info.commands.entries()) yield { info, k, cmd, c };
   }
-  return steps;
 }
 
 /** Does any of `reads` look at what `cmd` changed (or might it)? */
@@ -357,7 +415,7 @@ const readBack: OperationRule = {
   presetSeverity: 'warning',
   inValidate: 'warning',
   description:
-    'A change to a named resource (`kubectl create deployment web`, `aws secretsmanager create-secret --name x`, `systemctl restart nginx`, `sed -i … app.conf`) that no later command in the same step or the next one reads back (`kubectl get deployment web`, `describe-secret --secret-id x`, `systemctl is-active nginx`, `cat app.conf`). An `expect` on the change itself does not count: it checks what the command printed, not the resource. Checked per environment. Commands whose resource the text does not name (`kubectl apply -f`) are left to `flow/mutate-without-verify`.',
+    "A change to a named resource (`kubectl create deployment web`, `aws secretsmanager create-secret --name x`, `systemctl restart nginx`, `sed -i … app.conf`) that no later command in the same step or the next one reads back (`kubectl get deployment web`, `describe-secret --secret-id x`, `systemctl is-active nginx`, `cat app.conf`). An `expect` on the change itself does not count: it checks what the command printed, not the resource. Checked per environment. Rollback entries are checked inside their own list (a step's `rollback:`, or `rollback.steps`): the read must be in that entry or the next. Commands whose resource the text does not name (`kubectl apply -f`) are left to `flow/mutate-without-verify`.",
   check(ctx) {
     const envs: (string | undefined)[] =
       ctx.environments.length > 0 ? ctx.environments : [undefined];
@@ -367,12 +425,11 @@ const readBack: OperationRule = {
       { info: StepInfo; key: ResourceKey; runs: string[]; missed: string[] }
     >();
     for (const env of envs) {
-      const steps = commandStepsIn(ctx, env);
-      steps.forEach((info, k) => {
-        info.commands.forEach((cmd, c) => {
-          if (!ctx.tools.needsReadBack(cmd)) return;
+      for (const steps of sequencesIn(ctx, env)) {
+        for (const { info, k, cmd, c } of commandsOf(steps)) {
+          if (!ctx.tools.needsReadBack(cmd)) continue;
           const key = ctx.tools.resourceKey(cmd);
-          if (!key || (!key.whole && key.names.length === 0)) return;
+          if (!key || (!key.whole && key.names.length === 0)) continue;
           const entry = seen.get(cmd) ?? { info, key, runs: [], missed: [] };
           seen.set(cmd, entry);
           if (env !== undefined) entry.runs.push(env);
@@ -381,8 +438,8 @@ const readBack: OperationRule = {
             ...(steps[k + 1]?.commands ?? []),
           ];
           if (!readsBack(ctx, cmd, key, later)) entry.missed.push(env ?? '');
-        });
-      });
+        }
+      }
     }
     const hits: RuleHit[] = [];
     for (const [cmd, { info, key, runs, missed }] of seen) {
@@ -395,7 +452,7 @@ const readBack: OperationRule = {
         commandHit(
           info,
           cmd,
-          `\`${describeCommand(cmd, ctx.tools)}\` changes ${describeKey(key)}, and nothing in this step or the next reads it back${where} (a get, describe, status or cat of the same resource)`,
+          `\`${describeCommand(cmd, ctx.tools)}\` changes ${describeKey(key)}, and nothing in this ${info.rollback ? 'rollback entry' : 'step'} or the next reads it back${where} (a get, describe, status or cat of the same resource)`,
         ),
       );
     }
@@ -468,29 +525,44 @@ function pairRule(
           missed: string[];
         }
       >();
+      // What a `trap '<handler>' <signal>…` runs later (on EXIT, INT, …),
+      // parsed once per trap: it can close what the step opened.
+      const handlers = new Map<NormalizedCommand, NormalizedCommand[]>();
+      const trapHandlers = (cmd: NormalizedCommand): NormalizedCommand[] => {
+        let parsed = handlers.get(cmd);
+        if (!parsed) {
+          const trap = trapParts(cmd);
+          parsed = trap
+            ? parseCommands(trap.handler, ctx.tools.specOf).commands
+            : [];
+          handlers.set(cmd, parsed);
+        }
+        return parsed;
+      };
       for (const env of envs) {
         const steps = commandStepsIn(ctx, env);
         const rollbacks = rollbackStepsIn(ctx, env).flatMap((r) => r.commands);
-        steps.forEach((info, k) => {
-          info.commands.forEach((cmd, c) => {
-            const opened = ctx.tools
-              .pairsOpenedBy(cmd)
-              .find((o) => o.pair.family === family);
-            if (!opened) return;
-            const key = ctx.tools.resourceKey(cmd);
-            const entry = seen.get(cmd) ?? { info, opened, key, missed: [] };
-            seen.set(cmd, entry);
-            const later = [
-              ...info.commands.slice(c + 1),
-              ...steps.slice(k + 1).flatMap((s) => s.commands),
-              ...rollbacks,
-            ];
-            const closed = later.some(
-              (x) => ctx.tools.closes(opened, x) && sameResource(ctx, key, x),
-            );
-            if (!closed) entry.missed.push(env ?? '');
-          });
-        });
+        for (const { info, k, cmd, c } of commandsOf(steps)) {
+          const opened = ctx.tools
+            .pairsOpenedBy(cmd)
+            .find((o) => o.pair.family === family);
+          if (!opened) continue;
+          const key = ctx.tools.resourceKey(cmd);
+          const entry = seen.get(cmd) ?? { info, opened, key, missed: [] };
+          seen.set(cmd, entry);
+          const later = [
+            ...info.commands.slice(c + 1),
+            ...steps.slice(k + 1).flatMap((s) => s.commands),
+            // A trap set anywhere in this step (before the open too) or
+            // later runs its handler after the open.
+            ...steps.slice(k).flatMap((s) => s.commands.flatMap(trapHandlers)),
+            ...rollbacks,
+          ];
+          const closed = later.some(
+            (x) => ctx.tools.closes(opened, x) && sameResource(ctx, key, x),
+          );
+          if (!closed) entry.missed.push(env ?? '');
+        }
       }
       const hits: RuleHit[] = [];
       for (const [cmd, { info, opened, key, missed }] of seen) {
@@ -521,7 +593,7 @@ const cleanup = pairRule(
     presetSeverity: 'error',
     inValidate: 'warning',
     description:
-      'Something set up for the run and never removed: a temporary path (`TMP=$(mktemp -d)` with no `rm -rf "$TMP"`), a debug pod (`kubectl run` without `--rm`), a background `kubectl port-forward … &`, a temporary security-group rule (`authorize-security-group-ingress` with no `revoke-…`), an access key, an Alertmanager silence. The undo may be a later step or any rollback; checked per environment. A team marks a pair it keeps on purpose with `keep: true`.',
+      'Something set up for the run and never removed: a temporary path (`TMP=$(mktemp -d)` with no `rm -rf "$TMP"`), a debug pod (`kubectl run` without `--rm`), a background `kubectl port-forward … &`, a temporary security-group rule (`authorize-security-group-ingress` with no `revoke-…`), an access key, an Alertmanager silence. The undo may be a later step, any rollback, or the handler of a `trap \'…\' EXIT` set in the same step or later; checked per environment. A team marks a pair it keeps on purpose with `keep: true`.',
   },
   'sets up',
 );

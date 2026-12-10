@@ -64,3 +64,14 @@ export function formatDuplicateStepId(dup: {
 }): string {
   return `Duplicate step ID: ${dup.id} (steps ${dup.positions.join(', ')})`;
 }
+
+/** Every name a `capture:` sets in these steps (defined at run time). */
+export function capturedVariableNames(steps: Iterable<AnyStep>): Set<string> {
+  const names = new Set<string>();
+  for (const step of steps) {
+    for (const name of Object.keys((step as Step).capture ?? {})) {
+      names.add(name);
+    }
+  }
+  return names;
+}
