@@ -50,7 +50,9 @@ directory or example ships with this repo today.
   describe / status / cat of the SAME kind + name, same `-n`/`--context`/
   `--region`) later in its step or in the next one, per env; an `expect` on
   the change alone does not count; unknown (variable on one side, no name,
-  `apply -f`) passes; `rm` exempt), opt-in `shell/secret-printed`
+  `apply -f`) passes; `rm` exempt; rollback entries too, read in the entry
+  or the next entry of the same rollback list; a bare `git log` reads
+  `HEAD`, not a pushed ref), opt-in `shell/secret-printed`
   (`get-secret-value`, `ssm get-parameter --with-decryption`, `kubectl get
   secret -o yaml|json|jsonpath` not piped into a digest / `grep -q` / `wc`,
   not in `$( )`, not redirected), opt-in `flow/cleanup` and
@@ -59,7 +61,8 @@ directory or example ships with this repo today.
   authorize→revoke, iam access key, amtool silence add→expire;
   cordon/drain→uncordon, rollout pause→resume, ASG suspend/standby, elbv2
   deregister→register, systemctl stop/disable/mask, mysql read_only ON→OFF,
-  `crontab -r`; the close may be a later step or ANY rollback, same resource
+  `crontab -r`; the close may be a later step, ANY rollback, or a `trap
+  '<close>' EXIT` handler in the step or later, same resource
   when both name one, per env, `keep: true` exempts), opt-in
   `flow/restore-original` (a restore — a rollback set, or a later set after
   a 0/false/off one — of a written value with no earlier read of the same
@@ -131,7 +134,8 @@ directory or example ships with this repo today.
   preview, e.g. kubectl `--dry-run` built in), `resource_options`,
   `output_options`, and for read-back `reads`, `resources` (first matching
   entry: `kind`, `kind_at`, `kind_prefix`, `name_at`, `name_rest`,
-  `name_options`, `name_options_match`, `name_matches`, `name_pattern`),
+  `name_options`, `name_options_match`, `name_matches`, `name_pattern`,
+  `default_name`),
   `scope_options`, `kind_aliases`, `read_back_exempt`, `secret_reads`,
   `hides_input`, `pairs` (`family`, `open`, `close`, `close_binaries`,
   `keep`), `settings` (`verb`, `options`, `operand_pattern`); verb objects

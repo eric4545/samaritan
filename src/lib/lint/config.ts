@@ -131,6 +131,7 @@ const RESOURCE = {
     name_matches: { type: 'string' },
     name_pattern: { type: 'string' },
     from_assignment: { type: 'boolean' },
+    default_name: { type: 'string', minLength: 1 },
   },
 } as const;
 
@@ -272,6 +273,7 @@ interface RawResource {
   name_matches?: string;
   name_pattern?: string;
   from_assignment?: boolean;
+  default_name?: string;
 }
 interface RawPair {
   family: 'cleanup' | 'hold';
@@ -360,6 +362,7 @@ function toResource(raw: RawResource, label: string): ResourceRule {
     nameMatches: raw.name_matches,
     namePattern: raw.name_pattern,
     fromAssignment: raw.from_assignment,
+    defaultName: raw.default_name,
   };
 }
 

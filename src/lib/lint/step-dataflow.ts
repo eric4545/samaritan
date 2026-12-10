@@ -7,7 +7,11 @@ import {
   mentionsAny,
   redirectsStdout,
 } from './classify';
-import { hasOption, type NormalizedCommand } from './command-model';
+import {
+  hasOption,
+  type NormalizedCommand,
+  parseCommands,
+} from './command-model';
 import { compareKeys, describeKey, type ResourceKey } from './resource-key';
 import {
   type AnyStep,
@@ -333,6 +337,36 @@ function commandStepsIn(
   return steps;
 }
 
+/**
+ * Each rollback list that runs as one walk in `env`, in run order, variants
+ * applied: a step's `rollback:` entries (with their sub-steps), and the
+ * operation-level `rollback.steps`. Only entries with a command.
+ */
+function rollbackSequencesIn(
+  ctx: OperationRuleContext,
+  env: string | undefined,
+): StepInfo[][] {
+  const variantOf = new Map<StepInfo, StepInfo>();
+  if (env !== undefined) {
+    for (const info of ctx.all) {
+      if (info.base && info.rollback && info.onlyEnv === env && info.text) {
+        variantOf.set(info.base, info);
+      }
+    }
+  }
+  const lists = new Map<Step | undefined, StepInfo[]>();
+  for (const info of ctx.all) {
+    if (!info.rollback || info.base) continue;
+    if (env !== undefined && !runsIn(info, env)) continue;
+    const effective = variantOf.get(info) ?? info;
+    if (!effective.text) continue;
+    const list = lists.get(info.owner) ?? [];
+    list.push(effective);
+    lists.set(info.owner, list);
+  }
+  return [...lists.values()];
+}
+
 /** Does any of `reads` look at what `cmd` changed (or might it)? */
 function readsBack(
   ctx: OperationRuleContext,
@@ -357,7 +391,7 @@ const readBack: OperationRule = {
   presetSeverity: 'warning',
   inValidate: 'warning',
   description:
-    'A change to a named resource (`kubectl create deployment web`, `aws secretsmanager create-secret --name x`, `systemctl restart nginx`, `sed -i … app.conf`) that no later command in the same step or the next one reads back (`kubectl get deployment web`, `describe-secret --secret-id x`, `systemctl is-active nginx`, `cat app.conf`). An `expect` on the change itself does not count: it checks what the command printed, not the resource. Checked per environment. Commands whose resource the text does not name (`kubectl apply -f`) are left to `flow/mutate-without-verify`.',
+    "A change to a named resource (`kubectl create deployment web`, `aws secretsmanager create-secret --name x`, `systemctl restart nginx`, `sed -i … app.conf`) that no later command in the same step or the next one reads back (`kubectl get deployment web`, `describe-secret --secret-id x`, `systemctl is-active nginx`, `cat app.conf`). An `expect` on the change itself does not count: it checks what the command printed, not the resource. Checked per environment. Rollback entries are checked inside their own list (a step's `rollback:`, or `rollback.steps`): the read must be in that entry or the next. Commands whose resource the text does not name (`kubectl apply -f`) are left to `flow/mutate-without-verify`.",
   check(ctx) {
     const envs: (string | undefined)[] =
       ctx.environments.length > 0 ? ctx.environments : [undefined];
@@ -367,22 +401,26 @@ const readBack: OperationRule = {
       { info: StepInfo; key: ResourceKey; runs: string[]; missed: string[] }
     >();
     for (const env of envs) {
-      const steps = commandStepsIn(ctx, env);
-      steps.forEach((info, k) => {
-        info.commands.forEach((cmd, c) => {
-          if (!ctx.tools.needsReadBack(cmd)) return;
-          const key = ctx.tools.resourceKey(cmd);
-          if (!key || (!key.whole && key.names.length === 0)) return;
-          const entry = seen.get(cmd) ?? { info, key, runs: [], missed: [] };
-          seen.set(cmd, entry);
-          if (env !== undefined) entry.runs.push(env);
-          const later = [
-            ...info.commands.slice(c + 1),
-            ...(steps[k + 1]?.commands ?? []),
-          ];
-          if (!readsBack(ctx, cmd, key, later)) entry.missed.push(env ?? '');
+      for (const steps of [
+        commandStepsIn(ctx, env),
+        ...rollbackSequencesIn(ctx, env),
+      ]) {
+        steps.forEach((info, k) => {
+          info.commands.forEach((cmd, c) => {
+            if (!ctx.tools.needsReadBack(cmd)) return;
+            const key = ctx.tools.resourceKey(cmd);
+            if (!key || (!key.whole && key.names.length === 0)) return;
+            const entry = seen.get(cmd) ?? { info, key, runs: [], missed: [] };
+            seen.set(cmd, entry);
+            if (env !== undefined) entry.runs.push(env);
+            const later = [
+              ...info.commands.slice(c + 1),
+              ...(steps[k + 1]?.commands ?? []),
+            ];
+            if (!readsBack(ctx, cmd, key, later)) entry.missed.push(env ?? '');
+          });
         });
-      });
+      }
     }
     const hits: RuleHit[] = [];
     for (const [cmd, { info, key, runs, missed }] of seen) {
@@ -395,7 +433,7 @@ const readBack: OperationRule = {
         commandHit(
           info,
           cmd,
-          `\`${describeCommand(cmd, ctx.tools)}\` changes ${describeKey(key)}, and nothing in this step or the next reads it back${where} (a get, describe, status or cat of the same resource)`,
+          `\`${describeCommand(cmd, ctx.tools)}\` changes ${describeKey(key)}, and nothing in this ${info.rollback ? 'rollback entry' : 'step'} or the next reads it back${where} (a get, describe, status or cat of the same resource)`,
         ),
       );
     }
@@ -448,6 +486,23 @@ function sameResource(
   return compareKeys(key, other) !== 'different';
 }
 
+/**
+ * The commands a `trap '<handler>' <signal>…` runs later (on `EXIT`, `INT`,
+ * …): they can close what the step opened. `trap - EXIT` (reset) and a trap
+ * with no signal run nothing. The handler is parsed like any command text.
+ */
+function trapHandlers(
+  ctx: OperationRuleContext,
+  cmds: NormalizedCommand[],
+): NormalizedCommand[] {
+  return cmds.flatMap((cmd) => {
+    if (cmd.executable !== 'trap') return [];
+    const [handler, ...signals] = cmd.operands.filter((o) => o !== '--');
+    if (!handler || handler === '-' || signals.length === 0) return [];
+    return parseCommands(handler, ctx.tools.specOf).commands;
+  });
+}
+
 function pairRule(
   family: 'cleanup' | 'hold',
   meta: Omit<OperationRule, 'kind' | 'check'>,
@@ -480,9 +535,15 @@ function pairRule(
             const key = ctx.tools.resourceKey(cmd);
             const entry = seen.get(cmd) ?? { info, opened, key, missed: [] };
             seen.set(cmd, entry);
-            const later = [
+            const afterwards = [
               ...info.commands.slice(c + 1),
               ...steps.slice(k + 1).flatMap((s) => s.commands),
+            ];
+            const later = [
+              ...afterwards,
+              // A trap set anywhere in this step (before the open too) or
+              // later runs its handler after the open.
+              ...trapHandlers(ctx, [...info.commands, ...afterwards]),
               ...rollbacks,
             ];
             const closed = later.some(
@@ -521,7 +582,7 @@ const cleanup = pairRule(
     presetSeverity: 'error',
     inValidate: 'warning',
     description:
-      'Something set up for the run and never removed: a temporary path (`TMP=$(mktemp -d)` with no `rm -rf "$TMP"`), a debug pod (`kubectl run` without `--rm`), a background `kubectl port-forward … &`, a temporary security-group rule (`authorize-security-group-ingress` with no `revoke-…`), an access key, an Alertmanager silence. The undo may be a later step or any rollback; checked per environment. A team marks a pair it keeps on purpose with `keep: true`.',
+      'Something set up for the run and never removed: a temporary path (`TMP=$(mktemp -d)` with no `rm -rf "$TMP"`), a debug pod (`kubectl run` without `--rm`), a background `kubectl port-forward … &`, a temporary security-group rule (`authorize-security-group-ingress` with no `revoke-…`), an access key, an Alertmanager silence. The undo may be a later step, any rollback, or the handler of a `trap \'…\' EXIT` set in the same step or later; checked per environment. A team marks a pair it keeps on purpose with `keep: true`.',
   },
   'sets up',
 );

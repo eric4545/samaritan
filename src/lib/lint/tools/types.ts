@@ -89,6 +89,11 @@ export interface ResourceRule {
    * (`^(.+?)(?:\.service)?$` makes `nginx.service` and `nginx` one name).
    */
   namePattern?: string;
+  /**
+   * The name an invocation means when it gives none (`git log` reads
+   * `HEAD`). Without it, no name is a listing of the whole kind.
+   */
+  defaultName?: string;
 }
 
 /**

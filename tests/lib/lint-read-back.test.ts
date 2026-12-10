@@ -111,6 +111,9 @@ describe('resource keys: what a command names', () => {
     ['service nginx status', 'unit', ['nginx']],
     ['git push origin HEAD:refs/heads/main', 'ref', ['main']],
     ['git log -1 origin/main', 'ref', ['main']],
+    // No ref named: `git log` reads HEAD, not every ref.
+    ['git log -1', 'ref', ['HEAD']],
+    ['git rev-parse --verify HEAD', 'ref', ['HEAD']],
     ["sed -i 's/a/b/' /etc/app.conf", 'path', ['/etc/app.conf']],
     ["sed -i -e 's/a/b/' /etc/app.conf", 'path', ['/etc/app.conf']],
     ['chmod 600 /etc/app.key', 'path', ['/etc/app.key']],
@@ -203,6 +206,10 @@ describe('resource keys: same, different or unknown', () => {
     ],
     ['systemctl restart nginx', 'systemctl is-active nginx.service', 'same'],
     ['git push origin HEAD:main', 'git ls-remote origin main', 'same'],
+    ['git push origin HEAD:main', 'git log -1', 'different'],
+    ['git push origin HEAD:main', 'git log -1 origin/main', 'same'],
+    // `ls-remote origin` names no ref: it lists them all.
+    ['git push origin HEAD:main', 'git ls-remote origin', 'same'],
   ];
   for (const [changed, read, expected] of cases) {
     it(`${changed}  vs  ${read} → ${expected}`, () => {
@@ -359,6 +366,86 @@ describe('flow/read-back', () => {
   });
 });
 
+describe('flow/read-back: rollback entries', () => {
+  const UNDO = 'kubectl rollout undo deployment/web-server';
+  const STATUS = 'kubectl rollout status deployment/web-server';
+
+  it('a step rollback entry with no read-back fires', () => {
+    const [hit, extra] = readBackHits([
+      {
+        command: 'kubectl set image deployment/web-server web=web:2',
+        rollback: [{ command: UNDO }],
+      },
+      { command: STATUS },
+    ]);
+    assert.strictEqual(extra, undefined);
+    assert.ok(hit);
+    assert.match(
+      hit.message,
+      /`kubectl rollout` changes deployment web-server, and nothing in this rollback entry or the next reads it back/,
+    );
+  });
+
+  it('a read in the same entry or the next entry counts', () => {
+    const steps = (rollback: unknown[]) => [
+      {
+        command: `kubectl set image deployment/web-server web=web:2\n${STATUS}`,
+        rollback,
+      },
+    ];
+    assert.deepStrictEqual(
+      readBackHits(steps([{ command: `${UNDO}\n${STATUS}` }])),
+      [],
+    );
+    assert.deepStrictEqual(
+      readBackHits(steps([{ command: UNDO }, { command: STATUS }])),
+      [],
+    );
+  });
+
+  it('the operation-level plan is checked as its own sequence', () => {
+    const plan = (steps: unknown[]) => ({ rollback: { steps } });
+    const forward = [
+      {
+        command: `kubectl scale deployment web-server --replicas=0\nkubectl get deployment web-server`,
+      },
+    ];
+    assert.strictEqual(
+      readBackHits(
+        forward,
+        plan([{ command: 'kubectl scale deployment web-server --replicas=3' }]),
+      ).length,
+      1,
+    );
+    assert.deepStrictEqual(
+      readBackHits(
+        forward,
+        plan([
+          { command: 'kubectl scale deployment web-server --replicas=3' },
+          { command: 'kubectl get deployment web-server' },
+        ]),
+      ),
+      [],
+    );
+  });
+
+  it('a read in another step rollback does not count', () => {
+    assert.strictEqual(
+      readBackHits([
+        {
+          command: `kubectl set image deployment/web-server web=web:2\n${STATUS}`,
+          rollback: [{ command: UNDO }],
+        },
+        {
+          command: `kubectl set image deployment/api web=api:2\nkubectl rollout status deployment/api`,
+          rollback: [{ command: STATUS }],
+        },
+      ]).length,
+      1,
+    );
+  });
+});
+
 describe('shell/secret-printed', () => {
   for (const command of [
     'aws secretsmanager get-secret-value --secret-id web-server/db',
@@ -438,6 +525,32 @@ describe('lint.tools: read-back data for a team tool', () => {
     );
     const printed = lint([{ command: 'web-ctl token show' }], {}, config);
     assert.ok(printed.some((f) => f.ruleId === 'shell/secret-printed'));
+  });
+
+  it('default_name: a read that names nothing means that name', () => {
+    const config = configured(`lint:
+  rules:
+    flow/read-back: warning
+  tools:
+    - binaries: [site-ctl]
+      mutating: [publish]
+      reads: [show]
+      resources:
+        - kind: site
+          name_at: 1
+          default_name: live
+`);
+    const run = (published: string) =>
+      readBackHits(
+        [
+          { command: `site-ctl publish ${published}` },
+          { command: 'site-ctl show' },
+        ],
+        {},
+        config,
+      );
+    assert.deepStrictEqual(run('live'), []);
+    assert.strictEqual(run('preview').length, 1);
   });
 
   it('extends a built-in profile (kind aliases add up)', () => {

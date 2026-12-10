@@ -116,6 +116,9 @@ export function resourceKeyOf(
     names.push(...cmd.operands.filter((w) => re.test(w)));
   }
   if (rule.fromAssignment && cmd.assignedTo) names.push(`$${cmd.assignedTo}`);
+  if (names.length === 0 && rule.defaultName !== undefined) {
+    names.push(rule.defaultName);
+  }
   return {
     kind,
     names: applyPattern(names, rule.namePattern),

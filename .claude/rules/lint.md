@@ -89,10 +89,16 @@ command, by an `isRead` command whose key is not `different`
 (`sameTool`). Checked once per environment over `commandStepsIn(ctx, env)`
 (forward steps that run in `env`, with the `variants.<env>` command where one
 is set). The message names the environments that miss the read-back
-whenever they are not all of the operation's environments. Forward steps only: rollback entries are not checked. An `expect` /
+whenever they are not all of the operation's environments. Rollback entries are
+checked too, per list (`rollbackSequencesIn`: one list per `owner`, the
+plan's `rollback.steps` being `owner: undefined`; variants applied): the
+read must be in the entry or the next entry of THAT list, never a forward
+step or another step's rollback. An `expect` /
 `confirm` never counts (product decision: it checks the command's own
 output). New tool knowledge goes in the profile (`reads`, `resources`), not in
-the rule.
+the rule. A resource entry with `defaultName` names that when the invocation
+names nothing (git `log` → `HEAD`), so it is no longer a listing that covers
+every name.
 
 ## `flow/cleanup`, `flow/hold-release`, `flow/restore-original`
 
@@ -101,7 +107,9 @@ forward command that `pairsOpenedBy` (per env, `commandStepsIn`) must be
 followed by a command that `closes` it, later in its step, in a later step,
 or in ANY rollback entry that runs in that env (`rollbackStepsIn`), with
 `sameResource` (no key or no names on either side → counts; else
-`compareKeys !== 'different'`). `keep: true` is resolved in the registry, so
+`compareKeys !== 'different'`). The handler of a `trap '<cmds>' <signal>…`
+(not `trap - …`, not without a signal) anywhere in the opening step or
+later is parsed (`trapHandlers`) and counts as a close. `keep: true` is resolved in the registry, so
 the rules never see a kept open.
 
 `flow/restore-original`: per env, every command with `settingsOf` and a key

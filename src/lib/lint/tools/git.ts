@@ -54,13 +54,14 @@ export const GIT: ToolProfile = {
       nameRest: true,
       namePattern: '^(?:.*:)?(?:refs/(?:heads|tags)/)?(.+)$',
     },
-    // `log origin/main` → `main`.
+    // `log origin/main` → `main`; a bare `log` reads HEAD, not every ref.
     {
       verb: 'log|show|rev-parse',
       kind: 'ref',
       nameAt: 1,
       nameRest: true,
       namePattern: '^(?:[^/]+/)?(.+)$',
+      defaultName: 'HEAD',
     },
   ],
 };

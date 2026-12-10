@@ -225,9 +225,22 @@ resource:
 It is checked once per environment: a read whose step has `when: [staging]`
 does not read back a change that also runs in production ("reads it back in
 'production'"), and `variants.<env>` commands are used where they apply.
+
+Rollback entries are checked the same way, inside their own list: a change in
+a rollback entry must be read back in that entry or the next entry of the
+same list (a step's `rollback:`, or the operation's `rollback.steps`). A
+forward step, or another step's rollback, does not read it back: the
+rollback runs instead of them.
+
+```yaml
+rollback:
+  - command: kubectl rollout undo deployment/web-server
+  - command: kubectl rollout status deployment/web-server   # reads it back
+```
 Built in: `kubectl` (get, describe, wait, rollout status), `helm` (status,
 get, list), `aws` (describe-, get-, list-, head-, wait, `s3 ls`), `systemctl`
-and `service` (status, is-active, …), `git push` (ls-remote, log), `crontab`
+and `service` (status, is-active, …), `git push` (ls-remote, log of the
+pushed ref: a bare `git log` reads `HEAD`, not the remote), `crontab`
 (`-l`), and file changes by `sed -i`, `mv`, `chmod`, `chown` (ls, cat, grep,
 stat, diff, sha256sum, …). Removing a file (`rm`) needs no read-back. Teach
 it your own tools with `reads` and `resources` under `lint.tools` (below).
@@ -273,7 +286,12 @@ nothing resumes:
 | `mysql -e 'SET GLOBAL read_only = ON'` | `… read_only = OFF` |
 | `crontab -r` | `crontab <file>` |
 
-A release in a rollback is enough: an abort after the hold runs it. If you
+A release in a rollback is enough: an abort after the hold runs it. So is a
+`trap '<undo>' EXIT` (or `INT`, `TERM`, …) set in the same step, before or
+after the set-up, or later: lint reads the handler as commands
+(`trap 'rm -rf "$WORK"' EXIT` cleans up `WORK=$(mktemp -d)`). In an inline
+`command:` that trap only runs when the operation shell exits, which
+`shell/errexit` reports separately. If you
 leave something in place on purpose, say so once for the team with
 `keep: true` (see `pairs` below), or for one step with
 `# samaritan-lint-disable-next-line flow/cleanup -- <why>`.
@@ -543,7 +561,7 @@ lint:
 | `resource_options` / `resource_operand` | Options (they take a value) or the operand index that name a resource. |
 | `output_options` | Option whose value is the output format (`expect/json-shape`). |
 | `reads` | Verbs that only read state (`flow/read-back`). |
-| `resources` | How invocations name what they act on, a list where the first entry whose `verb` matches is used: `kind` (fixed), `kind_at` (operand index holding the kind; `kind/name` there gives both), `kind_prefix`, `name_at` (operand index; default right after the kind), `name_rest` (every operand from `name_at`), `name_options` (options whose value is a name; they take a value), `name_options_match` (a regex over option names), `name_matches` (a regex over operands), `name_pattern` (a regex whose group 1 is the name kept). |
+| `resources` | How invocations name what they act on, a list where the first entry whose `verb` matches is used: `kind` (fixed), `kind_at` (operand index holding the kind; `kind/name` there gives both), `kind_prefix`, `name_at` (operand index; default right after the kind), `name_rest` (every operand from `name_at`), `name_options` (options whose value is a name; they take a value), `name_options_match` (a regex over option names), `name_matches` (a regex over operands), `name_pattern` (a regex whose group 1 is the name kept), `default_name` (the name meant when an invocation gives none: git `log` → `HEAD`; without it, no name is a listing of the whole kind). |
 | `scope_options` | Lists of option spellings that scope a resource (`[[-n, --namespace], [--context]]`): two commands that give different values act on different resources. |
 | `kind_aliases` | Kind spellings folded to one (`dep: deployment`). |
 | `read_back_exempt` | Mutating verbs that need no read-back. |
