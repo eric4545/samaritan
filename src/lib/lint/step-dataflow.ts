@@ -6,6 +6,7 @@ import {
   isBackup,
   mentionsAny,
   redirectsStdout,
+  trapParts,
 } from './classify';
 import {
   hasOption,
@@ -315,56 +316,79 @@ const mutateWithoutVerify: OperationRule = {
 
 // ── read-back: a change is followed by a read of the same resource ─────────
 
+/** `variants.<env>` entries by the step (or rollback entry) they override. */
+function variantsIn(
+  ctx: OperationRuleContext,
+  env: string | undefined,
+  rollback: boolean,
+): Map<StepInfo, StepInfo> {
+  const variantOf = new Map<StepInfo, StepInfo>();
+  if (env === undefined) return variantOf;
+  for (const info of ctx.all) {
+    if (
+      info.base &&
+      info.rollback === rollback &&
+      info.onlyEnv === env &&
+      info.text
+    ) {
+      variantOf.set(info.base, info);
+    }
+  }
+  return variantOf;
+}
+
+/** `infos` that run in `env`, variants applied, those with a command. */
+function effectiveIn(
+  infos: StepInfo[],
+  env: string | undefined,
+  variantOf: Map<StepInfo, StepInfo>,
+): StepInfo[] {
+  return infos.flatMap((info) => {
+    if (env !== undefined && !runsIn(info, env)) return [];
+    const effective = variantOf.get(info) ?? info;
+    return effective.text ? [effective] : [];
+  });
+}
+
 /** The steps with a command that run in `env`, in run order, variants applied. */
 function commandStepsIn(
   ctx: OperationRuleContext,
   env: string | undefined,
 ): StepInfo[] {
-  const variantOf = new Map<StepInfo, StepInfo>();
-  if (env !== undefined) {
-    for (const info of ctx.all) {
-      if (info.base && !info.rollback && info.onlyEnv === env && info.text) {
-        variantOf.set(info.base, info);
-      }
-    }
-  }
-  const steps: StepInfo[] = [];
-  for (const info of ctx.forward) {
-    if (env !== undefined && !runsIn(info, env)) continue;
-    const effective = variantOf.get(info) ?? info;
-    if (effective.text) steps.push(effective);
-  }
-  return steps;
+  return effectiveIn(ctx.forward, env, variantsIn(ctx, env, false));
 }
 
 /**
- * Each rollback list that runs as one walk in `env`, in run order, variants
- * applied: a step's `rollback:` entries (with their sub-steps), and the
- * operation-level `rollback.steps`. Only entries with a command.
+ * Every list that runs as one walk in `env`, in run order, variants applied:
+ * the forward steps, then each rollback list (a step's `rollback:` entries
+ * with their sub-steps; the operation-level `rollback.steps`).
  */
-function rollbackSequencesIn(
+function sequencesIn(
   ctx: OperationRuleContext,
   env: string | undefined,
 ): StepInfo[][] {
-  const variantOf = new Map<StepInfo, StepInfo>();
-  if (env !== undefined) {
-    for (const info of ctx.all) {
-      if (info.base && info.rollback && info.onlyEnv === env && info.text) {
-        variantOf.set(info.base, info);
-      }
-    }
-  }
-  const lists = new Map<Step | undefined, StepInfo[]>();
+  const byOwner = new Map<Step | undefined, StepInfo[]>();
   for (const info of ctx.all) {
     if (!info.rollback || info.base) continue;
-    if (env !== undefined && !runsIn(info, env)) continue;
-    const effective = variantOf.get(info) ?? info;
-    if (!effective.text) continue;
-    const list = lists.get(info.owner) ?? [];
-    list.push(effective);
-    lists.set(info.owner, list);
+    byOwner.set(info.owner, [...(byOwner.get(info.owner) ?? []), info]);
   }
-  return [...lists.values()];
+  const variantOf = variantsIn(ctx, env, true);
+  return [
+    commandStepsIn(ctx, env),
+    ...[...byOwner.values()].map((list) => effectiveIn(list, env, variantOf)),
+  ];
+}
+
+/** Each command of `steps` with its step and both positions. */
+function* commandsOf(steps: StepInfo[]): Generator<{
+  info: StepInfo;
+  k: number;
+  cmd: NormalizedCommand;
+  c: number;
+}> {
+  for (const [k, info] of steps.entries()) {
+    for (const [c, cmd] of info.commands.entries()) yield { info, k, cmd, c };
+  }
 }
 
 /** Does any of `reads` look at what `cmd` changed (or might it)? */
@@ -401,25 +425,20 @@ const readBack: OperationRule = {
       { info: StepInfo; key: ResourceKey; runs: string[]; missed: string[] }
     >();
     for (const env of envs) {
-      for (const steps of [
-        commandStepsIn(ctx, env),
-        ...rollbackSequencesIn(ctx, env),
-      ]) {
-        steps.forEach((info, k) => {
-          info.commands.forEach((cmd, c) => {
-            if (!ctx.tools.needsReadBack(cmd)) return;
-            const key = ctx.tools.resourceKey(cmd);
-            if (!key || (!key.whole && key.names.length === 0)) return;
-            const entry = seen.get(cmd) ?? { info, key, runs: [], missed: [] };
-            seen.set(cmd, entry);
-            if (env !== undefined) entry.runs.push(env);
-            const later = [
-              ...info.commands.slice(c + 1),
-              ...(steps[k + 1]?.commands ?? []),
-            ];
-            if (!readsBack(ctx, cmd, key, later)) entry.missed.push(env ?? '');
-          });
-        });
+      for (const steps of sequencesIn(ctx, env)) {
+        for (const { info, k, cmd, c } of commandsOf(steps)) {
+          if (!ctx.tools.needsReadBack(cmd)) continue;
+          const key = ctx.tools.resourceKey(cmd);
+          if (!key || (!key.whole && key.names.length === 0)) continue;
+          const entry = seen.get(cmd) ?? { info, key, runs: [], missed: [] };
+          seen.set(cmd, entry);
+          if (env !== undefined) entry.runs.push(env);
+          const later = [
+            ...info.commands.slice(c + 1),
+            ...(steps[k + 1]?.commands ?? []),
+          ];
+          if (!readsBack(ctx, cmd, key, later)) entry.missed.push(env ?? '');
+        }
       }
     }
     const hits: RuleHit[] = [];
@@ -486,23 +505,6 @@ function sameResource(
   return compareKeys(key, other) !== 'different';
 }
 
-/**
- * The commands a `trap '<handler>' <signal>…` runs later (on `EXIT`, `INT`,
- * …): they can close what the step opened. `trap - EXIT` (reset) and a trap
- * with no signal run nothing. The handler is parsed like any command text.
- */
-function trapHandlers(
-  ctx: OperationRuleContext,
-  cmds: NormalizedCommand[],
-): NormalizedCommand[] {
-  return cmds.flatMap((cmd) => {
-    if (cmd.executable !== 'trap') return [];
-    const [handler, ...signals] = cmd.operands.filter((o) => o !== '--');
-    if (!handler || handler === '-' || signals.length === 0) return [];
-    return parseCommands(handler, ctx.tools.specOf).commands;
-  });
-}
-
 function pairRule(
   family: 'cleanup' | 'hold',
   meta: Omit<OperationRule, 'kind' | 'check'>,
@@ -523,35 +525,44 @@ function pairRule(
           missed: string[];
         }
       >();
+      // What a `trap '<handler>' <signal>…` runs later (on EXIT, INT, …),
+      // parsed once per trap: it can close what the step opened.
+      const handlers = new Map<NormalizedCommand, NormalizedCommand[]>();
+      const trapHandlers = (cmd: NormalizedCommand): NormalizedCommand[] => {
+        let parsed = handlers.get(cmd);
+        if (!parsed) {
+          const trap = trapParts(cmd);
+          parsed = trap
+            ? parseCommands(trap.handler, ctx.tools.specOf).commands
+            : [];
+          handlers.set(cmd, parsed);
+        }
+        return parsed;
+      };
       for (const env of envs) {
         const steps = commandStepsIn(ctx, env);
         const rollbacks = rollbackStepsIn(ctx, env).flatMap((r) => r.commands);
-        steps.forEach((info, k) => {
-          info.commands.forEach((cmd, c) => {
-            const opened = ctx.tools
-              .pairsOpenedBy(cmd)
-              .find((o) => o.pair.family === family);
-            if (!opened) return;
-            const key = ctx.tools.resourceKey(cmd);
-            const entry = seen.get(cmd) ?? { info, opened, key, missed: [] };
-            seen.set(cmd, entry);
-            const afterwards = [
-              ...info.commands.slice(c + 1),
-              ...steps.slice(k + 1).flatMap((s) => s.commands),
-            ];
-            const later = [
-              ...afterwards,
-              // A trap set anywhere in this step (before the open too) or
-              // later runs its handler after the open.
-              ...trapHandlers(ctx, [...info.commands, ...afterwards]),
-              ...rollbacks,
-            ];
-            const closed = later.some(
-              (x) => ctx.tools.closes(opened, x) && sameResource(ctx, key, x),
-            );
-            if (!closed) entry.missed.push(env ?? '');
-          });
-        });
+        for (const { info, k, cmd, c } of commandsOf(steps)) {
+          const opened = ctx.tools
+            .pairsOpenedBy(cmd)
+            .find((o) => o.pair.family === family);
+          if (!opened) continue;
+          const key = ctx.tools.resourceKey(cmd);
+          const entry = seen.get(cmd) ?? { info, opened, key, missed: [] };
+          seen.set(cmd, entry);
+          const later = [
+            ...info.commands.slice(c + 1),
+            ...steps.slice(k + 1).flatMap((s) => s.commands),
+            // A trap set anywhere in this step (before the open too) or
+            // later runs its handler after the open.
+            ...steps.slice(k).flatMap((s) => s.commands.flatMap(trapHandlers)),
+            ...rollbacks,
+          ];
+          const closed = later.some(
+            (x) => ctx.tools.closes(opened, x) && sameResource(ctx, key, x),
+          );
+          if (!closed) entry.missed.push(env ?? '');
+        }
       }
       const hits: RuleHit[] = [];
       for (const [cmd, { info, opened, key, missed }] of seen) {

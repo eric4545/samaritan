@@ -22,7 +22,11 @@ import {
   lintOperationCommands,
 } from '../shell-lint';
 import { validateStepDeps } from '../step-deps';
-import { duplicateStepIds, formatDuplicateStepId } from '../step-walk';
+import {
+  capturedVariableNames,
+  duplicateStepIds,
+  formatDuplicateStepId,
+} from '../step-walk';
 import { editDistance } from './classify';
 import type { RuleSetting } from './config';
 import {
@@ -374,9 +378,7 @@ export const EXISTING_RULES: OperationRule[] = [
     'warning',
     'A `${NAME}` that no environment, `common_variables`, group, step `variables`, built-in or `capture:` defines.',
     (ctx) => {
-      const captured = new Set(
-        ctx.all.flatMap((i) => Object.keys((i.step as Step).capture ?? {})),
-      );
+      const captured = capturedVariableNames(ctx.all.map((i) => i.step));
       const hits: RuleHit[] = [];
       for (const info of ctx.all) {
         const names = new Set([

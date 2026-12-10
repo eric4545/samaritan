@@ -49,23 +49,13 @@ const hits = (rule: string, steps: StepSpec[], extra = {}, config = ON) =>
 
 describe('flow/cleanup', () => {
   it('a trap handler cleans up (after or before the mktemp)', () => {
-    assert.deepStrictEqual(
-      hits('flow/cleanup', [
-        {
-          command:
-            'WORK=$(mktemp -d)\ntrap \'rm -rf "$WORK"\' EXIT\ntar -xf app.tar -C "$WORK"',
-        },
-      ]),
-      [],
-    );
-    assert.deepStrictEqual(
-      hits('flow/cleanup', [
-        {
-          command: 'trap \'rm -f "$T"\' EXIT INT\nT=$(mktemp)\necho hi > "$T"',
-        },
-      ]),
-      [],
-    );
+    for (const command of [
+      'WORK=$(mktemp -d)\ntrap \'rm -rf "$WORK"\' EXIT\ntar -xf app.tar -C "$WORK"',
+      'trap \'rm -f "$T"\' EXIT INT\nT=$(mktemp)\necho hi > "$T"',
+      'trap -- \'rm -f "$T"\' EXIT\nT=$(mktemp)',
+    ]) {
+      assert.deepStrictEqual(hits('flow/cleanup', [{ command }]), [], command);
+    }
   });
 
   it('a trap that resets or names no signal does not clean up', () => {

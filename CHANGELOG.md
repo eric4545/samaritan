@@ -357,8 +357,7 @@ All notable changes to this project are documented here. This project follows
 ### Fixed
 
 - **`validate` warned that a captured variable was undefined.** A
-  `${NAME}` that a step's `capture:` sets (a sub-step or rollback entry
-  included) printed `Variable 'NAME' used in steps but not defined in
+  `${NAME}` that a step's or sub-step's `capture:` sets printed `Variable 'NAME' used in steps but not defined in
   environment '…'` once per environment. Captured names are now known.
 - **`when:` on a nested rollback sub-step was ignored** by the run and every
   manual: `generate manual --env staging` showed a production-only sub-step,

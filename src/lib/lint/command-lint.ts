@@ -3,6 +3,7 @@ import {
   editDistance,
   redirectsStdout,
   shellVarsIn,
+  trapParts,
 } from './classify';
 import {
   compilePattern,
@@ -94,9 +95,9 @@ const errexit: CommandRule = {
         }
       }
       if (
-        cmd.executable === 'trap' &&
-        cmd.operands[0] !== '-' &&
-        cmd.operands.slice(1).some((s) => ['EXIT', '0', 'SIGEXIT'].includes(s))
+        trapParts(cmd)?.signals.some((s) =>
+          ['EXIT', '0', 'SIGEXIT'].includes(s),
+        )
       ) {
         hits.push(
           commandHit(

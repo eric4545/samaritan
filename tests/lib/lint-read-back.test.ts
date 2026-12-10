@@ -371,17 +371,16 @@ describe('flow/read-back: rollback entries', () => {
   const STATUS = 'kubectl rollout status deployment/web-server';
 
   it('a step rollback entry with no read-back fires', () => {
-    const [hit, extra] = readBackHits([
+    const found = readBackHits([
       {
         command: 'kubectl set image deployment/web-server web=web:2',
         rollback: [{ command: UNDO }],
       },
       { command: STATUS },
     ]);
-    assert.strictEqual(extra, undefined);
-    assert.ok(hit);
+    assert.strictEqual(found.length, 1);
     assert.match(
-      hit.message,
+      found[0].message,
       /`kubectl rollout` changes deployment web-server, and nothing in this rollback entry or the next reads it back/,
     );
   });

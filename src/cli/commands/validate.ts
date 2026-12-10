@@ -29,6 +29,7 @@ import {
 } from '../../lib/shell-lint';
 import { validateStepDeps } from '../../lib/step-deps';
 import {
+  capturedVariableNames,
   duplicateStepIds,
   formatDuplicateStepId,
   walkOperationSteps,
@@ -366,13 +367,9 @@ export class OperationValidator {
     const isBuiltin = (name: string): boolean =>
       ['DATE', 'TIME', 'USER', 'environment'].includes(name) ||
       (BUILTIN_VARIABLE_NAMES as readonly string[]).includes(name);
-    // A `capture:` defines its names at run time (any step, sub-step or
-    // rollback entry), so they need no environment definition.
-    const capturedNames = new Set(
-      [...walkOperationSteps(operation)].flatMap((s) =>
-        Object.keys((s as Step).capture ?? {}),
-      ),
-    );
+    // A step's or sub-step's `capture:` defines its names at run time, so
+    // they need no environment definition.
+    const capturedNames = capturedVariableNames(walkOperationSteps(operation));
 
     // Collect variable references from steps. A step's own `variables:` are
     // defined for that step, so they are not reported as missing.
