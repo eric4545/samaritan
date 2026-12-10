@@ -32,6 +32,12 @@ lint:
       message: stage explicit paths
     - pattern: 'kubectl delete namespace'
       message: namespaces are removed by the platform pipeline, not by hand
+    # A fixed sleep waits for a state that a poll or `kubectl wait` should
+    # check. Inside a loop the sleep is the loop's tick: `loop: outside`
+    # leaves those alone (see cache-upgrade-monitor.yaml).
+    - pattern: 'sleep *'
+      loop: outside
+      message: wait for the state (kubectl wait, a status poll), not a fixed time
 
   # Flags every matching command must carry.
   required:

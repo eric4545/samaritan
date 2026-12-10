@@ -128,7 +128,9 @@ directory or example ships with this repo today.
   `off|warn|warning|error|0|1|2`, or `id: [severity, ...options]`; options
   validated against the rule's schema, a rule without one rejects options; a
   later severity-only entry keeps earlier options), `banned`
-  (`{pattern, message}`), `required` (`{pattern, flags, message}`),
+  (`{pattern, message, loop}`; `loop: outside|inside` = only commands
+  outside / inside a `while`/`until`/`for` condition or body, e.g. `sleep *`
+  with `loop: outside` leaves a loop's tick alone), `required` (`{pattern, flags, message}`),
   `protected_branches`, `identities`, `known_binaries`, `aws_sessions`,
   `aws_create_allowlist`, `vague_phrases` (adds up across `extends`),
   `glossary` (`{term: replacement}`; adds up, a later key replaces the same

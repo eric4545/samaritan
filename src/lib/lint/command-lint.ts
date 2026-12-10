@@ -15,7 +15,12 @@ import {
   normalizeCommand,
   patternError,
 } from './command-model';
-import { STRING_LIST } from './config';
+import {
+  LOOP_SELECTOR,
+  type LoopSelector,
+  loopMatches,
+  STRING_LIST,
+} from './config';
 import {
   type CommandRule,
   type CommandRuleContext,
@@ -862,12 +867,13 @@ const banned: CommandRule = {
   defaultSeverity: 'error',
   inValidate: 'warning',
   description:
-    'A command matching a `lint.banned` pattern (whole-token match over the parsed command; `*` is a whole-token wildcard).',
+    "A command matching a `lint.banned` pattern (whole-token match over the parsed command; `*` is a whole-token wildcard). `loop: outside` bans it only outside a `while`/`until`/`for` loop (`sleep *`: a fixed wait, while a loop's `sleep` is its tick), `loop: inside` only in one.",
   check(ctx) {
     const hits: RuleHit[] = [];
     for (const entry of ctx.config.banned) {
       const pattern = compilePattern(entry.pattern, ctx.tools.specOf);
       for (const cmd of ctx.commands) {
+        if (!loopMatches(entry.loop, cmd)) continue;
         if (!matchesPattern(pattern, cmd)) continue;
         hits.push(
           commandHit(
@@ -982,6 +988,7 @@ interface Restriction {
   command?: string;
   class?: string;
   in?: 'forward' | 'rollback';
+  loop?: LoopSelector;
   unless?: string[];
   message?: string;
 }
@@ -1015,6 +1022,7 @@ function restrictionReason(entry: Restriction): string {
   const what = [
     entry.command ? `\`${entry.command}\`` : '',
     entry.class ? `a ${entry.class} command` : '',
+    entry.loop ? `${entry.loop} a loop` : '',
   ]
     .filter(Boolean)
     .join(', ');
@@ -1040,6 +1048,7 @@ const restricted: CommandRule = {
           command: { type: 'string', minLength: 1 },
           class: { enum: Object.keys(RESTRICTED_CLASSES) },
           in: { enum: ['forward', 'rollback'] },
+          loop: LOOP_SELECTOR,
           unless: {
             type: 'array',
             minItems: 1,
@@ -1050,7 +1059,7 @@ const restricted: CommandRule = {
       },
     },
     description:
-      'One entry per restriction: `command` (a pattern, as in `cmd/banned`) and/or `class` (`read`, `mutating`, `backup`, `deletes-data`, `secret-read`) pick the commands; `in` (`forward` or `rollback`) limits where; `unless` lists step fields that make it fine (`expect`, `confirm`, `capture`, `evidence` = required evidence, `rollback`: a step-level rollback, and rollback entries themselves); `message` is what the finding says.',
+      'One entry per restriction: `command` (a pattern, as in `cmd/banned`) and/or `class` (`read`, `mutating`, `backup`, `deletes-data`, `secret-read`) pick the commands; `in` (`forward` or `rollback`) and `loop` (`inside` or `outside` a `while`/`until`/`for` loop) limit where; `unless` lists step fields that make it fine (`expect`, `confirm`, `capture`, `evidence` = required evidence, `rollback`: a step-level rollback, and rollback entries themselves); `message` is what the finding says.',
     check: (options) =>
       patternError(
         (options as Restriction[]).flatMap((e) =>
@@ -1070,6 +1079,7 @@ const restricted: CommandRule = {
       const isClass = entry.class ? RESTRICTED_CLASSES[entry.class] : undefined;
       const cmd = ctx.commands.find(
         (c) =>
+          loopMatches(entry.loop, c) &&
           (!pattern || matchesPattern(pattern, c)) &&
           (!isClass || isClass(ctx.tools, c)),
       );

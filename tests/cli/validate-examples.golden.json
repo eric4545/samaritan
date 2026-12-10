@@ -75,6 +75,10 @@
     "valid": true,
     "errors": 0
   },
+  "examples/lint/cache-upgrade-monitor.yaml": {
+    "valid": true,
+    "errors": 0
+  },
   "examples/lint/paired-actions/node-maintenance.yaml": {
     "valid": true,
     "errors": 0

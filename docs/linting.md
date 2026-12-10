@@ -496,6 +496,9 @@ lint:
       message: stage explicit paths
     - pattern: 'AWS_PAGER='      # matches the assignment, any value
       message: use --no-cli-pager instead
+    - pattern: 'sleep *'
+      loop: outside              # a loop's `sleep` is its tick, not a wait
+      message: wait for the state (aws … wait, a status poll), not a fixed time
 
   required:                      # → cmd/required-flag
     - pattern: 'kubectl *'
@@ -600,11 +603,27 @@ lint:
 | `command` | A pattern over the parsed command, matched as in `banned` (whole tokens, `*` any one). |
 | `class` | What the tool profiles say the command does: `read`, `mutating`, `backup`, `deletes-data`, `secret-read`. With `command`, both must hold. |
 | `in` | Only `forward` steps or only `rollback` entries. Default both. |
+| `loop` | Only commands `inside` or `outside` a `while` / `until` / `for` loop (its condition or body). Default both. |
 | `unless` | Step fields that make the command fine: `expect`, `confirm`, `capture`, `evidence` (required evidence), `rollback` (a step-level rollback; a rollback entry counts as one). |
 | `message` | What the finding says after the command. |
 
 An entry needs `command` or `class`. Without entries the rule reports
-nothing. Its severity is the rule's: split entries that need another
+nothing.
+
+#### Bans that depend on a loop (`loop:`)
+
+A `banned` entry, like a `step/restricted` entry, can take `loop: outside`
+or `loop: inside`. The usual case is `sleep`: a fixed `sleep 30` before a
+`describe-stacks` waits for a state and should be `aws … wait` or a status
+poll, but in `while sleep 0.2; do …; done` or `until …; do sleep 5; done` the
+sleep is the loop's clock. `pattern: 'sleep *'` with `loop: outside` reports
+the first and leaves the loops alone, without a suppression comment at each
+one. Without `loop:` the ban applies everywhere, as before.
+
+A command is in a loop when it is in the condition or the body of a
+`while`, `until`, `for` or `select` (a `$( … )` there too). The list of a
+`for` (`for x in $(seq 3)`) and what follows `done` (`done | tee log`) are
+not: they run once. Its severity is the rule's: split entries that need another
 severity into a preset that sets it differently, or use `cmd/banned`.
 
 ### Teaching lint about a tool (`tools`)

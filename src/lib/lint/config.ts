@@ -32,9 +32,14 @@ export interface RuleOptionsSpec {
   check?(options: readonly unknown[]): string | undefined;
 }
 
+/** Where a command sits, for entries that pick commands (`loop: outside`). */
+export type LoopSelector = 'inside' | 'outside';
+
 export interface BannedPattern {
   pattern: string;
   message?: string;
+  /** Only commands inside (or outside) a `while`/`until`/`for` loop. */
+  loop?: LoopSelector;
 }
 
 export interface RequiredFlags {
@@ -101,6 +106,15 @@ export function defaultLintConfig(): LintConfig {
     tools: [],
   };
 }
+
+/** `loop: inside | outside` on an entry that picks commands. */
+export const LOOP_SELECTOR = { enum: ['inside', 'outside'] } as const;
+
+/** Does `cmd` sit where `loop` asks (any place when unset)? */
+export const loopMatches = (
+  loop: LoopSelector | undefined,
+  cmd: { loop: boolean },
+): boolean => loop === undefined || (loop === 'inside') === cmd.loop;
 
 /** A list of non-empty strings (also used by rule option schemas). */
 export const STRING_LIST = {
@@ -271,6 +285,7 @@ const LINT_SCHEMA = {
         properties: {
           pattern: { type: 'string', minLength: 1 },
           message: { type: 'string' },
+          loop: LOOP_SELECTOR,
         },
       },
     },

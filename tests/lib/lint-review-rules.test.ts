@@ -576,3 +576,100 @@ describe('step/restricted: team rules as data', () => {
     assert.strictEqual(found[0].severity, 'warning');
   });
 });
+
+describe("loop: inside | outside on bans (a loop's sleep is its tick)", () => {
+  const config = `lint:
+  banned:
+    - pattern: sleep *
+      loop: outside
+      message: wait for the state, not a fixed time
+`;
+  const step = (name: string, command: string, comment = '') =>
+    `  - name: ${name}\n    type: manual\n${comment}    command: ${JSON.stringify(command)}\n`;
+
+  it('bans a sleep outside a loop, never the tick of a sampling loop', async () => {
+    const findings = await lintFiles(
+      config,
+      OP_HEADER +
+        step('fixed wait', 'sleep 30') +
+        step(
+          'sample',
+          'while sleep 0.2; do echo "$(date +%T) probe"; done | tee -a probe.log',
+        ) +
+        step(
+          'for',
+          'for _ in 1 2 3; do curl -s https://example.com/health; sleep 1; done',
+        ) +
+        step(
+          'then read',
+          'sleep 30 && aws cloudformation describe-stacks --stack-name web-stack',
+        ) +
+        step(
+          'poll',
+          'until kubectl rollout status deploy/web-server; do sleep 5; done',
+        ) +
+        step(
+          'suppressed',
+          'sleep 10',
+          '    # samaritan-lint-disable-next-line cmd/banned\n',
+        ),
+    );
+    const banned = findings.filter((f) => f.ruleId === 'cmd/banned');
+    assert.deepStrictEqual(
+      banned.map((f) => f.message.match(/step "([^"]+)"/)?.[1] ?? f.message),
+      ['fixed wait', 'then read'],
+    );
+  });
+
+  it('without loop: the ban still fires everywhere (zero sleeps)', async () => {
+    const findings = await lintFiles(
+      'lint:\n  banned:\n    - pattern: sleep *\n',
+      OP_HEADER + step('sample', 'while sleep 0.2; do date; done'),
+    );
+    assert.strictEqual(
+      findings.filter((f) => f.ruleId === 'cmd/banned').length,
+      1,
+    );
+  });
+
+  it('loop: inside picks only loop commands', () => {
+    const banned = [{ pattern: 'curl *', loop: 'inside' as const }];
+    fires(
+      'cmd/banned',
+      [s('A', 'while true; do curl https://example.com; done')],
+      { banned },
+    );
+    silent('cmd/banned', [s('A', 'curl https://example.com')], { banned });
+  });
+
+  it('step/restricted entries take the same selector', () => {
+    const restricted = (loop: 'inside' | 'outside') => ({
+      ruleOptions: {
+        'step/restricted': [
+          { command: 'sleep *', loop, message: 'no fixed waits' },
+        ],
+      },
+    });
+    fires('step/restricted', [s('A', 'sleep 30')], restricted('outside'));
+    silent(
+      'step/restricted',
+      [s('A', 'while sleep 1; do date; done')],
+      restricted('outside'),
+    );
+    fires(
+      'step/restricted',
+      [s('A', 'while sleep 1; do date; done')],
+      restricted('inside'),
+    );
+  });
+
+  it('an unknown loop value is a config error', async () => {
+    await assert.rejects(
+      lintFiles(
+        'lint:\n  banned:\n    - pattern: sleep *\n      loop: never\n',
+        OP_HEADER + step('a', 'date'),
+      ),
+      /lint\.banned\.0\.loop: must be equal to one of the allowed values \(inside, outside\)/,
+    );
+  });
+});

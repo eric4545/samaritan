@@ -9,7 +9,8 @@
  * Supported: quotes and escapes, `\`-continuations, `#` comments, newlines and
  * `;` `&&` `||` `|` `&` as command boundaries, `( … )` subshells, `$( … )`
  * substitutions (also inside double quotes, analysed recursively), redirects
- * (`2>&1`, `>>`, `<<<`), and the `if`/`while`/`until`/`for`/`{ }` keywords.
+ * (`2>&1`, `>>`, `<<<`), and the `if`/`while`/`until`/`for`/`{ }` keywords
+ * (loops are tracked: a command in a loop's condition or body is `loop`).
  *
  * Anything else that could hide a command is reported in `unsupported`, never
  * skipped silently: heredocs (the lines after `<<` are not analysed), process
@@ -41,6 +42,11 @@ export interface SimpleCommand {
   prefix: string;
   /** Ended by `&`: runs in the background (`kubectl port-forward … &`). */
   background?: boolean;
+  /**
+   * In the condition or body of a `while` / `until` / `for` / `select`
+   * loop (`while sleep 1; do …; done`): runs once per pass, not once.
+   */
+  loop?: boolean;
   /**
    * Inside a `$( … )` that is the whole value of an assignment
    * (`TMP=$(mktemp -d)`, `export ID=$(…)`): the variable its output goes to.
@@ -376,6 +382,10 @@ export function parseShell(
   lex(text, state);
   /** Token index of a `NAME=$(…)` word → NAME. */
   const assignedBy = new Map<number, string>();
+  /** Open loops: `while`/`until`/`for`/`select` not yet closed by `done`. */
+  let loops = 0;
+  /** Token index of each word → whether it sits in a loop. */
+  const inLoop = new Map<number, boolean>();
 
   const commands: SimpleCommand[] = [];
   const contexts: CommandContext[] = [context];
@@ -409,8 +419,13 @@ export function parseShell(
     });
     const line = words[0]?.line ?? 1;
     while (argv.length > 0 && LEADING_KEYWORDS.has(argv[0])) {
+      if (argv[0] === 'while' || argv[0] === 'until') loops++;
+      if (argv[0] === 'done') loops = Math.max(0, loops - 1);
       argv = argv.slice(1);
     }
+    // `for x in $(seq 3)`: the list is read once, before the first pass.
+    for (const w of words) inLoop.set(w.token, loops > 0);
+    if (argv[0] === 'for' || argv[0] === 'select') loops++;
     const skip =
       argv[0] === 'for' ||
       argv[0] === 'select' ||
@@ -437,6 +452,7 @@ export function parseShell(
         context: current,
         line,
         prefix: lastOp,
+        ...(loops > 0 ? { loop: true } : {}),
       });
     }
     words = [];
@@ -489,11 +505,13 @@ export function parseShell(
   state.nested.forEach((nested, k) => {
     const offset = state.nestedLines[k];
     const assignedTo = assignedBy.get(state.nestedOwners[k]);
+    const looped = inLoop.get(state.nestedOwners[k]);
     for (const cmd of nested.commands) {
       commands.push({
         ...cmd,
         line: cmd.line + offset,
         ...(assignedTo ? { assignedTo: cmd.assignedTo ?? assignedTo } : {}),
+        ...(looped ? { loop: true } : {}),
       });
     }
     for (const u of nested.unsupported) state.unsupported.add(u);

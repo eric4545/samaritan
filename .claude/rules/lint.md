@@ -12,7 +12,7 @@ paths:
 
 | Piece | File | Holds |
 |---|---|---|
-| Lexer | `shell-lexer.ts` | Shell text → simple commands. No expansion, ever (determinism). Marks `background` (ended by `&`) and `assignedTo` (commands inside a `NAME=$( … )` that is the whole value, also after `export`/`local`/`declare`/`readonly`/`typeset`). |
+| Lexer | `shell-lexer.ts` | Shell text → simple commands. No expansion, ever (determinism). Marks `background` (ended by `&`), `loop` (in a `while`/`until`/`for`/`select` condition or body; a `$( … )` there inherits it from its word; a `for` list and what follows `done` do not) and `assignedTo` (commands inside a `NAME=$( … )` that is the whole value, also after `export`/`local`/`declare`/`readonly`/`typeset`). |
 | Command model | `command-model.ts` | argv → executable / options / operands / assignments / redirects, using a `SpecLookup`. Patterns (`banned:`/`required:`). |
 | Tool profiles | `tools/*.ts`, `tools/registry.ts` | Everything lint knows about a program, as data: option spec, verbs that mutate / back up / delete data / read / print a secret / hide their input, resource options, how an invocation names its resource (`resources`, `scopeOptions`, `kindAliases`), output format. |
 | Resource keys | `resource-key.ts` | `resourceKeyOf(cmd, profile)` → `{kind, names, whole, scope}` from a profile's `resources`; `compareKeys` → `same` / `different` / `unknown` (variable on one side, scope on one side, kind `*`). Generic: never names a tool. |
@@ -69,6 +69,11 @@ them. **New per-rule settings go in options, never as a new top-level
 rest of the file. Tool knowledge stays in profiles (`lint.tools`), policy in
 options: `shell/secret-printed` gets the programs that print files from
 `shows_content` and the secret path globs from its options.
+
+Entries that pick commands (`banned`, `step/restricted`) take `loop:
+inside|outside` (`LOOP_SELECTOR`, `loopMatches` in `config.ts`). Context
+selectors go on the entry, never as a tool special case in a rule (a loop's
+`sleep` is not exempt unless the team says `loop: outside`).
 
 `step/restricted` is the data-only way for a team to write its own rule
 (ESLint `no-restricted-syntax`): entries `{command, class, in, unless,

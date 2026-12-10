@@ -7,6 +7,13 @@ All notable changes to this project are documented here. This project follows
 
 ### Added
 
+- **`loop: outside` / `loop: inside` on bans.** A `lint.banned` entry (and a
+  `step/restricted` entry) can apply only to commands outside, or inside, a
+  `while` / `until` / `for` loop. `pattern: 'sleep *'` with `loop: outside`
+  reports a fixed wait (`sleep 30 && aws … describe-stacks`) and leaves the
+  tick of a polling or sampling loop (`while sleep 0.2; do …; done`) alone,
+  with no suppression comment per loop. Without `loop:` a ban applies
+  everywhere, as before.
 - **ESLint-style rule entries in `lint.rules`.** A rule is `id: severity` or
   `id: [severity, ...options]`, and `warn`, `0`, `1` and `2` are accepted as
   in ESLint. Each rule that takes options declares their schema; bad options,

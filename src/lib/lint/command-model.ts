@@ -36,6 +36,8 @@ export interface NormalizedCommand {
   prefix: string;
   /** Ended by `&`. */
   background: boolean;
+  /** In a `while` / `until` / `for` / `select` condition or body. */
+  loop: boolean;
   /** The variable a `NAME=$( … )` around it assigns its output to. */
   assignedTo?: string;
 }
@@ -207,6 +209,7 @@ export function normalizeCommand(
     line: cmd.line,
     prefix: cmd.prefix,
     background: cmd.background === true,
+    loop: cmd.loop === true,
     ...(cmd.assignedTo ? { assignedTo: cmd.assignedTo } : {}),
   };
 }
