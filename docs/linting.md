@@ -238,8 +238,70 @@ back: `aws secretsmanager get-secret-value`, `aws ssm get-parameter
 value into the pane, the captured evidence and `report.md`. Compare it
 instead: pipe it into a digest (`| sha256sum`), `grep -q` or `wc`, capture it
 with `X=$( … )`, redirect it to a file, or read the metadata
-(`describe-secret`, `kubectl get secret web-db` without `-o`). See
-`examples/lint/read-back/` for an operation that does both.
+(`describe-secret`, `kubectl get secret web-db` without `-o`).
+
+### Undo what the run set up
+
+Three more opt-in rules check that a run leaves things as it found them.
+Each is checked per environment, like `flow/read-back`, and matches the two
+halves on the same resource when both name one (`cordon node-1` is not
+released by `uncordon node-2`). When the text cannot compare them (`$WORK`
+against `/tmp/other`, `kill %1`), the undo counts.
+
+`flow/cleanup` (error under `samaritan:all`) flags something set up for the
+run that nothing removes, later in the run or in **any** rollback:
+
+| Set up | Undone by |
+| --- | --- |
+| `TMP=$(mktemp -d)` | `rm -rf "$TMP"` (`${TMP}` is the same variable) |
+| `kubectl run debug --image=busybox` (without `--rm`) | `kubectl delete pod debug` |
+| `kubectl port-forward svc/web 8080:80 &` (in the background) | `kill` / `pkill` |
+| `aws ec2 authorize-security-group-ingress` / `-egress` | `aws ec2 revoke-security-group-ingress` / `-egress` on the same group |
+| `aws iam create-access-key` | `aws iam delete-access-key` for the same user |
+| `ID=$(amtool silence add …)` | `amtool silence expire "$ID"` |
+
+`flow/hold-release` (error under `samaritan:all`) flags something paused that
+nothing resumes:
+
+| Hold | Release |
+| --- | --- |
+| `kubectl cordon` / `drain` | `kubectl uncordon` (same node) |
+| `kubectl rollout pause` | `kubectl rollout resume` |
+| `aws autoscaling suspend-processes` / `enter-standby` | `resume-processes` / `exit-standby` |
+| `aws elbv2 deregister-targets` | `aws elbv2 register-targets` |
+| `systemctl stop` / `disable` / `mask` (also `service … stop`) | `start` or `restart` / `enable` / `unmask` |
+| `mysql -e 'SET GLOBAL read_only = ON'` | `… read_only = OFF` |
+| `crontab -r` | `crontab <file>` |
+
+A release in a rollback is enough: an abort after the hold runs it. If you
+leave something in place on purpose, say so once for the team with
+`keep: true` (see `pairs` below), or for one step with
+`# samaritan-lint-disable-next-line flow/cleanup -- <why>`.
+
+`flow/restore-original` (warning under `samaritan:all`) flags a value put
+back by hand when nothing recorded the old one:
+
+```yaml
+- name: Pause the worker
+  command: kubectl -n batch scale deployment/batch-worker --replicas=0
+- name: Resume the worker
+  command: kubectl -n batch scale deployment/batch-worker --replicas=3   # was it 3?
+```
+
+Record it first with a read of the same resource, before the change: save it
+to a file (`kubectl get deployment/batch-worker -o yaml > before.yaml`), keep
+the read as required evidence, or `capture:` it and put back `${NAME}`. A
+capture the restore does not use is not enough: the message names it ("step
+"Record replicas" captured it as `${REPLICAS}`: put that back instead"). A
+later set counts as a restore when it is in a rollback, or when the first set
+turned the thing off (`0`, `false`, `off`); `--replicas=3` then `6` then `10`
+is a rollout, not a restore. Built in: `kubectl scale --replicas`, `kubectl
+set image|env`, `aws autoscaling update-auto-scaling-group`
+(`--desired-capacity`, `--min-size`, `--max-size`), `aws ecs update-service
+--desired-count`.
+
+`examples/lint/paired-actions/` has two operations that pass all five rules,
+and lists in each file how to break them.
 
 The opt-in ordering rules match identifiers where the command writes them: a
 snapshot counts as the backup only for the resource it names
@@ -446,6 +508,31 @@ lint:
 `web-ctl --cluster c1 status --app web-server` in the same or the next step,
 and not by `status --app api-gateway` or `--cluster c2`.
 
+Pairs and settings work the same way, and `keep` turns a built-in pair off
+for your team:
+
+```yaml
+lint:
+  tools:
+    - binaries: [web-ctl]
+      mutating: ['freeze|unfreeze|scale']
+      resources:
+        - kind: app
+          name_options: [--app]
+      pairs:
+        - family: hold
+          open: freeze
+          close: unfreeze             # `freeze --app x` needs `unfreeze --app x`
+      settings:
+        - verb: scale
+          options: [--count]          # `--count 0` … `--count 4` is a restore
+    - binaries: [kubectl]
+      pairs:
+        - family: cleanup
+          open: run
+          keep: true                  # our debug pods are reaped by a policy
+```
+
 | Key | Meaning |
 | --- | --- |
 | `binaries` | Program names the profile applies to (required). |
@@ -461,6 +548,13 @@ and not by `status --app api-gateway` or `--cluster c2`.
 | `kind_aliases` | Kind spellings folded to one (`dep: deployment`). |
 | `read_back_exempt` | Mutating verbs that need no read-back. |
 | `secret_reads` / `hides_input` | Verbs that print a secret's value, and verbs that consume their input without printing it (`shell/secret-printed`). |
+| `pairs` | Set-up / undo pairs (`flow/cleanup`, `flow/hold-release`): `family` (`cleanup` or `hold`), `open` and `close` verbs, `close_binaries` (programs that close it; default the profile's), `keep: true` (an `open` left in place on purpose needs no `close`). |
+| `settings` | Values a later step may put back (`flow/restore-original`): `verb`, `options` (whose value is the setting; they take a value), `operand_pattern` (a regex over `name=value` operands: group 1 the setting, group 2 its value). |
+
+A verb object can also say `background: true` (the command ends with `&`) or
+`without_option: --rm` (the option is absent), and a `resources` entry
+`from_assignment: true` (the name is the variable a `NAME=$( … )` assigns,
+`$NAME`).
 
 A verb is words matched against the start of the operands: `*` inside a word
 is any text, `|` separates alternatives, a lone `*` is any one word, `''` is

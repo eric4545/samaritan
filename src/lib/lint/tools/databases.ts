@@ -42,6 +42,14 @@ export const MYSQL: ToolProfile = {
     valueOptions: ['-u', '-h', '-P', '-e', '-D', '--user', '--host'],
     attachedValueOnly: ['-p'],
   },
+  // A read-only server rejects every write until it is switched back.
+  pairs: [
+    {
+      family: 'hold',
+      open: { option: '-e', matches: '\\bread_only\\s*=\\s*(on|1|true)\\b' },
+      close: { option: '-e', matches: '\\bread_only\\s*=\\s*(off|0|false)\\b' },
+    },
+  ],
 };
 
 /** The mysql family's admin tools: same option parsing, no SQL. */

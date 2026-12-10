@@ -2,7 +2,7 @@ import { AWS } from './aws';
 import { DB_ADMIN, DUMPS, MYSQL, MYSQL_TOOLS, PSQL, REDIS } from './databases';
 import { GIT } from './git';
 import { HELM, KUBECTL, VELERO } from './kubernetes';
-import { CONTAINERS, SERVICE, SYSTEMCTL, TERRAFORM } from './services';
+import { AMTOOL, CONTAINERS, SERVICE, SYSTEMCTL, TERRAFORM } from './services';
 import {
   CRONTAB,
   CURL,
@@ -14,6 +14,7 @@ import {
   GREP,
   HEAD_TAIL,
   JQ,
+  MKTEMP,
   RM,
   SED,
   SET,
@@ -40,11 +41,13 @@ export const BUILTIN_PROFILES: readonly ToolProfile[] = [
   DB_ADMIN,
   SYSTEMCTL,
   SERVICE,
+  AMTOOL,
   TERRAFORM,
   CONTAINERS,
   FILE_AND_PROCESS,
   FILE_CHANGES,
   FILE_MODES,
+  MKTEMP,
   RM,
   FILE_READS,
   HEAD_TAIL,

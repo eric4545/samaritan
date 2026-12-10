@@ -51,6 +51,12 @@ export function verbMatches(verb: Verb, cmd: NormalizedCommand): boolean {
   }
   if (v.redirect && !cmd.redirects.some((r) => /^\d*>>?$/.test(r.op)))
     return false;
+  if (v.background && !cmd.background) return false;
+  if (
+    v.withoutOption !== undefined &&
+    cmd.options.some((o) => o.name === v.withoutOption)
+  )
+    return false;
   return true;
 }
 

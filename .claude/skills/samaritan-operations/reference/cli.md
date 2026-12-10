@@ -53,7 +53,18 @@ directory or example ships with this repo today.
   `apply -f`) passes; `rm` exempt), opt-in `shell/secret-printed`
   (`get-secret-value`, `ssm get-parameter --with-decryption`, `kubectl get
   secret -o yaml|json|jsonpath` not piped into a digest / `grep -q` / `wc`,
-  not in `$( )`, not redirected), expect vs command
+  not in `$( )`, not redirected), opt-in `flow/cleanup` and
+  `flow/hold-release` (errors under all: profile `pairs` — mktemp→rm,
+  `kubectl run` w/o `--rm`→delete, background `port-forward &`→kill, SG
+  authorize→revoke, iam access key, amtool silence add→expire;
+  cordon/drain→uncordon, rollout pause→resume, ASG suspend/standby, elbv2
+  deregister→register, systemctl stop/disable/mask, mysql read_only ON→OFF,
+  `crontab -r`; the close may be a later step or ANY rollback, same resource
+  when both name one, per env, `keep: true` exempts), opt-in
+  `flow/restore-original` (a restore — a rollback set, or a later set after
+  a 0/false/off one — of a written value with no earlier read of the same
+  resource saved to a file or as required evidence; a `capture:` counts only
+  when the restore uses `${NAME}`, an unused one is named), expect vs command
   (`expect/contains-vs-matches`, `json-shape`, `multiline-contains`),
   instruction prose (`instruction/vague-decision`: "consider pausing",
   "surface them", "as needed"/"as appropriate"/"if necessary" next to an
@@ -122,7 +133,10 @@ directory or example ships with this repo today.
   entry: `kind`, `kind_at`, `kind_prefix`, `name_at`, `name_rest`,
   `name_options`, `name_options_match`, `name_matches`, `name_pattern`),
   `scope_options`, `kind_aliases`, `read_back_exempt`, `secret_reads`,
-  `hides_input`). Teams add/extend with `lint.tools` (`binaries`,
+  `hides_input`, `pairs` (`family`, `open`, `close`, `close_binaries`,
+  `keep`), `settings` (`verb`, `options`, `operand_pattern`); verb objects
+  also take `background` and `without_option`, resources
+  `from_assignment`). Teams add/extend with `lint.tools` (`binaries`,
   `value_options`, `verb_depth`, …; name and scope options take a value
   automatically); verbs: words vs operands, `*` in a word,
   `a|b`, lone `*` = a word, `''` = any; or `{verb, option, matches,

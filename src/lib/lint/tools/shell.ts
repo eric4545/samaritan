@@ -39,8 +39,24 @@ export const RM: ToolProfile = {
   id: 'rm',
   binaries: ['rm', 'rmdir'],
   spec: { combineShort: true },
-  // Removing a file needs no read-back; cleanup pairs are another rule.
+  // Removing a file needs no read-back; it is what closes a cleanup pair.
   readBackExempt: [''],
+  resources: [{ kind: 'path', nameAt: 0, nameRest: true }],
+};
+
+/** `TMP=$(mktemp -d)`: a temporary path the run must remove. */
+export const MKTEMP: ToolProfile = {
+  id: 'mktemp',
+  binaries: ['mktemp'],
+  resources: [{ kind: 'path', fromAssignment: true }],
+  pairs: [
+    {
+      family: 'cleanup',
+      open: '',
+      close: '',
+      closeBinaries: ['rm', 'rmdir'],
+    },
+  ],
 };
 
 /** Programs that read the files they are given. */
@@ -121,6 +137,8 @@ export const CRONTAB: ToolProfile = {
   reads: [{ option: '-l' }],
   // The table as a whole: `crontab -l` shows what `crontab my.cron` set.
   resources: [{ kind: 'crontab' }],
+  // `crontab -r` stops every job until a table is installed again.
+  pairs: [{ family: 'hold', open: { option: '-r' }, close: '*' }],
 };
 
 export const SED: ToolProfile = {

@@ -46,6 +46,10 @@ export type Verb =
       anyOperand?: string[];
       /** The command writes its output to a file (`> file`). */
       redirect?: boolean;
+      /** The command runs in the background (ends with `&`). */
+      background?: boolean;
+      /** This option is absent (`kubectl run` without `--rm`). */
+      withoutOption?: string;
     };
 
 /**
@@ -76,10 +80,45 @@ export interface ResourceRule {
   /** Operands matching this regex are names (`^s3://`). */
   nameMatches?: string;
   /**
+   * The name is the variable the command's output is assigned to:
+   * `TMP=$(mktemp -d)` names `$TMP`.
+   */
+  fromAssignment?: boolean;
+  /**
    * Regex applied to each name; group 1 is the name kept
    * (`^(.+?)(?:\.service)?$` makes `nginx.service` and `nginx` one name).
    */
   namePattern?: string;
+}
+
+/**
+ * Something one invocation sets up that a later one must undo
+ * (`flow/cleanup`, `flow/hold-release`). Open and close are matched on the
+ * same resource when both commands name one.
+ */
+export interface ActionPair {
+  /** `cleanup`: temporary → remove; `hold`: pause → resume. */
+  family: 'cleanup' | 'hold';
+  /** Invocations of this profile's programs that open the pair. */
+  open: Verb;
+  /** Invocations that close it (unset only with `keep`). */
+  close?: Verb;
+  /** Programs that close it (default: this profile's programs). */
+  closeBinaries?: string[];
+  /** Left in place on purpose: an `open` matching this needs no close. */
+  keep?: boolean;
+}
+
+/**
+ * An invocation that sets a value a later step may put back
+ * (`flow/restore-original`): `kubectl scale --replicas=0` … `--replicas=3`.
+ */
+export interface SettingSpec {
+  verb: Verb;
+  /** Options whose value is the setting (`--replicas`). */
+  options?: string[];
+  /** Operands `name=value`: group 1 names the setting, group 2 is its value. */
+  operandPattern?: string;
 }
 
 export interface ToolProfile {
@@ -129,6 +168,10 @@ export interface ToolProfile {
    * (`sha256sum`, `grep -q`): a secret piped into one is not shown.
    */
   hidesInput?: Verb[];
+  /** Set-up / undo pairs. */
+  pairs?: ActionPair[];
+  /** Invocations that set a value a later step may put back. */
+  settings?: SettingSpec[];
   /** How the command declares its output format. */
   output?: {
     /** Option whose value is the format (`-o`, `--output`). */

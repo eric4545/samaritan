@@ -1,6 +1,12 @@
 import type { CaptureRule, Step } from '../../models/operation';
 import { stepDisplayName } from '../step-walk';
-import { baseName, describeCommand, isBackup, mentionsAny } from './classify';
+import {
+  baseName,
+  describeCommand,
+  isBackup,
+  mentionsAny,
+  redirectsStdout,
+} from './classify';
 import { hasOption, type NormalizedCommand } from './command-model';
 import { compareKeys, describeKey, type ResourceKey } from './resource-key';
 import {
@@ -19,6 +25,7 @@ import {
   templateRefs,
 } from './rule-types';
 import { awsOperation } from './tools/aws';
+import type { OpenedPair } from './tools/registry';
 
 // ── helpers ─────────────────────────────────────────────────────────────────
 
@@ -393,6 +400,257 @@ const readBack: OperationRule = {
       );
     }
     return hits;
+  },
+};
+
+// ── set-up / undo pairs: what a run opens, it closes ────────────────────────
+
+/** Rollback entries (step-level and the operation plan) that run in `env`. */
+function rollbackStepsIn(
+  ctx: OperationRuleContext,
+  env: string | undefined,
+): StepInfo[] {
+  return ctx.all.filter(
+    (info) =>
+      info.rollback && info.text && (env === undefined || runsIn(info, env)),
+  );
+}
+
+/** `kubectl uncordon`, `aws ec2 revoke-security-group-ingress`, `rm`. */
+function closeHint(opened: OpenedPair): string {
+  const close = opened.pair.close;
+  const verb = typeof close === 'string' ? close : (close?.verb ?? '');
+  const words = verb
+    .split(/\s+/)
+    .filter((w) => w !== '' && w !== '*')
+    .map((w) => w.split('|')[0]);
+  return [opened.closeBinaries[0], ...words].join(' ');
+}
+
+/** Environments named in a message when they are not all of them. */
+function envSuffix(ctx: OperationRuleContext, missed: string[]): string {
+  return missed.length > 0 &&
+    missed[0] !== '' &&
+    missed.length < ctx.environments.length
+    ? ` in ${missed.map((e) => `'${e}'`).join(', ')}`
+    : '';
+}
+
+/** Close keys that may name what the open set up (unknown counts). */
+function sameResource(
+  ctx: OperationRuleContext,
+  key: ResourceKey | undefined,
+  closer: NormalizedCommand,
+): boolean {
+  if (!key || (!key.whole && key.names.length === 0)) return true;
+  const other = ctx.tools.resourceKey(closer);
+  if (!other || (!other.whole && other.names.length === 0)) return true;
+  return compareKeys(key, other) !== 'different';
+}
+
+function pairRule(
+  family: 'cleanup' | 'hold',
+  meta: Omit<OperationRule, 'kind' | 'check'>,
+  verb: string,
+): OperationRule {
+  return {
+    kind: 'operation',
+    ...meta,
+    check(ctx) {
+      const envs: (string | undefined)[] =
+        ctx.environments.length > 0 ? ctx.environments : [undefined];
+      const seen = new Map<
+        NormalizedCommand,
+        {
+          info: StepInfo;
+          opened: OpenedPair;
+          key?: ResourceKey;
+          missed: string[];
+        }
+      >();
+      for (const env of envs) {
+        const steps = commandStepsIn(ctx, env);
+        const rollbacks = rollbackStepsIn(ctx, env).flatMap((r) => r.commands);
+        steps.forEach((info, k) => {
+          info.commands.forEach((cmd, c) => {
+            const opened = ctx.tools
+              .pairsOpenedBy(cmd)
+              .find((o) => o.pair.family === family);
+            if (!opened) return;
+            const key = ctx.tools.resourceKey(cmd);
+            const entry = seen.get(cmd) ?? { info, opened, key, missed: [] };
+            seen.set(cmd, entry);
+            const later = [
+              ...info.commands.slice(c + 1),
+              ...steps.slice(k + 1).flatMap((s) => s.commands),
+              ...rollbacks,
+            ];
+            const closed = later.some(
+              (x) => ctx.tools.closes(opened, x) && sameResource(ctx, key, x),
+            );
+            if (!closed) entry.missed.push(env ?? '');
+          });
+        });
+      }
+      const hits: RuleHit[] = [];
+      for (const [cmd, { info, opened, key, missed }] of seen) {
+        if (missed.length === 0) continue;
+        const what =
+          key && (key.whole || key.names.length > 0)
+            ? ` ${describeKey(key)}`
+            : ' something';
+        hits.push(
+          commandHit(
+            info,
+            cmd,
+            `\`${describeCommand(cmd, ctx.tools)}\` ${verb}${what}, and nothing ${family === 'hold' ? 'releases' : 'undoes'} it (\`${closeHint(opened)}\`) later in the run or in a rollback${envSuffix(ctx, missed)}`,
+          ),
+        );
+      }
+      return hits;
+    },
+  };
+}
+
+const cleanup = pairRule(
+  'cleanup',
+  {
+    id: 'flow/cleanup',
+    tier: 2,
+    defaultSeverity: 'off',
+    presetSeverity: 'error',
+    inValidate: 'warning',
+    description:
+      'Something set up for the run and never removed: a temporary path (`TMP=$(mktemp -d)` with no `rm -rf "$TMP"`), a debug pod (`kubectl run` without `--rm`), a background `kubectl port-forward … &`, a temporary security-group rule (`authorize-security-group-ingress` with no `revoke-…`), an access key, an Alertmanager silence. The undo may be a later step or any rollback; checked per environment. A team marks a pair it keeps on purpose with `keep: true`.',
+  },
+  'sets up',
+);
+
+const holdRelease = pairRule(
+  'hold',
+  {
+    id: 'flow/hold-release',
+    tier: 2,
+    defaultSeverity: 'off',
+    presetSeverity: 'error',
+    inValidate: 'warning',
+    description:
+      'Something paused and never resumed: `kubectl cordon`/`drain` with no `uncordon`, `rollout pause` with no `rollout resume`, `autoscaling suspend-processes` with no `resume-processes`, `elbv2 deregister-targets` with no `register-targets`, `systemctl stop`/`disable`/`mask` with no start/enable/unmask, a server set `read_only = ON`, `crontab -r`. The release may be a later step or any rollback (an abort after the hold runs it); checked per environment.',
+  },
+  'holds',
+);
+
+// ── restore the value that was there, not a written one ─────────────────────
+
+/** A value that turns something off: a later set of it is a restore. */
+const OFF_VALUE = /^(0|false|off|none|disabled?)$/i;
+
+/**
+ * The read kept what it printed where the operator can type it back from: a
+ * file or required evidence. A `capture:` counts only by being used: the
+ * restore then names `${NAME}` and is not a written value.
+ */
+function recordsValue(info: StepInfo, cmd: NormalizedCommand): boolean {
+  return (
+    redirectsStdout(cmd) || (info.step as Step).evidence?.required === true
+  );
+}
+
+/** `capture:` names of a step. */
+const capturedNames = (info: StepInfo): string[] =>
+  Object.keys((info.step as Step).capture ?? {});
+
+const restoreOriginal: OperationRule = {
+  kind: 'operation',
+  id: 'flow/restore-original',
+  tier: 3,
+  defaultSeverity: 'off',
+  presetSeverity: 'warning',
+  inValidate: 'warning',
+  description:
+    'A value put back by hand: `kubectl scale --replicas=0` … `--replicas=3`, `set image web=…:1.26` in a rollback, `update-auto-scaling-group --desired-capacity 4`, when nothing recorded the value before it was changed. Record it first with a read of the same resource: `capture:` it and put back `${NAME}` (a capture the restore does not use is named in the message), save it to a file (`> before.yaml`), or keep it as required evidence. A later set counts as a restore when it is in a rollback, or when the first set turned the thing off (`0`, `false`); scaling 3 → 5 → 10 is a rollout, not a restore.',
+  check(ctx) {
+    const envs: (string | undefined)[] =
+      ctx.environments.length > 0 ? ctx.environments : [undefined];
+    const seen = new Map<
+      NormalizedCommand,
+      { info: StepInfo; message: string; missed: string[] }
+    >();
+    for (const env of envs) {
+      type Entry = {
+        info: StepInfo;
+        cmd: NormalizedCommand;
+        key: ResourceKey;
+        rollback: boolean;
+      };
+      const ordered: Entry[] = [];
+      const reads: { info: StepInfo; cmd: NormalizedCommand; at: number }[] =
+        [];
+      for (const info of commandStepsIn(ctx, env)) {
+        for (const cmd of info.commands) {
+          if (ctx.tools.isRead(cmd))
+            reads.push({ info, cmd, at: ordered.length });
+          const key = ctx.tools.resourceKey(cmd);
+          if (key && key.names.length > 0 && ctx.tools.settingsOf(cmd).length)
+            ordered.push({ info, cmd, key, rollback: false });
+        }
+      }
+      const forwardCount = ordered.length;
+      for (const info of rollbackStepsIn(ctx, env)) {
+        for (const cmd of info.commands) {
+          const key = ctx.tools.resourceKey(cmd);
+          if (key && key.names.length > 0 && ctx.tools.settingsOf(cmd).length)
+            ordered.push({ info, cmd, key, rollback: true });
+        }
+      }
+      for (let b = 0; b < ordered.length; b++) {
+        const restore = ordered[b];
+        for (let a = 0; a < Math.min(b, forwardCount); a++) {
+          const first = ordered[a];
+          if (compareKeys(first.key, restore.key) !== 'same') continue;
+          const before = ctx.tools.settingsOf(first.cmd);
+          const put = ctx.tools
+            .settingsOf(restore.cmd)
+            .filter((v) => before.some((w) => w.setting === v.setting))
+            .find(
+              (v) =>
+                restore.rollback ||
+                before.some(
+                  (w) => w.setting === v.setting && OFF_VALUE.test(w.value),
+                ),
+            );
+          if (!put || put.value.includes('$')) continue;
+          const earlier = reads.filter(
+            (r) =>
+              r.at <= a &&
+              (r.info !== first.info ||
+                first.info.commands.indexOf(r.cmd) <
+                  first.info.commands.indexOf(first.cmd)) &&
+              compareKeys(
+                first.key,
+                ctx.tools.resourceKey(r.cmd) ?? first.key,
+              ) !== 'different',
+          );
+          if (earlier.some((r) => recordsValue(r.info, r.cmd))) continue;
+          const captured = earlier.flatMap((r) => capturedNames(r.info));
+          const advice =
+            captured.length > 0
+              ? `step "${earlier.find((r) => capturedNames(r.info).length > 0)?.info.stepName}" captured it as ${captured.map((n) => `\`\${${n}}\``).join(', ')}: put that back instead`
+              : `nothing recorded the value before step "${first.info.stepName}" changed it; read it first and \`capture:\` it, save it to a file, or keep the read as required evidence`;
+          const entry = seen.get(restore.cmd) ?? {
+            info: restore.info,
+            message: `\`${describeCommand(restore.cmd, ctx.tools)}\` puts ${describeKey(restore.key)} back to a written value (\`${put.setting.startsWith('-') ? `${put.setting} ${put.value}` : `${put.setting}=${put.value}`}\`), but ${advice}`,
+            missed: [],
+          };
+          seen.set(restore.cmd, entry);
+          if (!entry.missed.includes(env ?? '')) entry.missed.push(env ?? '');
+          break;
+        }
+      }
+    }
+    return [...seen].map(([cmd, { info, message, missed }]) =>
+      commandHit(info, cmd, `${message}${envSuffix(ctx, missed)}`),
+    );
   },
 };
 
@@ -972,6 +1230,9 @@ export const FLOW_RULES: OperationRule[] = [
   sessionUndeclared,
   mutateWithoutVerify,
   readBack,
+  cleanup,
+  holdRelease,
+  restoreOriginal,
   noRollbackOnMutate,
   stsBeforeMutate,
   waitAfterAsync,

@@ -119,3 +119,50 @@ describe('parseShell: token-shape contract', () => {
     assert.deepStrictEqual(parseShell('cat <<< "x"').unsupported, []);
   });
 });
+
+describe('parseShell: background and assigned substitutions', () => {
+  const shape = (text: string) =>
+    parseShell(text).commands.map((c) => [
+      c.argv[0] ?? '',
+      c.background === true,
+      c.assignedTo ?? null,
+    ]);
+
+  it('marks a command ended by & as background, not the next one', () => {
+    assert.deepStrictEqual(
+      shape('kubectl port-forward svc/web 8080:80 & sleep 2; curl x'),
+      [
+        ['kubectl', true, null],
+        ['sleep', false, null],
+        ['curl', false, null],
+      ],
+    );
+    assert.deepStrictEqual(shape('a && b'), [
+      ['a', false, null],
+      ['b', false, null],
+    ]);
+  });
+
+  it('names the variable a whole $( … ) is assigned to', () => {
+    assert.deepStrictEqual(shape('TMP=$(mktemp -d) && cp a "$TMP"'), [
+      ['', false, null],
+      ['cp', false, null],
+      ['mktemp', false, 'TMP'],
+    ]);
+    assert.deepStrictEqual(shape('export ID="$(amtool silence add a=b)"'), [
+      ['export', false, null],
+      ['amtool', false, 'ID'],
+    ]);
+  });
+
+  it('does not name one inside a longer value or an argument', () => {
+    assert.deepStrictEqual(shape('X=$(hostname)-a'), [
+      ['', false, null],
+      ['hostname', false, null],
+    ]);
+    assert.deepStrictEqual(shape('echo "$(date)"'), [
+      ['echo', false, null],
+      ['date', false, null],
+    ]);
+  });
+});

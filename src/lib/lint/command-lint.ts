@@ -1,4 +1,9 @@
-import { describeCommand, editDistance, shellVarsIn } from './classify';
+import {
+  describeCommand,
+  editDistance,
+  redirectsStdout,
+  shellVarsIn,
+} from './classify';
 import {
   compilePattern,
   hasOption,
@@ -175,10 +180,6 @@ const envEcho: CommandRule = {
     return hits;
   },
 };
-
-/** Writes stdout to a file (`> out`, `>> out`, `1> out`, `&> out`). */
-const redirectsStdout = (cmd: NormalizedCommand): boolean =>
-  cmd.redirects.some((r) => /^(1?>>?|&>>?|>\|)$/.test(r.op));
 
 const secretPrinted: CommandRule = {
   kind: 'command',

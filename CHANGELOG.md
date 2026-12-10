@@ -28,7 +28,27 @@ All notable changes to this project are documented here. This project follows
   `resources` (how an invocation names its kind and name), `scope_options`,
   `kind_aliases`, `read_back_exempt`, `secret_reads` and `hides_input`, so a
   team's own CLI is checked like `kubectl`. See `docs/linting.md` and
-  `examples/lint/read-back/`.
+  `examples/lint/paired-actions/`.
+- **Undo what the run set up (`flow/cleanup`, `flow/hold-release`,
+  opt-in, errors under `samaritan:all`).** A temporary path
+  (`TMP=$(mktemp -d)`), a debug pod without `--rm`, a background
+  `port-forward`, a temporary security-group rule, an access key or an
+  Alertmanager silence must be removed later in the run or in any rollback;
+  a `cordon`/`drain`, `rollout pause`, suspended autoscaling, deregistered
+  targets, a stopped/disabled/masked unit, a read-only MySQL or `crontab -r`
+  must be released the same way. The two halves must name the same resource
+  when both name one; checked per environment. `keep: true` on a team pair
+  marks one left in place on purpose.
+- **Put back the value that was there (`flow/restore-original`, opt-in).**
+  `scale --replicas=0` then `--replicas=3`, or a rollback that sets a
+  written image tag, is flagged unless a read of the same resource saved the
+  old value to a file or as required evidence first, or the restore puts back
+  the captured `${NAME}` (an unused capture is named in the message). Scaling
+  3 → 6 is a rollout, not a restore.
+- **The lint parser sees background jobs and assigned substitutions.** A
+  command ended by `&` and the commands inside `NAME=$( … )` (also after
+  `export`/`local`) carry that, so tool profiles can match
+  `{ background: true }` and name a resource `$NAME` (`from_assignment`).
 
 - **A minimal Markdown manual.** `generate manual --env <name> --minimal`
   writes a plain cheat sheet: a one-line `#` heading per step, the raw

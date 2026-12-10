@@ -193,6 +193,38 @@ describe('family B: cases that must not fire', () => {
       s('kubectl get deploy/web-server'),
     ]);
   });
+  it('flow/cleanup / hold-release: undone later or in a rollback', () => {
+    silent('flow/cleanup', [
+      s('TMP=$(mktemp -d) && tar -xf app.tar -C "$TMP"'),
+      s('rm -rf "${TMP}"'),
+    ]);
+    silent('flow/cleanup', [s('kubectl run debug --image=busybox --rm -it')]);
+    silent('flow/cleanup', [s('kubectl port-forward svc/web 8080:80')]);
+    silent('flow/hold-release', [
+      s('kubectl cordon node-1', {
+        rollback: [{ command: 'kubectl uncordon node-1' }],
+      }),
+    ]);
+    silent('flow/hold-release', [
+      s('kubectl drain node-1'),
+      s('kubectl uncordon node-1'),
+    ]);
+  });
+  it('flow/restore-original: recorded, a variable, or a rollout', () => {
+    silent('flow/restore-original', [
+      s('kubectl get deploy/web -o yaml > /tmp/web.before.yaml'),
+      s('kubectl scale deploy/web --replicas=0'),
+      s('kubectl scale deploy/web --replicas=3'),
+    ]);
+    silent('flow/restore-original', [
+      s('kubectl scale deploy/web --replicas=0'),
+      s('kubectl scale deploy/web --replicas=${ORIG}'),
+    ]);
+    silent('flow/restore-original', [
+      s('kubectl scale deploy/web --replicas=3'),
+      s('kubectl scale deploy/web --replicas=6'),
+    ]);
+  });
   it('shell/secret-printed: the value is hashed, captured or not read', () => {
     silent('shell/secret-printed', [
       s(

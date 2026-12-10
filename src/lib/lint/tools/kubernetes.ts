@@ -98,6 +98,7 @@ export const KUBECTL: ToolProfile = {
     { verb: 'create secret|service *', kindAt: 1, nameAt: 3 },
     { verb: 'rollout|set *', kindAt: 2 },
     { verb: 'cordon|uncordon|drain', kind: 'node', nameAt: 1, nameRest: true },
+    { verb: 'run', kind: 'pod', nameAt: 1 },
     {
       verb: 'get|describe|wait|create|delete|scale|patch|replace|edit|label|annotate|expose|autoscale',
       kindAt: 1,
@@ -105,6 +106,27 @@ export const KUBECTL: ToolProfile = {
   ],
   scopeOptions: [['-n', '--namespace'], ['--context'], ['--kubeconfig']],
   kindAliases: KUBECTL_KIND_ALIASES,
+  pairs: [
+    { family: 'hold', open: 'cordon|drain', close: 'uncordon' },
+    { family: 'hold', open: 'rollout pause', close: 'rollout resume' },
+    // A debug pod started without `--rm` stays until someone deletes it.
+    {
+      family: 'cleanup',
+      open: { verb: 'run', withoutOption: '--rm' },
+      close: 'delete',
+    },
+    // A port-forward sent to the background keeps the port open.
+    {
+      family: 'cleanup',
+      open: { verb: 'port-forward', background: true },
+      close: '',
+      closeBinaries: ['kill', 'pkill'],
+    },
+  ],
+  settings: [
+    { verb: 'scale', options: ['--replicas'] },
+    { verb: 'set image|env', operandPattern: '^([A-Za-z_][\\w.-]*)=(.*)$' },
+  ],
   // `-o yaml|json|jsonpath|go-template` prints the data; the table and
   // `-o name` / `-o wide` do not.
   secretReads: [

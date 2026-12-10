@@ -12,7 +12,7 @@ paths:
 
 | Piece | File | Holds |
 |---|---|---|
-| Lexer | `shell-lexer.ts` | Shell text → simple commands. No expansion, ever (determinism). |
+| Lexer | `shell-lexer.ts` | Shell text → simple commands. No expansion, ever (determinism). Marks `background` (ended by `&`) and `assignedTo` (commands inside a `NAME=$( … )` that is the whole value, also after `export`/`local`/`declare`/`readonly`/`typeset`). |
 | Command model | `command-model.ts` | argv → executable / options / operands / assignments / redirects, using a `SpecLookup`. Patterns (`banned:`/`required:`). |
 | Tool profiles | `tools/*.ts`, `tools/registry.ts` | Everything lint knows about a program, as data: option spec, verbs that mutate / back up / delete data / read / print a secret / hide their input, resource options, how an invocation names its resource (`resources`, `scopeOptions`, `kindAliases`), output format. |
 | Resource keys | `resource-key.ts` | `resourceKeyOf(cmd, profile)` → `{kind, names, whole, scope}` from a profile's `resources`; `compareKeys` → `same` / `different` / `unknown` (variable on one side, scope on one side, kind `*`). Generic: never names a tool. |
@@ -27,7 +27,9 @@ Ask `ctx.tools` (a `ToolRegistry`: built-in profiles + the team's
 `lint.tools`): `isMutating`, `isBackup` (via `classify.ts`), `isDataDeletion`,
 `resourceIds`, `outputFormat`, `verbDepth`, `specOf`, and for pairing two
 commands about one resource `isRead`, `needsReadBack`, `resourceKey`,
-`sameTool`, `isSecretRead`, `hidesInput`. `resourceIds` (loose, used by the
+`sameTool`, `isSecretRead`, `hidesInput`, `pairsOpenedBy` / `closes`
+(set-up / undo pairs; a matching `keep` pair returns none), `settingsOf`
+(values a restore puts back). `resourceIds` (loose, used by the
 ordering heuristics) and `resourceKey` (kind + names + scope, used by
 `flow/read-back`) are separate on purpose: changing `resourceIds` moves the
 output of existing rules. To teach lint a tool,
@@ -91,3 +93,23 @@ whenever they are not all of the operation's environments. Forward steps only: r
 `confirm` never counts (product decision: it checks the command's own
 output). New tool knowledge goes in the profile (`reads`, `resources`), not in
 the rule.
+
+## `flow/cleanup`, `flow/hold-release`, `flow/restore-original`
+
+One implementation for the two pair rules (`pairRule(family, …)`): every
+forward command that `pairsOpenedBy` (per env, `commandStepsIn`) must be
+followed by a command that `closes` it, later in its step, in a later step,
+or in ANY rollback entry that runs in that env (`rollbackStepsIn`), with
+`sameResource` (no key or no names on either side → counts; else
+`compareKeys !== 'different'`). `keep: true` is resolved in the registry, so
+the rules never see a kept open.
+
+`flow/restore-original`: per env, every command with `settingsOf` and a key
+with names, forward first then rollback entries. A later one B restores an
+earlier forward one A when the keys are `same` and they share a setting, and
+B is a rollback entry or A set it to `0`/`false`/`off`/`none`/`disabled`.
+A restore whose value holds `$` is fine. Else it needs an earlier read
+(`isRead`, before A, key not `different`) that redirected stdout to a file or
+whose step requires evidence. A `capture:` alone does NOT count (product
+decision: a capture is used by putting back `${NAME}`); the message names it.
+

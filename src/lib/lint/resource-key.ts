@@ -39,6 +39,7 @@ function applyPattern(names: string[], pattern?: string): string[] {
 }
 
 const hasNameSource = (rule: ResourceRule): boolean =>
+  rule.fromAssignment === true ||
   rule.kindAt !== undefined ||
   rule.nameAt !== undefined ||
   rule.nameOptions !== undefined ||
@@ -114,6 +115,7 @@ export function resourceKeyOf(
     const re = new RegExp(rule.nameMatches);
     names.push(...cmd.operands.filter((w) => re.test(w)));
   }
+  if (rule.fromAssignment && cmd.assignedTo) names.push(`$${cmd.assignedTo}`);
   return {
     kind,
     names: applyPattern(names, rule.namePattern),
@@ -122,8 +124,14 @@ export function resourceKeyOf(
   };
 }
 
+/** `${TMP}` and `$TMP` are one variable. */
+const plain = (name: string): string =>
+  name.replace(/\$\{(\w+)\}/g, (_, v: string) => `$${v}`);
+
 /** Does reading `read` show `changed`? A directory or prefix shows what is under it. */
-function covers(changed: string, read: string): boolean {
+function covers(a: string, b: string): boolean {
+  const changed = plain(a);
+  const read = plain(b);
   if (changed === read) return true;
   if (read.endsWith('/')) return changed.startsWith(read);
   return changed.startsWith(`${read}/`);

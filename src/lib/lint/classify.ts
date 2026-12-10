@@ -33,6 +33,10 @@ export function shellVarsIn(
   return names;
 }
 
+/** Writes stdout to a file (`> out`, `>> out`, `1> out`, `&> out`). */
+export const redirectsStdout = (cmd: NormalizedCommand): boolean =>
+  cmd.redirects.some((r) => /^(1?>>?|&>>?|>\|)$/.test(r.op));
+
 /** Last path component, without quotes. */
 export function baseName(path: string): string {
   const clean = path.replace(/^["']|["']$/g, '');

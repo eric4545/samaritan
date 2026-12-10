@@ -3,7 +3,13 @@ import { dirname, join, resolve } from 'node:path';
 import Ajv from 'ajv';
 import yaml from 'js-yaml';
 import { compilePattern } from './command-model';
-import type { ResourceRule, ToolProfile, Verb } from './tools/types';
+import type {
+  ActionPair,
+  ResourceRule,
+  SettingSpec,
+  ToolProfile,
+  Verb,
+} from './tools/types';
 
 export type RuleSetting = 'off' | 'warning' | 'error';
 
@@ -98,6 +104,8 @@ const VERB = {
         matches: { type: 'string' },
         any_operand: STRING_LIST,
         redirect: { type: 'boolean' },
+        background: { type: 'boolean' },
+        without_option: { type: 'string', pattern: '^-' },
       },
     },
   ],
@@ -122,6 +130,33 @@ const RESOURCE = {
     name_options_match: { type: 'string' },
     name_matches: { type: 'string' },
     name_pattern: { type: 'string' },
+    from_assignment: { type: 'boolean' },
+  },
+} as const;
+
+/** A `lint.tools[].pairs` entry: set-up / undo. */
+const PAIR = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['family', 'open'],
+  properties: {
+    family: { enum: ['cleanup', 'hold'] },
+    open: VERB,
+    close: VERB,
+    close_binaries: STRING_LIST,
+    keep: { type: 'boolean' },
+  },
+} as const;
+
+/** A `lint.tools[].settings` entry: a value a later step may put back. */
+const SETTING = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['verb'],
+  properties: {
+    verb: VERB,
+    options: OPTION_LIST,
+    operand_pattern: { type: 'string' },
   },
 } as const;
 
@@ -154,6 +189,8 @@ const TOOL = {
     },
     secret_reads: VERB_LIST,
     hides_input: VERB_LIST,
+    pairs: { type: 'array', items: PAIR },
+    settings: { type: 'array', items: SETTING },
   },
 } as const;
 
@@ -220,6 +257,8 @@ interface RawVerb {
   matches?: string;
   any_operand?: string[];
   redirect?: boolean;
+  background?: boolean;
+  without_option?: string;
 }
 interface RawResource {
   verb?: string | RawVerb;
@@ -232,6 +271,19 @@ interface RawResource {
   name_options_match?: string;
   name_matches?: string;
   name_pattern?: string;
+  from_assignment?: boolean;
+}
+interface RawPair {
+  family: 'cleanup' | 'hold';
+  open: string | RawVerb;
+  close?: string | RawVerb;
+  close_binaries?: string[];
+  keep?: boolean;
+}
+interface RawSetting {
+  verb: string | RawVerb;
+  options?: string[];
+  operand_pattern?: string;
 }
 interface RawTool {
   binaries: string[];
@@ -254,6 +306,8 @@ interface RawTool {
   kind_aliases?: Record<string, string>;
   secret_reads?: (string | RawVerb)[];
   hides_input?: (string | RawVerb)[];
+  pairs?: RawPair[];
+  settings?: RawSetting[];
 }
 
 type LintSection = Partial<Omit<LintConfig, 'source' | 'tools'>> & {
@@ -285,6 +339,8 @@ function toVerb(raw: string | RawVerb, label: string): Verb {
     matches: raw.matches,
     anyOperand: raw.any_operand,
     redirect: raw.redirect,
+    background: raw.background,
+    withoutOption: raw.without_option,
   };
 }
 
@@ -303,6 +359,31 @@ function toResource(raw: RawResource, label: string): ResourceRule {
     nameOptionsMatch: raw.name_options_match,
     nameMatches: raw.name_matches,
     namePattern: raw.name_pattern,
+    fromAssignment: raw.from_assignment,
+  };
+}
+
+function toPair(raw: RawPair, label: string): ActionPair {
+  if (raw.close === undefined && !raw.keep) {
+    throw new LintConfigError(
+      `${label}: lint.tools: a \`pairs\` entry needs \`close\` (or \`keep: true\` for one left in place on purpose)`,
+    );
+  }
+  return {
+    family: raw.family,
+    open: toVerb(raw.open, label),
+    close: raw.close === undefined ? undefined : toVerb(raw.close, label),
+    closeBinaries: raw.close_binaries,
+    keep: raw.keep,
+  };
+}
+
+function toSetting(raw: RawSetting, label: string): SettingSpec {
+  checkRegex('operand_pattern', raw.operand_pattern, label);
+  return {
+    verb: toVerb(raw.verb, label),
+    options: raw.options,
+    operandPattern: raw.operand_pattern,
   };
 }
 
@@ -315,6 +396,7 @@ export function toolProfile(raw: RawTool, label = 'lint'): ToolProfile {
     ...(raw.resource_options ?? []),
     ...(raw.resources ?? []).flatMap((r) => r.name_options ?? []),
     ...(raw.scope_options ?? []).flat(),
+    ...(raw.settings ?? []).flatMap((s) => s.options ?? []),
   ];
   return {
     id: raw.binaries.join(','),
@@ -344,6 +426,8 @@ export function toolProfile(raw: RawTool, label = 'lint'): ToolProfile {
     kindAliases: raw.kind_aliases,
     secretReads: verbs(raw.secret_reads),
     hidesInput: verbs(raw.hides_input),
+    pairs: raw.pairs?.map((p) => toPair(p, label)),
+    settings: raw.settings?.map((p) => toSetting(p, label)),
   };
 }
 
