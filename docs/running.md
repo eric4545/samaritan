@@ -93,10 +93,10 @@ Each step heading uses the **same number as the single-environment manual** (`ge
 
 | Step type / mode | Prompt | Keys |
 |---|---|---|
-| `automatic` in **sidecar** | `Command — [!] pastes and runs it in <pane> ([p] pastes only):` (pane attached) or `Run this command in your terminal ([t] attaches a pane for [p]/[v]):` | Bar: `!`=paste + run, `y`=run it (after `p`), `Enter`=done, `p`=paste, `v`=verify, `t`=attach (no pane yet), `s`=skip, `r`=rollback, `?`=more. Under `?`: `c`=copy, `n`=note, `e`=evidence, `x`=remove evidence, `t`=attach another pane, `b`=back, `j`=jump, `g`=global rollback, `q`/`abort`=quit |
+| `automatic` in **sidecar** | `Command → tmux pane <pane>` (pane attached) or `Command (in your terminal · [t] attaches a pane)` | The step bar below. Under `?`: `p`=paste only, `c`=copy, `n`=note, `e`=evidence, `x`=remove evidence, `t`=attach another pane, `b`=back, `j`=jump, `r`=rollback, `g`=global rollback, `q`=stop (resumable) |
 | `automatic` (tmux-backed, non-sidecar) | `▶  Send to tmux?` | `Enter`=send, `s`=skip, `r`=rollback, `g`=global rollback, `q`=quit |
 | `automatic` (prompt-only, non-sidecar) | `▶  Execute?` | `Enter`=confirm, `s`=skip, `r`=rollback, `g`=global rollback, `q`=quit |
-| `manual` | `✋ Mark done` | Same compact bar: `Enter`/notes=confirm, `v`=verify, `p`/`y`/`t` (sidecar), `s`=skip, `r`=rollback, `?`=more (`n`=note, `e`=evidence, `b`=back, `j`=jump, `g`=global rollback, `q`/`abort`=quit) |
+| `manual` | `✋ Mark done` | The same step bar: `Enter`/notes=confirm, `v`=verify, `!`/`p`/`y`/`t` (sidecar), `s`=skip, `?`=more |
 | `approval` | `approve↵ · reject↵ (stops the run)` | `approve`+`Enter`, `reject`+`Enter`, `e`=evidence, `n`=note, `r`+`Enter`=rollback, `g`+`Enter`=global rollback, `s`=skip (only with `approval.allow_skip: true`), `q`=quit. See [Approval steps](#approval-steps) |
 
 **The step bar is a row of at most five buttons**, drawn as key caps, the first one highlighted: it is the key you most likely press next.
@@ -110,6 +110,8 @@ Each step heading uses the **same number as the single-environment manual** (`ge
 | Required evidence missing | `e evidence` before `↵ done` (↵ would refuse) |
 
 `[v]` is shown only for a step with `expect`. When the pane cannot take a guarded Enter, `[p] paste` takes the place of `[!]`. The first time the bar offers a run with a pane attached, one line spells the flow out: `ℹ️  ! runs the command in the pane and verifies it, then ↵ marks the step done. ? shows every key.` `?` prints the rest (paste only, copy, note, evidence, attach another pane, back, jump, `r` rollback, `g` global rollback, `q` stop). **Every key works whether it is shown or not**, so `r`, `n`, `e`, `b` and `j` need no `?` first. With `NO_COLOR` set, or when the output is not a terminal, the bar is plain text: `! paste + run  ·  ↵ done  ·  …`.
+
+**A rollback entry gets the same bar as a step.** Rollback entries are walked as steps, so the buttons, the next-key highlight and every key are the same. Only `?` differs: it has no `r`/`g` (a rollback has no rollback of its own), and its `q` reads `abort rollback`, because it ends the rollback walk instead of the run.
 
 The line above the command box says where it runs: `Command → tmux pane work:0.1`, or `Command (in your terminal · [t] attaches a pane)`. `Expected:` (and a `confirm:` question) are printed with the step, and again after an action that scrolls the screen (a verify, a run, a rollback, `[e]`, `[t]`, `?`), not after a one-line answer such as `[c]` or `[n]`.
 
@@ -223,9 +225,9 @@ On **PASS**, samaritan prints `✅ Verify passed — ↵ marks the step done.` a
 `manual` steps offer extra operator actions while you're working the step — they don't complete the step, so you can use any of them as many times as you like before pressing Enter to mark the step done. The bar shows the common keys; `?` lists the rest:
 
 ```
-[y] run it (after [p])  ·  [↵] done  ·  [p] paste  ·  [v] verify  ·  [s] skip  ·  [r] rollback  ·  [?] more
+ ! paste + run    ↵ done    v verify    s skip    ? more
 > ?
-[c] copy  ·  [n] note  ·  [e] evidence  ·  [x] remove evidence  ·  [t] attach another pane  ·  [b] back  ·  [j] jump  ·  [g] global rollback  ·  [abort] abort
+ p paste only    c copy    n note    e evidence    t attach another pane    b back    j jump    r rollback    g global rollback    q stop (resumable)
 ```
 
 - **`[n]` note** — record a free-text annotation (e.g. "restarted pod manually, confirmed with on-call"). Stored in the JSONL audit log as a `user_input`/`note` event and rendered as a bullet list under the step in the `--report` Markdown.

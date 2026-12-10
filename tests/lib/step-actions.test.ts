@@ -319,16 +319,38 @@ describe('unavailableKeyMessage — a known key never falls through to done', ()
 });
 
 describe('stepActionHints — a rollback entry (walked as a step)', () => {
-  it('has no rollback keys; q aborts the rollback', () => {
-    const { primary, more } = stepActionHints(ctx({ inRollback: true }));
-    assert.deepStrictEqual(keys(primary), ['p', '↵', 'v', 's', 'q', '?']);
-    assert.ok(!keys(more).includes('g'));
-    assert.ok(!keys(more).includes('r'));
-    assert.ok(!keys(more).includes('abort'));
+  it('shows the same bar as a step; q (under ?) aborts the rollback', () => {
+    const step = stepActionHints(ctx());
+    const entry = stepActionHints(ctx({ inRollback: true }));
+    assert.deepStrictEqual(entry.primary, step.primary, 'same buttons');
+    assert.deepStrictEqual(keys(entry.primary), ['p', '↵', 'v', 's', '?']);
+    assert.ok(!keys(entry.more).includes('g'));
+    assert.ok(!keys(entry.more).includes('r'));
     assert.strictEqual(
-      primary.find((h) => h.key === 'q')?.label,
+      entry.more.find((h) => h.key === 'q')?.label,
       'abort rollback',
     );
+    // Only r / g differ: a rollback has no rollback of its own.
+    assert.deepStrictEqual(
+      keys(step.more).filter((k) => k !== 'r' && k !== 'g'),
+      keys(entry.more),
+    );
+  });
+
+  it('a sidecar entry leads with the same next key as a step', () => {
+    for (const extra of [
+      { canRun: true },
+      { canRun: true, armed: true },
+      { canRun: true, ran: true },
+      { paneAttached: false },
+    ]) {
+      const base = ctx({ sidecar: true, paneAttached: true, ...extra });
+      assert.deepStrictEqual(
+        stepActionHints({ ...base, inRollback: true }).primary,
+        stepActionHints(base).primary,
+        JSON.stringify(extra),
+      );
+    }
   });
 
   it('r and g say why they do nothing, and that the entry is not done', () => {

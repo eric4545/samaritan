@@ -471,7 +471,17 @@ describe('sidecar e2e (real tmux)', () => {
         await d.waitFor('[↩ Rollback 1 · 1/1] MANUAL: Undo in app pane', {
           timeoutMs: 15_000,
         });
-        await d.waitFor('? more', { timeoutMs: 15_000 });
+        // The same bar as a step: no extra rollback button (q is under ?).
+        await d.waitFor(
+          /↩ Rollback 1[\s\S]*! paste \+ run +↵ done +s skip +\? more/,
+          {
+            timeoutMs: 15_000,
+          },
+        );
+        assert.ok(
+          !d.capture().includes('q abort rollback'),
+          'no extra q button',
+        );
         d.key('p');
         await d.waitFor('undo E2E_RBS_UNDO', {
           pane: appPane,

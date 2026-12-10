@@ -279,6 +279,9 @@ All notable changes to this project are documented here. This project follows
   (the next action highlighted); `NO_COLOR` or a pipe gives the plain row.
   The Expected/Confirm checklist is printed once per step, again only after
   an action that scrolls it away.
+- **A rollback entry shows the same bar as a step.** Rollback entries are
+  walked as steps; their bar had an extra `q abort rollback` button. Now
+  only `?` differs (no `r`/`g`, and `q` reads `abort rollback`).
 - **One shape for every yes/no question:** `<question> [y = <what y does> /
   N = <what Enter does>]`, answered with one key (the nearest-rollback and
   needs-gate questions used to want a typed line).

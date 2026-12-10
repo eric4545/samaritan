@@ -100,7 +100,6 @@ export function stepActionHints(ctx: StepActionContext): {
     ...when(ctx.hasExpect, { key: 'v', label: 'verify' }),
     ...again,
     { key: 's', label: 'skip' },
-    ...when(!!ctx.inRollback, { key: 'q', label: 'abort rollback' }),
     MORE_KEY,
   ];
   const shown = new Set(primary.map((h) => h.key));
@@ -121,7 +120,9 @@ export function stepActionHints(ctx: StepActionContext): {
       key: 'g',
       label: 'global rollback',
     }),
-    ...when(!ctx.inRollback, QUIT_HINT),
+    // A rollback entry is walked as a step: the same bar, only `q` ends
+    // the rollback walk instead of the run.
+    ctx.inRollback ? { key: 'q', label: 'abort rollback' } : QUIT_HINT,
   ];
   return { primary, more };
 }

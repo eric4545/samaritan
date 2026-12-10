@@ -24,10 +24,11 @@ The forward step bar (sidecar + manual) is AT MOST FIVE BUTTONS + `?`:
 `stepActionHints()` in `src/lib/step-actions.ts` (pure, unit-tested) builds
 `primary` = the NEXT action (`y` armed · `!` when `canRun` · `p` when the pane
 cannot take Enter · `t` while no pane) · `e` only while required evidence is
-missing (before `↵`: it would refuse) · `↵` · `v` with `expect` · `s` · (`q
-abort rollback` in a rollback walk) · `?`; and `more` (printed by `?`: `p`
+missing (before `↵`: it would refuse) · `↵` · `v` with `expect` · `s` · `?`; and `more` (printed by `?`: `p`
 paste only, `c n e x`, `t`, `b j`, `r`, `g`, `q` = `QUIT_HINT` `stop
-(resumable)`). `ctx.ran` (the loop's per-step `ranHere`: `!`/`y` finished
+(resumable)`). A rollback entry is walked as a step and gets the SAME bar
+(tested): only `more` drops `r`/`g` (no rollback of a rollback) and labels
+`q` `abort rollback`. `ctx.ran` (the loop's per-step `ranHere`: `!`/`y` finished
 with no `expect`, or a verify PASS; reset by `[r]`) moves `↵` first and offers
 `! run again` / `p paste again`. The bar only decides HINTS — every key keeps
 working unshown, never gate a handler on the hint list. `renderKeyHints`
