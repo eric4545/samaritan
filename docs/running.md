@@ -36,6 +36,7 @@ Pressing `[t]` fires immediately (no Enter needed) and shows a numbered picker o
 |---|---|
 | `sessions:` defined in YAML | Samaritan bootstraps its own tmux session `samaritan-<id>` with one window per entry, named after it, and prints how to look at it (see below) |
 | `--attach <target>` flag | Samaritan attaches a pipe-pane capture to your existing pane without touching your session |
+| `--attach app=<pane> --attach db=<pane>` | One of your panes per `session:` name: the `app` steps use the first, the `db` steps the second. A bare `--attach <pane>` beside them is the pane for every other step |
 | No sessions, no `--attach` | Prompt-only mode; `[v]` will indicate that you need `[t]` to attach a pane first |
 
 **Caveats:**
@@ -44,7 +45,16 @@ Pressing `[t]` fires immediately (no Enter needed) and shows a numbered picker o
   - `tmux switch-client -t samaritan-<id>` moves your client to it; `prefix` + `L` comes back.
 - **Start-up.** Each spawned window is ready when its shell shows a prompt ending in `$ # % > ❯`, or, for a local session, as soon as its screen has printed something and stays unchanged for 0.4 s, so a theme prompt such as `➜  ~` no longer waits 10 s per session. A session with `host:` (ssh) waits for the prompt only (up to 10 s), so its `env` lines never go to a password prompt.
 - **Several sessions.** Each `sessions:` entry is its own window (`samaritan-<id>:web`, `samaritan-<id>:db`). A step's `session:` decides which pane its `[p]`, `[y]` and `[v]` use, and the paste message names that pane. Panes are found by their tmux id, so `base-index` / `pane-base-index` set to 1 in your `tmux.conf` does not matter, and a session name may hold characters such as `.` (the window is then named with `_`).
-- `--attach` mode uses a **single capture target** for all steps. It takes precedence over `sessions:`: the named sessions are **not** spawned, per-step `session:` routing is ignored, and every step's `[v]`/`[p]` uses the attached pane. Samaritan prints a one-line notice when the operation declares `sessions:`. Press `[t]` to point a step at a different pane (the new pane is used from then on). `resume` keeps the same precedence: it re-attaches the saved pane and does not spawn `sessions:`. To get one pane per named session, run without `--attach` and samaritan spawns them.
+- **`--attach` takes precedence over `sessions:`**: the named sessions are **not** spawned. A step goes to the pane attached for its `session:` (`--attach db=work:0.2`), else to the pane given without a name (`--attach work:0.1`). A session with neither has no pane: its steps offer `[t]`. Samaritan prints which sessions have no pane of their own. `resume` keeps the same precedence: it re-attaches the saved panes and does not spawn `sessions:`. To have samaritan open the panes instead, run without `--attach`.
+- **One pane per session in your own tmux.** Split your window once per session and name each pane on the command line:
+
+  ```bash
+  samaritan run deploy.yaml --env staging --attach app=work:0.1 --attach db=work:0.2
+  ```
+
+  The `app` steps paste, run and verify in `work:0.1` and the `db` steps in `work:0.2`. A rollback entry uses its step's session, so `[r]` on a `db` step goes to the `db` pane. Two names may share one pane. `--attach` given twice without a name is an error, as is a name given twice: both stop the run before it starts.
+- **`[t]` attaches the pane for the current step's session.** On a `session: db` step it changes the `db` pane only (`🔗 Attached for session db: tmux pane work:0.3 — steps of other sessions keep their pane.`); on a step without `session:` it changes the pane for every other step. The picker marks the panes the run already uses (`← app`, `← db`). With spawned `sessions:`, `[t]` on a step replaces that session's window for the rest of the run.
+- **The report names the panes.** When the sessions used different panes, `report.md`'s summary has a `Panes:` line (`app → %3 (work:0.1) · db → %4 (work:0.2)`). The id is the pane's stable tmux id. The name in brackets is the one it had at attach time; it is left out when tmux renumbered two panes onto one name.
 - tmux allows **one** `pipe-pane` per pane, so attaching replaces any existing pipe on it. Run one samaritan per pane. If a second run attaches to the same pane anyway:
   - it warns at attach (`This pane was captured by samaritan session <id> (pid N)`)
   - the first run notices at its next step or `[v]`/`[e]`, prints `Capture pipe on … was taken over by …`, and re-attaches
@@ -482,7 +492,7 @@ samaritan resume <session-id> --from-step 2.7      # the manual's step number, a
 samaritan resume <session-id> --attach work:0.1
 ```
 
-**Sidecar resume re-attaches your pane.** The pane a sidecar run captures from (`--attach` or `[t]`) is saved on the session as tmux's stable pane id (`%3`), so `resume` re-attaches it automatically (`🔗 Re-attached capture to tmux pane: %3`) and `[v]` keeps working. The id is used, not a positional target like `work:0.0`: when a pane closes, tmux renumbers the window, and `work:0.0` could then point at a different pane, even samaritan's own. If the saved pane no longer exists, `resume` warns (`Saved tmux pane "%3" no longer exists — press [t] …`). `--attach` overrides the saved pane. Samaritan also refuses to attach to the pane it is running in.
+**Sidecar resume re-attaches your pane.** The pane a sidecar run captures from (`--attach` or `[t]`) is saved on the session as tmux's stable pane id (`%3`), so `resume` re-attaches it automatically (`🔗 Re-attached capture to tmux pane: %3`) and `[v]` keeps working. One pane per session is saved the same way and comes back per session (`🔗 Re-attached capture for session db to tmux pane: %4`). `resume --attach db=<pane>` replaces only that session's pane. The id is used, not a positional target like `work:0.0`: when a pane closes, tmux renumbers the window, and `work:0.0` could then point at a different pane, even samaritan's own. If the saved pane no longer exists, `resume` warns (`Saved tmux pane "%3" no longer exists — press [t] …`). `--attach` overrides the saved pane. Samaritan also refuses to attach to the pane it is running in.
 
 Quitting a run with `q`, `abort`, or **`Ctrl+C`** stops execution but **saves the session as paused**, prints the resume command, and keeps it listed in `samaritan sessions` — so you can stop mid-operation and pick it back up later. (`Ctrl+C` no longer hard-quits without saving — it now unwinds through the same save path as `abort`.) Resume restores variables, execution mode, and the current step index, then re-enters the interactive loop.
 
@@ -540,7 +550,7 @@ sessions:
     user: sre-readonly         # read-only verification host
 ```
 
-**`env`.** When samaritan spawns the sessions, it sets each session's `env` in that pane's shell, after the `ssh` connect, so on the host the steps run on: one ` export NAME='value'` line per entry. Values are literal (single-quoted: no `$` expansion, no command substitution), and the leading space keeps the line out of shell history where `HISTCONTROL` ignores space-prefixed lines. The line is still visible in the pane, so keep secrets out of `env`. With `--attach` nothing is spawned and nothing is set: samaritan names the variables it did not set (`⚠️ Their env is NOT set in this pane: KUBECONFIG`), so export them yourself. (Before, `env` was ignored everywhere: `KUBECONFIG` was empty in the pane.)
+**`env`.** When samaritan spawns the sessions, it sets each session's `env` in that pane's shell, after the `ssh` connect, so on the host the steps run on: one ` export NAME='value'` line per entry. Values are literal (single-quoted: no `$` expansion, no command substitution), and the leading space keeps the line out of shell history where `HISTCONTROL` ignores space-prefixed lines. The line is still visible in the pane, so keep secrets out of `env`. With `--attach` nothing is spawned and nothing is set: samaritan names the variables it did not set (`⚠️ Their env is NOT set in attached panes: KUBECONFIG`), so export them yourself. (Before, `env` was ignored everywhere: `KUBECONFIG` was empty in the pane.)
 
 **Variable names.** `${VAR}` in a session name is resolved against common variables, so sessions can be
 derived from, say, a ticket id instead of hardcoding. Quote keys that start with `${`:

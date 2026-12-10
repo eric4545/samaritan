@@ -686,3 +686,59 @@ describe('renderReport — approvals that stop the run', () => {
     );
   });
 });
+
+describe('renderReport — one pane per session', () => {
+  const base = [
+    ev({ type: 'session_start', op: 'op.yaml', total_steps: 1 }),
+    ev({ type: 'step_start', step: 0, name: 'A' }),
+    ev({ type: 'step_complete', step: 0 }),
+    ev({ type: 'session_end', status: 'completed' }),
+  ];
+  const open = (name: string, id: string, pane: string): SessionEvent =>
+    ev({
+      type: 'session_open',
+      name,
+      host: 'attached',
+      pane: `tmux pane ${pane}`,
+      pane_id: id,
+    });
+
+  it('lists which pane each session ran in', () => {
+    const md = render([
+      base[0],
+      open('app', '%3', 'work:0.1'),
+      open('db', '%4', 'work:0.2'),
+      ...base.slice(1),
+    ]);
+    assert.ok(
+      md.includes('- Panes: app → %3 (work:0.1) · db → %4 (work:0.2)'),
+      md,
+    );
+  });
+
+  it('a [t] attach for a session replaces its pane; a renumbered name shows ids only', () => {
+    const md = render([
+      base[0],
+      open('app', '%3', 'work:0.1'),
+      open('db', '%4', 'work:0.2'),
+      ev({
+        type: 'capture_attach',
+        target: '%5',
+        pane: 'tmux pane work:0.2',
+        pane_id: '%5',
+        for_session: 'app',
+      }),
+      ...base.slice(1),
+    ]);
+    assert.ok(md.includes('- Panes: app → %5 · db → %4'), md);
+  });
+
+  it('one pane for every step adds no line', () => {
+    const md = render([
+      base[0],
+      ev({ type: 'capture_attach', target: '%3', pane: 'tmux pane work:0.1' }),
+      ...base.slice(1),
+    ]);
+    assert.ok(!md.includes('Panes:'), md);
+  });
+});

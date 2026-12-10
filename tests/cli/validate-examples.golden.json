@@ -175,6 +175,10 @@
     "valid": true,
     "errors": 0
   },
+  "examples/sidecar-two-panes.yaml": {
+    "valid": true,
+    "errors": 0
+  },
   "examples/substep-sessions.yaml": {
     "valid": true,
     "errors": 0

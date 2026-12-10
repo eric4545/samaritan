@@ -573,6 +573,114 @@ describe('sidecar e2e (real tmux)', () => {
   );
 
   it(
+    'one pane per session: --attach app=… db=… routes each step (and the inherited rollback) to its pane; resume re-attaches both',
+    { skip, timeout: 150_000 },
+    async () => {
+      const ws = workspace('e2e-two-panes.yaml');
+      const d = TmuxDriver.create({ split: true });
+      try {
+        const app = d.work as string;
+        // Split samaritan's pane (.1): the new pane is .2, so .0/.1 keep
+        // their positions.
+        const db = tmux([
+          'split-window',
+          '-d',
+          '-v',
+          '-P',
+          '-F',
+          '#{pane_id}',
+          '-t',
+          d.main,
+        ]).stdout.trim();
+        const appId = tmux([
+          'display-message',
+          '-p',
+          '-t',
+          app,
+          '#{pane_id}',
+        ]).stdout.trim();
+        d.type(
+          launch(
+            ws.dir,
+            `run ${ws.op} --env staging --attach app=${appId} --attach db=${db}`,
+          ),
+        );
+        await d.waitFor('Attached capture for session db', {
+          timeoutMs: 40_000,
+        });
+        await d.waitFor(/Deploy web-server[\s\S]*\? more/, {
+          timeoutMs: 15_000,
+        });
+        d.key('!');
+        await d.waitFor(/^app E2E_APP_PANE$/m, {
+          pane: app,
+          timeoutMs: 15_000,
+        });
+        await d.waitFor('Verify passed', { timeoutMs: 20_000 });
+        assert.ok(
+          !d.capture(db).includes('E2E_APP_PANE'),
+          'app step not in db',
+        );
+        await sleep(ENTER_DEBOUNCE_MS + 100);
+        d.enter();
+
+        await d.waitFor(/Migrate database[\s\S]*\? more/, {
+          timeoutMs: 15_000,
+        });
+        d.key('!');
+        await d.waitFor(/^db E2E_DB_PANE$/m, { pane: db, timeoutMs: 15_000 });
+        await d.waitFor(/Verify passed[\s\S]*Verify passed/, {
+          timeoutMs: 20_000,
+        });
+        // [r]: the rollback entry inherits `db` and goes to the db pane.
+        d.key('r');
+        await d.waitFor('[↩ Rollback 1 · 1/1]', { timeoutMs: 15_000 });
+        d.key('!');
+        await d.waitFor(/^undo E2E_DB_UNDO$/m, { pane: db, timeoutMs: 15_000 });
+        assert.ok(!d.capture(app).includes('E2E_DB'), 'db commands not in app');
+        await sleep(ENTER_DEBOUNCE_MS + 100);
+        d.enter();
+        await d.waitFor('Still on Step 2: Migrate database', {
+          timeoutMs: 15_000,
+        });
+        d.key('q');
+        const aborted = await d.waitFor(RESUME_HINT, { timeoutMs: 15_000 });
+        const id = aborted.match(RESUME_HINT)?.[1];
+        assert.ok(id, 'q prints the resume hint');
+
+        // Both panes come back; the rolled-back step is not "already passed".
+        d.type(launch(ws.dir, `resume ${id}`));
+        await d.waitFor(
+          `Re-attached capture for session app to tmux pane: ${appId}`,
+          {
+            timeoutMs: 30_000,
+          },
+        );
+        await d.waitFor(
+          `Re-attached capture for session db to tmux pane: ${db}`,
+        );
+        await d.waitFor('Its rollback undid it: run the step again.', {
+          timeoutMs: 15_000,
+        });
+        assert.ok(!d.capture().includes('It already ran and passed'));
+        d.key('q');
+        await d.waitFor(/(Run aborted[\s\S]*){2}/, { timeoutMs: 15_000 });
+
+        const report = readReport(ws.dir);
+        assert.match(report, /- Panes: app → %\d+ \(.+\) · db → %\d+/);
+        const events = readFileSync(
+          findFile(ws.dir, 'events.jsonl') as string,
+          'utf8',
+        );
+        assert.ok(events.includes(`"pane_id":"${db}"`), 'db pane id recorded');
+      } finally {
+        d.kill();
+        ws.cleanup();
+      }
+    },
+  );
+
+  it(
     'abort → resume re-attaches the --attach pane (by stable pane id) so [v] still verifies',
     { skip, timeout: 150_000 },
     async () => {
@@ -866,7 +974,7 @@ describe('sidecar e2e (real tmux)', () => {
           },
         );
         // The session's env is not applied to an attached pane: said so.
-        await d.waitFor('Their env is NOT set in this pane: GREETING', {
+        await d.waitFor('Their env is NOT set in attached panes: GREETING', {
           timeoutMs: 15_000,
         });
         await d.waitFor('echo "built v1 E2E_BUILD_OK greeting=$GREETING"', {

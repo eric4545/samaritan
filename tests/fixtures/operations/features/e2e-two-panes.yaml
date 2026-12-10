@@ -1,0 +1,31 @@
+name: E2E Two Panes
+version: 1.0.0
+description: >-
+  Fixture for the real-tmux e2e of one pane per session: the app steps run in
+  one attached pane, the db steps (and the db rollback entry, which inherits
+  the session) in another.
+
+environments:
+  - name: staging
+    description: Staging environment
+
+sessions:
+  app: {}
+  db: {}
+
+steps:
+  - name: Deploy web-server
+    type: automatic
+    session: app
+    command: echo "app E2E_APP_PANE"
+    expect:
+      contains: E2E_APP_PANE
+
+  - name: Migrate database
+    type: automatic
+    session: db
+    command: echo "db E2E_DB_PANE"
+    expect:
+      contains: E2E_DB_PANE
+    rollback:
+      command: echo "undo E2E_DB_UNDO"

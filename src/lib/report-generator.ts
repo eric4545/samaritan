@@ -24,6 +24,7 @@ import { imageDataUri, reportMarkdownToHtml } from './report-html';
 import {
   foldEvents,
   lastSessionEnd,
+  panesOf,
   readEvents,
   type SessionEvent,
 } from './session-log';
@@ -188,6 +189,14 @@ export function renderReport(
   for (const [label, key] of RUN_IDENTITY_FIELDS) {
     const value = sessionStart?.[key];
     if (typeof value === 'string' && value) lines.push(`- ${label}: ${value}`);
+  }
+  // One pane per session (`--attach app=…`, `[t]` on a session's step):
+  // which pane ran which session's steps. A single pane says nothing new.
+  const panes = panesOf(events);
+  if (panes.some((p) => p.session !== 'default')) {
+    lines.push(
+      `- Panes: ${panes.map((p) => `${p.session === 'default' ? 'other steps' : p.session} → ${redact(p.pane)}`).join(' · ')}`,
+    );
   }
   lines.push(`- Steps completed: ${stepsCompleted}/${totalSteps}`);
   if (stepsSkipped > 0) {

@@ -640,8 +640,8 @@ export function readPaneOwner(paneKey: string): PaneOwner | undefined {
  * TmuxPaneCapture — attach samaritan's capture pipe to an operator-owned pane.
  *
  * The operator pane is NEVER killed; teardown() only closes the pipe and
- * removes the temp file. Per-step `session:` routing is ignored in attach mode
- * (all reads come from the single attached pane).
+ * removes the temp file. One capture is one pane: the run's `PaneRouter`
+ * (`pane-router.ts`) sends each step's `session:` to its own capture.
  *
  * tmux allows ONE `pipe-pane` per pane, so a second samaritan run attached to
  * the same pane silently replaces ours. Ownership is recorded in a per-pane
@@ -655,11 +655,15 @@ export class TmuxPaneCapture implements CaptureBackend {
   private paneId: string | undefined;
   private paneKey: string | undefined;
 
-  constructor(captureId: string, target: string) {
+  /**
+   * `label`: names this pane's pipe file when one run attaches several panes
+   * (one per `session:`); each pane must append to a file of its own.
+   */
+  constructor(captureId: string, target: string, label?: string) {
     this.target = target;
     this.captureId = captureId;
     this.pipeFile = capturePipeFile(
-      `${sanitizeSessionName(captureId)}-attached`,
+      `${sanitizeSessionName(captureId)}-attached${label ? `-${sanitizeSessionName(label)}` : ''}`,
     );
   }
 

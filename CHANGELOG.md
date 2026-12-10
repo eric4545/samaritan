@@ -7,6 +7,13 @@ All notable changes to this project are documented here. This project follows
 
 ### Added
 
+- **One tmux pane per session in sidecar mode.** `--attach` is repeatable
+  as `--attach <session>=<pane>`: the steps of `session: app` paste, run and
+  verify in the `app` pane and the `db` steps in the `db` pane; a rollback
+  entry follows its step's session. A bare `--attach <pane>` is the pane for
+  every other step. `[t]` now attaches the pane for the current step's
+  session only, and its picker marks the panes in use. `resume` re-attaches
+  each pane, and `report.md` lists which pane each session used.
 - **`loop: outside` / `loop: inside` on bans.** A `lint.banned` entry (and a
   `step/restricted` entry) can apply only to commands outside, or inside, a
   `while` / `until` / `for` loop. `pattern: 'sleep *'` with `loop: outside`
@@ -423,6 +430,10 @@ All notable changes to this project are documented here. This project follows
 
 ### Fixed
 
+- **`resume` after `[r]` no longer calls the rolled-back step passed.** The
+  step's earlier run was verified from the pane's scrollback (`It already
+  ran and passed`) although its rollback had undone it. The recap now says
+  `rolled back` and asks to run the step again.
 - **`[r]` from the step bar no longer moves past the step.** After the
   step's rollback the run went on to the next step with the rolled-back
   step still pending, so `resume` could report the

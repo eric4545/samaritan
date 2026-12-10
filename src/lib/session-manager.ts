@@ -308,11 +308,22 @@ export class SessionManager {
   /**
    * Remember the tmux pane a sidecar run captures from (`--attach` / `[t]`),
    * so `resume` can re-attach to it instead of starting with no capture.
+   * With `sessionName` (a step's `session:`), the pane for that session's
+   * steps only (`attach_targets`); without, the pane for every other step.
    */
-  setAttachTarget(sessionId: string, target: string): void {
+  setAttachTarget(
+    sessionId: string,
+    target: string,
+    sessionName?: string,
+  ): void {
     const session = this.getSession(sessionId);
     if (session) {
-      session.attach_target = target;
+      if (sessionName && sessionName !== 'default')
+        session.attach_targets = {
+          ...session.attach_targets,
+          [sessionName]: target,
+        };
+      else session.attach_target = target;
       session.updated_at = new Date();
       saveSession(session);
     }

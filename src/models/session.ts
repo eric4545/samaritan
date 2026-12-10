@@ -32,4 +32,5 @@ export interface OperationSession {
   completion_percentage?: number; // Calculated progress
   step_log?: StepRecord[]; // Structured per-step record derived from the JSONL event log
   attach_target?: string; // Sidecar tmux pane attached via --attach / [t] — re-attached on resume
+  attach_targets?: Record<string, string>; // Per `session:` name: the pane its steps use (`--attach app=%3`, [t] on such a step)
 }

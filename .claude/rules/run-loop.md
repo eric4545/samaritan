@@ -614,6 +614,25 @@ y=re-run" (`e2e-rerun.yaml`).
 
 ## Pane naming + pinning (`[t]`, `--attach`)
 
+**One pane per session (`PaneRouter`, `src/lib/pane-router.ts`).** In
+sidecar mode `captureRef.backend` is ALWAYS a `PaneRouter` (run and resume
+wrap whatever they attached or spawned, even nothing): `route(name)` = the
+pane attached for that `session:` → the spawned `TmuxSession` if it has it →
+the default (unnamed) pane. `--attach` is repeatable (`parseAttachSpecs`:
+`target` or `<session>=target`, validated in the CLI action BEFORE a session
+is saved). `[t]` sets the pane for the CURRENT step's `sessionName` (a step
+without `session:` → default); the replaced pane is torn down only when no
+other name still uses it, and each `[t]` capture has its own pipe label
+(`t<seq>`) because the old one is torn down AFTER the new attach. A pane
+already captured is SHARED (`sharedPaneCapture`), never piped twice. The
+armed `[y]` Enter and `lastPaste` hold the RESOLVED pane
+(`paneBackendOf`), so a `[t]` for that session after the paste refuses the
+Enter. Saved per session in `attach_targets` (default stays
+`attach_target`); `session_open` (`host: attached`) and `capture_attach`
+(`for_session`) carry `pane_id`; `panesOf` → the report's `- Panes:` line
+(only when some named session has a pane; ids alone when tmux renumbered two
+panes onto one name). e2e: "one pane per session".
+
 `listTmuxPanes()` parses `list-panes -a -F` with `PANE_FIELD_SEP` (`|~|`),
 NOT TAB: tmux 3.4 renders control characters in ANY format output as `_`,
 so the old TAB split never parsed a row (the picker always fell back to the

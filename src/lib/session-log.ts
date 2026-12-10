@@ -594,3 +594,45 @@ function durationMs(
     return undefined;
   }
 }
+
+/**
+ * Which pane each `session:` ran in, from the log: `session_open` (a spawned
+ * window or an attached pane) and `capture_attach` (`[t]`, `for_session`
+ * when it was for one session's steps). The latest wins. `default` is the
+ * pane for every step without one of its own. `pane` is tmux's stable id
+ * (`%3`) with the pane's name at attach time (`%3 (work:0.1)`); positional
+ * names renumber when a pane is split or closed, so a name recorded for two
+ * panes is left out.
+ */
+export function panesOf(
+  events: readonly SessionEvent[],
+): Array<{ session: string; pane: string }> {
+  const panes = new Map<string, { id?: string; name: string }>();
+  const of = (e: SessionEvent) => ({
+    id: typeof e.pane_id === 'string' ? e.pane_id : undefined,
+    name: String(e.pane ?? e.target ?? '').replace(/^tmux pane /, ''),
+  });
+  for (const e of events) {
+    if (e.type === 'session_open' && typeof e.name === 'string')
+      panes.set(e.name, of(e));
+    else if (e.type === 'capture_attach')
+      panes.set(
+        typeof e.for_session === 'string' ? e.for_session : 'default',
+        of(e),
+      );
+  }
+  // A name recorded for two different panes was renumbered in between: the
+  // ids alone are then the truth.
+  const idsByName = new Map<string, Set<string | undefined>>();
+  for (const p of panes.values())
+    idsByName.set(p.name, (idsByName.get(p.name) ?? new Set()).add(p.id));
+  return [...panes].map(([session, p]) => ({
+    session,
+    pane:
+      !p.id || p.id === p.name
+        ? p.name
+        : (idsByName.get(p.name)?.size ?? 0) > 1
+          ? p.id
+          : `${p.id} (${p.name})`,
+  }));
+}

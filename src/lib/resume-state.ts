@@ -98,6 +98,11 @@ export interface InterruptedStepRecap {
   verify?: { pass: boolean; at: string };
   /** The last output captured for it (verify or capture). */
   output?: string;
+  /**
+   * Its own rollback ran (`[r]`, at least one entry run) after those
+   * attempts: what was pasted, sent and verified before it no longer stands.
+   */
+  rolledBackAt?: string;
 }
 
 const STEP_END = new Set(['step_complete', 'step_skip', 'step_failed']);
@@ -139,6 +144,21 @@ export function interruptedStepRecap(
       current = e.step as number;
       continue;
     }
+    if (
+      e.type === 'rollback_complete' &&
+      e.step === index &&
+      current === index &&
+      Number(e.executed ?? 1) > 0
+    ) {
+      // `[r]` undid the step and the run stayed on it: a later resume must
+      // not verify the undone run from the scrollback and call it passed.
+      recap.rolledBackAt = e.ts;
+      recap.pastedAt = undefined;
+      recap.enterSentAt = undefined;
+      recap.verify = undefined;
+      recap.output = undefined;
+      continue;
+    }
     if (current !== index || e.context) continue;
     if (e.step !== undefined && e.step !== index) continue;
     if (e.type === 'user_input' && e.action === 'send_to_pane') {
@@ -173,6 +193,8 @@ export function mayHaveRun(recap: InterruptedStepRecap): boolean {
  */
 export function recapLines(recap: InterruptedStepRecap): string[] {
   const facts: string[] = [];
+  if (recap.rolledBackAt)
+    facts.push(`rolled back at ${clockOf(recap.rolledBackAt)}`);
   if (recap.pastedAt)
     facts.push(`pasted into the pane at ${clockOf(recap.pastedAt)}`);
   if (recap.enterSentAt) {
@@ -190,18 +212,22 @@ export function recapLines(recap: InterruptedStepRecap): string[] {
       '   Nothing was pasted or sent from samaritan. A command typed by hand is not recorded: check the pane before running it.',
     ];
   }
+  const afterRollback = !recap.pastedAt && !recap.enterSentAt;
   return [
     head,
     ...facts.map((f) => `   • ${f}`),
-    mayHaveRun(recap)
-      ? '   The command may already have run. Check its result before running it again.'
-      : '   The paste was not run from samaritan. It may still be on the pane, or have been run by hand.',
+    recap.rolledBackAt && afterRollback
+      ? '   Its rollback undid it: run the step again.'
+      : mayHaveRun(recap)
+        ? '   The command may already have run. Check its result before running it again.'
+        : '   The paste was not run from samaritan. It may still be on the pane, or have been run by hand.',
   ];
 }
 
 /** The step note `resume` records, so `report.md` shows the interruption. */
 export function recapNote(recap: InterruptedStepRecap): string {
   const facts = [
+    recap.rolledBackAt && 'rolled back',
     recap.pastedAt && 'pasted',
     recap.enterSentAt && 'Enter sent from samaritan',
     recap.verify && `verify ${recap.verify.pass ? 'PASS' : 'FAIL'}`,

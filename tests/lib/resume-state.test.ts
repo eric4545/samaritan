@@ -249,3 +249,52 @@ describe('resume-state: recap text', () => {
     assert.match(recapNote(base), /Nothing was pasted or sent/);
   });
 });
+
+describe('interruptedStepRecap — after the step was rolled back', () => {
+  const run = (after: SessionEvent[] = []): SessionEvent[] => [
+    ev('session_start', { total_steps: 2, steps: STEPS.slice(0, 2) }),
+    ev('step_start', { step: 0, label: '1', name: 'Step A' }),
+    ev('user_input', { step: 0, action: 'send_to_pane', command: 'echo a' }),
+    ev('user_input', { step: 0, action: 'enter_sent', command: 'echo a' }),
+    ev('assert_result', { step: 0, pass: true, output: 'a' }),
+    ev('rollback_start', { step: 0, context: 'step' }),
+    ev('step_start', { step: 0, context: 'step', index: 0, name: 'undo' }),
+    ev('user_input', { step: 0, context: 'step', action: 'enter_sent' }),
+    ev('step_complete', { step: 0, context: 'step', index: 0 }),
+    ev('rollback_complete', { step: 0, context: 'step', executed: 1 }),
+    ...after,
+    ev('session_end', { status: 'cancelled' }),
+  ];
+
+  it('forgets the undone run: no paste, Enter or verify to resume on', () => {
+    const recap = interruptedStepRecap(run(), 0);
+    if (!recap) throw new Error('expected a recap');
+    assert.ok(recap.rolledBackAt);
+    assert.strictEqual(recap?.enterSentAt, undefined);
+    assert.strictEqual(recap?.verify, undefined);
+    assert.strictEqual(recap && mayHaveRun(recap), false);
+    assert.match(
+      recapLines(recap).join('\n'),
+      /rolled back at .*\n.*run the step again/,
+    );
+    assert.match(recapNote(recap), /rolled back/);
+  });
+
+  it('a run after the rollback counts again', () => {
+    const recap = interruptedStepRecap(
+      run([
+        ev('user_input', { step: 0, action: 'enter_sent', command: 'echo a' }),
+      ]),
+      0,
+    );
+    assert.ok(recap?.enterSentAt);
+    assert.strictEqual(recap && mayHaveRun(recap), true);
+  });
+
+  it('a rollback that ran nothing leaves the run standing', () => {
+    const events = run().map((e) =>
+      e.type === 'rollback_complete' ? { ...e, executed: 0 } : e,
+    );
+    assert.ok(interruptedStepRecap(events, 0)?.enterSentAt);
+  });
+});

@@ -1,0 +1,61 @@
+# Sidecar: one tmux pane per session
+#
+# The web-server steps run on the app host and the database steps on the db
+# host. Give each session a pane of your own tmux window and samaritan sends
+# every step, and every rollback entry, to its session's pane.
+#
+# Usage (split your window first: app shell in work:0.1, db shell in work:0.2):
+#   samaritan run examples/sidecar-two-panes.yaml -e staging \
+#     --attach app=work:0.1 --attach db=work:0.2
+#
+# - A step with `session: app` pastes, runs ([!]) and verifies ([v]) in the
+#   app pane; `session: db` steps use the db pane.
+# - A rollback entry without `session:` uses its step's session: [r] on
+#   "Apply database migration" goes to the db pane.
+# - [t] on a step attaches a new pane for THAT step's session only; the
+#   picker marks the panes in use (← app, ← db).
+# - `resume` re-attaches both panes; report.md lists them under "Panes:".
+#
+# Without --attach, samaritan spawns one window per `sessions:` entry itself.
+
+name: Sidecar Two Panes Example
+version: 1.0.0
+description: Deploy web-server and migrate its database, each in its own pane.
+
+environments:
+  - name: staging
+    description: Staging environment
+    variables:
+      RELEASE: v2.4.0
+
+sessions:
+  app: {}
+  db: {}
+
+steps:
+  - name: Apply database migration
+    type: automatic
+    session: db
+    command: ./migrate.sh up --to ${RELEASE}
+    expect:
+      contains: migrations complete
+    rollback:
+      command: ./migrate.sh down --to previous
+      expect:
+        contains: rolled back to
+
+  - name: Deploy web-server
+    type: automatic
+    session: app
+    command: kubectl set image deployment/web-server web-server=web-server:${RELEASE}
+    expect:
+      contains: image updated
+    rollback:
+      command: kubectl rollout undo deployment/web-server
+
+  - name: Check web-server rollout
+    type: automatic
+    session: app
+    command: kubectl rollout status deployment/web-server
+    expect:
+      contains: successfully rolled out

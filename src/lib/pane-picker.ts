@@ -11,10 +11,19 @@
 import type { TmuxPaneInfo } from './tmux-session';
 
 /** One picker row: `  2) work:deploy.0  zsh  (%3)`. */
-export function renderPaneRow(pane: TmuxPaneInfo, index: number): string {
+export function renderPaneRow(
+  pane: TmuxPaneInfo,
+  index: number,
+  /** The sessions this run already sends to this pane (`default` = other steps). */
+  usedBy: readonly string[] = [],
+): string {
   const cmd = pane.currentCommand ? `  ${pane.currentCommand}` : '';
   const self = pane.isSelf ? '  (this pane — samaritan)' : '';
-  return `      ${index + 1}) ${pane.name || pane.target}${cmd}  (${pane.id})${self}`;
+  const used =
+    usedBy.length > 0
+      ? `  ← ${usedBy.map((s) => (s === 'default' ? 'other steps' : s)).join(', ')}`
+      : '';
+  return `      ${index + 1}) ${pane.name || pane.target}${cmd}  (${pane.id})${self}${used}`;
 }
 
 export type PanePick =

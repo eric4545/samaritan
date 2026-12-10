@@ -24,6 +24,13 @@ describe('renderPaneRow', () => {
     );
   });
 
+  it('names the sessions this run already sends to the pane', () => {
+    assert.strictEqual(
+      renderPaneRow(deploy, 0, ['app', 'default']),
+      '      1) work:deploy.0  bash  (%3)  ← app, other steps',
+    );
+  });
+
   it('marks samaritan’s own pane', () => {
     assert.match(
       renderPaneRow(pane({ isSelf: true }), 1),

@@ -72,6 +72,13 @@ import {
 } from '../../lib/pane-enter-guard';
 import { renderPaneRow, resolvePanePick } from '../../lib/pane-picker';
 import {
+  type AttachSpec,
+  DEFAULT_SESSION,
+  PaneRouter,
+  paneBackendOf,
+  parseAttachSpecs,
+} from '../../lib/pane-router';
+import {
   type PendingPaste,
   pastePreview,
   unrunPaste,
@@ -298,7 +305,8 @@ interface RunOptions {
   failOnSkipped?: boolean;
   minEvaluated?: string;
   mode?: ExecutionMode;
-  attach?: string;
+  /** `--attach`, repeatable: `target` or `<session>=target`. */
+  attach?: string[];
   variables?: string[];
   verbose?: boolean;
   continueOnError?: boolean;
@@ -316,7 +324,7 @@ interface RunOptions {
 
 interface ResumeOptions {
   verbose?: boolean;
-  attach?: string;
+  attach?: string[];
   autoApprove?: boolean;
   fromStep?: string | number;
   requireEvidence?: boolean;
@@ -709,20 +717,18 @@ class OperationRunner {
       if (isInteractiveMode) {
         let tmuxSession: TmuxSession | undefined;
         let captureBackend: CaptureBackend | undefined;
+        const attachSpec = parseAttachSpecs(options.attach ?? []);
 
-        if (executionMode === 'sidecar' && options.attach) {
-          // Sidecar + --attach: validate and attach to operator's pane
-          captureBackend = attachSidecarPane(
+        if (executionMode === 'sidecar' && hasPanes(attachSpec)) {
+          // Sidecar + --attach: the operator's panes, one per session or
+          // one for every step. Nothing is spawned.
+          captureBackend = attachSidecarPanes(
             context.sessionId,
-            options.attach,
-            'Attached',
+            attachSpec,
+            () => 'Attached',
             operation.sessions,
+            stepSessionNames(flatSteps),
           );
-          if (!captureBackend) {
-            console.warn(
-              `⚠️  --attach target "${options.attach}" is not a valid tmux pane; continuing without capture.\n`,
-            );
-          }
         } else if (
           operation.sessions &&
           Object.keys(operation.sessions).length > 0
@@ -755,6 +761,13 @@ class OperationRunner {
             '💡 Tip: press [t] during a step to attach a tmux pane for [v] verify.\n',
           );
         }
+        // Sidecar: every step reaches its pane through one router, so [t]
+        // can give a step's session a pane of its own mid-run.
+        if (
+          executionMode === 'sidecar' &&
+          !(captureBackend instanceof PaneRouter)
+        )
+          captureBackend = new PaneRouter(captureBackend);
 
         console.log('▶️  Starting interactive operation execution...\n');
         executor.startInteractive();
@@ -1030,10 +1043,15 @@ class OperationRunner {
     // Same precedence as `run`: a sidecar run attached to the operator's pane
     // (`--attach` / `[t]`, saved on the session, or `resume --attach`)
     // re-attaches it — it must not come back on spawned `sessions:` windows.
-    const attachTarget =
+    const givenSpec = parseAttachSpecs(options.attach ?? []);
+    const attachSpec: AttachSpec =
       resumeMode === 'sidecar'
-        ? (options.attach ?? session.attach_target)
-        : undefined;
+        ? {
+            default: givenSpec.default ?? session.attach_target,
+            named: { ...session.attach_targets, ...givenSpec.named },
+          }
+        : { named: {} };
+    const attachTarget = hasPanes(attachSpec);
 
     // Bootstrap tmux if the operation uses sessions
     let tmuxSession: TmuxSession | undefined;
@@ -1067,20 +1085,21 @@ class OperationRunner {
     // `[t]`, saved on the session), or the one given with `resume --attach`.
     let captureBackend: CaptureBackend | undefined = tmuxSession;
     if (attachTarget) {
-      captureBackend = attachSidecarPane(
+      captureBackend = attachSidecarPanes(
         session.id,
-        attachTarget,
-        options.attach ? 'Attached' : 'Re-attached',
+        attachSpec,
+        (name) =>
+          (name === DEFAULT_SESSION
+            ? givenSpec.default
+            : givenSpec.named[name]) !== undefined
+            ? 'Attached'
+            : 'Re-attached',
         operation.sessions,
+        stepSessionNames(flatSteps),
       );
-      if (!captureBackend) {
-        console.warn(
-          options.attach
-            ? `⚠️  --attach target "${attachTarget}" is not a valid tmux pane; continuing without capture.\n`
-            : `⚠️  Saved tmux pane "${attachTarget}" no longer exists — press [t] to attach a pane for [v] verify.\n`,
-        );
-      }
     }
+    if (resumeMode === 'sidecar' && !(captureBackend instanceof PaneRouter))
+      captureBackend = new PaneRouter(captureBackend);
 
     console.log(
       `\n▶️  Resuming at ${stepRef(toPositioned(flatSteps), startIndex)}\n`,
@@ -1656,6 +1675,21 @@ class OperationRunner {
       steps: recordedStepsOf(flatSteps),
     });
 
+    // The operator's panes (`--attach`, saved and re-attached on resume):
+    // which pane each session's steps ran in, for report.md.
+    if (captureBackend instanceof PaneRouter) {
+      for (const { session: name, pane } of captureBackend.attached())
+        logger.emit({
+          type: 'session_open',
+          name,
+          host: 'attached',
+          pane: pane.describeTarget(name),
+          // tmux's stable id: positional names renumber when panes split.
+          ...(pane instanceof TmuxPaneCapture && pane.resolvePaneId()
+            ? { pane_id: pane.resolvePaneId() }
+            : {}),
+        });
+    }
     if (tmuxSession && operation.sessions) {
       for (const [name, pane] of tmuxSession.getPaneMap().entries()) {
         const cfg = operation.sessions[name];
@@ -1709,6 +1743,9 @@ class OperationRunner {
     // `interrupted` is set when the pane's pipe was found closed or taken over
     // (and re-attached) during the current step: output since stepOffset is
     // then incomplete, so reads fall back to the pane's scrollback.
+    // Each [t] capture gets a pipe file of its own: the pane it replaces is
+    // torn down after the new one is attached, and must not delete its file.
+    let tAttachSeq = 0;
     const captureRef: {
       backend: CaptureBackend | undefined;
       stepOffset: number;
@@ -1832,7 +1869,9 @@ class OperationRunner {
         ...armed,
         where,
         sessionName,
-        backend,
+        // The pane itself, not the router: a pane attached for this session
+        // after the paste must not receive the Enter.
+        backend: paneBackendOf(backend, sessionName) ?? backend,
         promptRow: beforePaste?.cursorLine,
       };
       return true;
@@ -1873,7 +1912,9 @@ class OperationRunner {
         );
         return undefined;
       };
-      if (captureRef.backend !== armed.backend)
+      if (
+        paneBackendOf(captureRef.backend, armed.sessionName) !== armed.backend
+      )
         return refuse('the attached pane changed since the paste');
       if (repairCapture(armed.sessionName))
         return refuse('the capture pipe was replaced since the paste');
@@ -3824,7 +3865,7 @@ class OperationRunner {
             recordPasteAnchor(backend, sessionName, beforePaste);
             backend.pasteCommand(sessionName, runnableCommand);
             lastPaste = {
-              backend,
+              backend: paneBackendOf(backend, sessionName) ?? backend,
               sessionName,
               command: runnableCommand,
               where: site.where,
@@ -4147,7 +4188,18 @@ class OperationRunner {
               // numbered picker of existing panes by name; typing a raw
               // target (e.g. mysession:deploy.0 or %3) still works. The
               // answer is resolved against a fresh list-panes (resolvePanePick).
-              const targetAns = await pickTmuxPane(question);
+              const targetAns = await pickTmuxPane(question, (paneId) =>
+                captureRef.backend instanceof PaneRouter
+                  ? captureRef.backend
+                      .attached()
+                      .filter(
+                        (e) =>
+                          e.pane instanceof TmuxPaneCapture &&
+                          e.pane.resolvePaneId() === paneId,
+                      )
+                      .map((e) => e.session)
+                  : [],
+              );
               if (!targetAns) {
                 console.log('    ↩  Cancelled.');
                 continue;
@@ -4158,41 +4210,75 @@ class OperationRunner {
                 );
                 continue;
               }
-              // Tear down a previous TmuxPaneCapture (never tear down a spawn-own TmuxSession)
-              if (captureRef.backend && captureRef.backend !== tmuxSession) {
-                captureRef.backend.teardown();
-              }
-              const newCapture = new TmuxPaneCapture(
+              const router =
+                captureRef.backend instanceof PaneRouter
+                  ? captureRef.backend
+                  : undefined;
+              const fresh = new TmuxPaneCapture(
                 `${state.context.sessionId}-${i}`,
                 targetAns,
+                `t${++tAttachSeq}`,
               );
-              const newPaneId = newCapture.resolvePaneId();
+              const newPaneId = fresh.resolvePaneId();
               if (isOwnPane(newPaneId)) {
                 console.log(
                   '    ⚠️  That is the pane samaritan runs in — pick the pane where you run commands.',
                 );
                 continue;
               }
-              const { previousOwner } = newCapture.attach();
-              if (previousOwner)
-                console.warn(`  ${paneTakeoverWarning(previousOwner)}`);
-              captureRef.backend = newCapture;
+              // [t] attaches the pane for THIS step's session: the steps of
+              // other sessions keep theirs. A pane this run already captures
+              // is shared, never piped twice (tmux keeps one pipe per pane).
+              const shared = router
+                ? sharedPaneCapture(router, newPaneId)
+                : undefined;
+              const newCapture = shared ?? fresh;
+              if (!shared) {
+                const { previousOwner } = fresh.attach();
+                if (previousOwner)
+                  console.warn(`  ${paneTakeoverWarning(previousOwner)}`);
+              }
+              if (router) {
+                const replaced = router.set(sessionName, newCapture);
+                if (
+                  replaced &&
+                  !router.attached().some((e) => e.pane === replaced)
+                )
+                  replaced.teardown();
+              } else {
+                // Never tear down a spawn-own TmuxSession.
+                if (captureRef.backend && captureRef.backend !== tmuxSession)
+                  captureRef.backend.teardown();
+                captureRef.backend = newCapture;
+              }
               captureRef.interrupted = false;
               // A different pane: its command has not been pasted yet.
               captureRef.pasteAnchor = undefined;
               sessionManager.setAttachTarget(
                 state.context.sessionId,
                 newPaneId ?? targetAns,
+                sessionName,
               );
-              // Re-baseline the step offset on the new backend
-              captureRef.stepOffset = newCapture.currentOffset(sessionName);
+              // Re-baseline the step offset on the new pane
+              captureRef.stepOffset = (
+                captureRef.backend ?? newCapture
+              ).currentOffset(sessionName);
               logger.emit({
                 type: 'capture_attach',
                 target: targetAns,
+                pane: newCapture.describeTarget(sessionName),
+                ...(newCapture.resolvePaneId()
+                  ? { pane_id: newCapture.resolvePaneId() }
+                  : {}),
+                ...(sessionName !== DEFAULT_SESSION
+                  ? { for_session: sessionName }
+                  : {}),
                 actor: state.context.operator,
               });
               console.log(
-                `    🔗 Attached capture to: ${newCapture.describeTarget(sessionName)}`,
+                sessionName !== DEFAULT_SESSION && router
+                  ? `    🔗 Attached for session ${sessionName}: ${newCapture.describeTarget(sessionName)} — steps of other sessions keep their pane.`
+                  : `    🔗 Attached capture to: ${newCapture.describeTarget(sessionName)}`,
               );
               continue;
             }
@@ -4740,6 +4826,8 @@ class OperationRunner {
  */
 async function pickTmuxPane(
   question: (prompt: string) => Promise<string>,
+  /** Which sessions each pane id already serves, marked in the list. */
+  usedBy: (paneId: string) => string[] = () => [],
 ): Promise<string> {
   let shown = listTmuxPanes();
   if (shown.length === 0)
@@ -4747,7 +4835,7 @@ async function pickTmuxPane(
   while (true) {
     console.log('\n    Available tmux panes:');
     shown.forEach((p, idx) => {
-      console.log(renderPaneRow(p, idx));
+      console.log(renderPaneRow(p, idx, usedBy(p.id)));
     });
     const answer = await question(
       '    Select pane [number, name or target · r=refresh · Enter=cancel]: ',
@@ -4783,33 +4871,90 @@ export function summarizeDescription(description: string | undefined): string {
   return more ? `${paragraph} […]` : paragraph;
 }
 
-function attachSidecarPane(
+/** Commander collector: `--attach` may be given once per pane. */
+function collectAttach(value: string, previous: string[] = []): string[] {
+  return [...previous, value];
+}
+
+/** Whether an attach spec names any pane. */
+function hasPanes(spec: AttachSpec): boolean {
+  return spec.default !== undefined || Object.keys(spec.named).length > 0;
+}
+
+/** The `session:` names the run's steps use (rollback entries included). */
+function stepSessionNames(flatSteps: readonly FlatStep[]): Set<string> {
+  const names = new Set<string>();
+  const add = (step: { session?: string; rollback?: unknown }): void => {
+    if (step.session) names.add(step.session);
+  };
+  for (const { step } of flatSteps) {
+    add(step);
+    const rb = step.rollback as
+      | { session?: string }
+      | Array<{ session?: string }>
+      | undefined;
+    for (const entry of Array.isArray(rb) ? rb : rb ? [rb] : []) add(entry);
+  }
+  return names;
+}
+
+/**
+ * Attach the operator's panes (`run --attach`, `resume`): one per
+ * `<session>=<pane>`, plus the pane for every other step. Two names on one
+ * pane share its capture (tmux allows one pipe per pane). Each pane is saved
+ * on the session so a later `resume` re-attaches it. Returns undefined when
+ * no pane could be attached.
+ */
+function attachSidecarPanes(
   sessionId: string,
-  target: string,
-  verb: 'Attached' | 'Re-attached',
-  sessions?: Operation['sessions'],
-): TmuxPaneCapture | undefined {
-  if (!validateTmuxTarget(target)) return undefined;
-  const capture = new TmuxPaneCapture(sessionId, target);
-  const paneId = capture.resolvePaneId();
-  if (isOwnPane(paneId)) {
+  spec: AttachSpec,
+  verbOf: (sessionName: string) => 'Attached' | 'Re-attached',
+  sessions: Operation['sessions'] | undefined,
+  usedNames: ReadonlySet<string>,
+): PaneRouter | undefined {
+  const router = new PaneRouter();
+  const entries: Array<[string, string]> = [
+    ...(spec.default !== undefined
+      ? [[DEFAULT_SESSION, spec.default] as [string, string]]
+      : []),
+    ...Object.entries(spec.named),
+  ];
+  for (const [name, target] of entries) {
+    const verb = verbOf(name);
+    if (name !== DEFAULT_SESSION && !usedNames.has(name))
+      console.warn(
+        `⚠️  --attach ${name}=${target}: no step runs in session "${name}".`,
+      );
+    const pane = attachSidecarPane(sessionId, target, verb, name, router);
+    if (pane === 'refused') continue;
+    if (pane) {
+      router.set(name, pane);
+      continue;
+    }
+    const forWhat =
+      name === DEFAULT_SESSION ? 'a step' : `a step of session ${name}`;
     console.warn(
-      `⚠️  "${target}" is the pane samaritan itself runs in — attach the pane where you run commands (press [t] to pick one).\n`,
+      verb === 'Attached'
+        ? `⚠️  --attach target "${target}" is not a valid tmux pane — press [t] on ${forWhat} to attach one.`
+        : `⚠️  Saved tmux pane "${target}" no longer exists — press [t] on ${forWhat} to attach one.`,
     );
+  }
+  if (router.attached().length === 0) {
+    console.log('');
     return undefined;
   }
-  const { previousOwner } = capture.attach();
-  // Save the stable pane id, never the positional target: after a pane closes
-  // `work:0.0` can renumber onto a different pane (even samaritan's own).
-  sessionManager.setAttachTarget(sessionId, paneId ?? target);
-  console.log(`🔗 ${verb} capture to tmux pane: ${target}`);
   const names = Object.keys(sessions ?? {});
-  if (names.length > 0) {
-    // One attached pane serves every step: `sessions:` are not spawned and a
-    // step's `session:` does not pick a different pane.
+  const withoutPane = names.filter((n) => !router.attachedFor(n));
+  if (withoutPane.length > 0) {
+    // `sessions:` are not spawned when panes are attached: say where their
+    // steps go.
     console.log(
-      `   ℹ️  sessions: (${names.join(', ')}) are not spawned with an attached pane — every step's [v]/[p] uses this pane. Press [t] to switch panes for a step.`,
+      router.attachedFor(DEFAULT_SESSION)
+        ? `   ℹ️  sessions: (${withoutPane.join(', ')}) are not spawned with an attached pane — their steps use the pane above. Press [t] on such a step to give its session a pane of its own.`
+        : `   ℹ️  sessions: (${withoutPane.join(', ')}) have no pane — press [t] on such a step to attach one.`,
     );
+  }
+  if (names.length > 0) {
     // Their `env` is only set in panes samaritan spawns: say so, by name,
     // so nobody runs kubectl here believing KUBECONFIG came from the YAML.
     const envNames = [
@@ -4819,13 +4964,66 @@ function attachSidecarPane(
     ];
     if (envNames.length > 0) {
       console.log(
-        `   ⚠️  Their env is NOT set in this pane: ${envNames.join(', ')}. Export it here yourself if the steps need it.`,
+        `   ⚠️  Their env is NOT set in attached panes: ${envNames.join(', ')}. Export it there yourself if the steps need it.`,
       );
     }
   }
-  if (previousOwner) console.warn(paneTakeoverWarning(previousOwner));
   console.log('');
+  return router;
+}
+
+/**
+ * Attach one operator pane for `sessionName` (`DEFAULT_SESSION` = every step
+ * without a pane of its own): validates the target, refuses samaritan's own
+ * pane, reuses the capture already on that pane, warns on a takeover from
+ * another live run and saves the pane on the session.
+ */
+function attachSidecarPane(
+  sessionId: string,
+  target: string,
+  verb: 'Attached' | 'Re-attached',
+  sessionName: string,
+  router: PaneRouter,
+): TmuxPaneCapture | 'refused' | undefined {
+  if (!validateTmuxTarget(target)) return undefined;
+  const named = sessionName !== DEFAULT_SESSION;
+  const fresh = new TmuxPaneCapture(
+    sessionId,
+    target,
+    named ? sessionName : undefined,
+  );
+  const paneId = fresh.resolvePaneId();
+  if (isOwnPane(paneId)) {
+    console.warn(
+      `⚠️  "${target}" is the pane samaritan itself runs in — attach the pane where you run commands (press [t] to pick one).`,
+    );
+    return 'refused';
+  }
+  const shared = sharedPaneCapture(router, paneId);
+  const capture = shared ?? fresh;
+  const previousOwner = shared ? undefined : fresh.attach().previousOwner;
+  // Save the stable pane id, never the positional target: after a pane closes
+  // `work:0.0` can renumber onto a different pane (even samaritan's own).
+  sessionManager.setAttachTarget(sessionId, paneId ?? target, sessionName);
+  console.log(
+    named
+      ? `🔗 ${verb} capture for session ${sessionName} to tmux pane: ${target}`
+      : `🔗 ${verb} capture to tmux pane: ${target}`,
+  );
+  if (previousOwner) console.warn(paneTakeoverWarning(previousOwner));
   return capture;
+}
+
+/** A capture this run already holds on pane `paneId`, to share it. */
+function sharedPaneCapture(
+  router: PaneRouter,
+  paneId: string | undefined,
+): TmuxPaneCapture | undefined {
+  if (!paneId) return undefined;
+  for (const { pane } of router.attached())
+    if (pane instanceof TmuxPaneCapture && pane.resolvePaneId() === paneId)
+      return pane;
+  return undefined;
 }
 
 /** True when `paneId` is the tmux pane this samaritan process runs in. */
@@ -4885,7 +5083,8 @@ const runCommand = new Command('run')
   )
   .option(
     '--attach <tmux-target>',
-    'Attach to an existing tmux pane for sidecar capture (e.g. mysession:0.0)',
+    'Sidecar: capture from this tmux pane (e.g. work:0.1). Repeat as <session>=<pane> to give the steps of each session: its own pane (app=work:0.1 db=work:0.2)',
+    collectAttach,
   )
   .option(
     '--var <key=value>',
@@ -4937,6 +5136,8 @@ const runCommand = new Command('run')
         );
         process.exit(1);
       }
+      // A bad --attach fails here, before a session is saved.
+      parseAttachSpecs(options.attach ?? []);
       const runner = new OperationRunner();
       if (options.mock) {
         await runner.runMock(operation, options);
@@ -4963,7 +5164,8 @@ const resumeCommand = new Command('resume')
   )
   .option(
     '--attach <tmux-target>',
-    'Sidecar: capture from this tmux pane (default: the pane the run was attached to)',
+    "Sidecar: capture from this tmux pane, or <session>=<pane> for one session's steps; repeatable (default: the panes the run was attached to)",
+    collectAttach,
   )
   .option(
     '--no-require-evidence',
@@ -4979,6 +5181,7 @@ const resumeCommand = new Command('resume')
   )
   .action(async (sessionId: string, options: ResumeOptions) => {
     try {
+      parseAttachSpecs(options.attach ?? []);
       const runner = new OperationRunner();
       await runner.resumeSession(sessionId, options);
     } catch (error: any) {
