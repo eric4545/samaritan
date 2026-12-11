@@ -1,6 +1,9 @@
 # Clean under ./samaritan.config.yaml. Try breaking it, then run
 #   samaritan lint examples/lint/env-scoped/deploy-package.yaml
-# - set dev's IMAGE_TAG to latest                        → step/restricted [dev]
+# - set dev's PACKAGE_URL to the shared release zip       → step/restricted [dev]
+# - set production's PACKAGE_URL to a tickets/ zip        → step/restricted [production]
+# - put `latest` in any PACKAGE_URL                       → step/restricted [<that env>]
+# - drop --region from "Send the package to the fleet"    → aws/region-required [staging, production]
 name: Deploy Web Server Package
 version: 1.0.0
 description: Send the web-server package to the fleet and check the new version
@@ -8,25 +11,26 @@ author: ops@example.com
 category: deployment
 
 common_variables:
-  APP: web-server
   REGION: us-east-1
+  VERSION: 1.4.0
 
 environments:
   - name: dev
     description: Developer fleet, tests one ticket's build
     variables:
       FLEET: web-server-dev
-      IMAGE_TAG: 1.4.0-ops-0000
+      TICKET: OPS-0000
+      PACKAGE_URL: s3://example-bucket/tickets/${TICKET}/web-server-${VERSION}.zip
   - name: staging
     description: Staging fleet, runs the shared release
     variables:
       FLEET: web-server-staging
-      IMAGE_TAG: 1.4.0
+      PACKAGE_URL: s3://example-bucket/releases/shared/web-server-${VERSION}.zip
   - name: production
     description: Production fleet, runs the shared release
     variables:
       FLEET: web-server-production
-      IMAGE_TAG: 1.4.0
+      PACKAGE_URL: s3://example-bucket/releases/shared/web-server-${VERSION}.zip
 
 steps:
   - name: Check the account
@@ -40,7 +44,7 @@ steps:
     command: |
       aws ssm send-command --document-name deploy-app \
         --targets Key=tag:fleet,Values=${FLEET} \
-        --parameters image=example.com/${APP}:${IMAGE_TAG} \
+        --parameters package=${PACKAGE_URL} \
         --region ${REGION} --no-cli-pager
     confirm: The command shows Success for every instance in the console
     rollback:
@@ -54,4 +58,4 @@ steps:
     type: manual
     command: curl -fsS https://${FLEET}.example.com/version
     expect:
-      contains: ${IMAGE_TAG}
+      contains: ${VERSION}

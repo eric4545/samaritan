@@ -7,6 +7,17 @@ All notable changes to this project are documented here. This project follows
 
 ### Added
 
+- **Per-environment lint: ESLint-style `lint.overrides`.** Each entry selects
+  operation files (`files`, `excluded_files`, as in ESLint) and/or
+  environments (`environments`, `excluded_environments`: globs such as
+  `'prod*'`) and sets `rules` (and `extends`) for them, merged the ESLint
+  way: in order, later wins, a severity-only entry keeps the options, an
+  entry with options replaces them. Lint runs once per distinct
+  per-environment config; a finding that holds in only some environments
+  names them, and the same finding at two severities is two lines. Without
+  environment overrides the output is unchanged. Example:
+  `examples/lint/env-scoped/` (a ticket's build in `dev`, the shared release
+  zip in `staging` and `production`).
 - **`matches:` on `step/restricted` entries: lint by the value an
   environment gives.** A regex tested against the command as it runs in each
   environment, `${VAR}` filled from that environment's variables, so

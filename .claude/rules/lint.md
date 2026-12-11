@@ -19,7 +19,27 @@ paths:
 | Rules | `command-lint.ts` (family A), `step-dataflow.ts` (B), `expect-consistency.ts` (C), `instruction-lint.ts` (step prose: `instruction/vague-decision`, `style/terminology`; phrase lists and the glossary are data), `existing-rules.ts` (validate checks) | One rule = id + tier + default severity + `check`. |
 | Registry, presets | `rules.ts` | The canonical list of rule ids; `samaritan:recommended|strict|all`. |
 | Engine | `engine.ts` | Builds step infos (variants included), runs rules, locates (`source-index.ts`), suppresses, sorts. Wraps a crashing rule in `LintRuleError`. `info.resolved()` (lazy, cached) gives the step's command per environment it runs in, `${VAR}` filled by the run loop's `substituteVariables` (common vars, the env's vars, then owner / ancestors / step `variables`); run-time values stay literal. `text` / `commands` stay raw: rules about `${…}` syntax read those. |
-| Config | `config.ts` | `lint:` section, `extends`, `tools`, ajv-validated. `rules` entries are ESLint-style (`id: severity` or `[severity, ...options]`, `warn`/`0`/`1`/`2` accepted); options → `LintConfig.ruleOptions`. |
+| Config | `config.ts` | `lint:` section, `extends`, `tools`, `overrides`, ajv-validated. `rules` entries are ESLint-style (`id: severity` or `[severity, ...options]`, `warn`/`0`/`1`/`2` accepted); options → `LintConfig.ruleOptions`. `overrides` stay data on `LintConfig.overrides` (each with its `extends` flattened to `layers`); `configFor(config, file, env)` folds the matching ones with the same `merge`. |
+
+## Per-environment config (`overrides`)
+
+ESLint `.eslintrc` `overrides`, copied: `files` / `excluded_files` (globs
+relative to the declaring config) plus our `environments` /
+`excluded_environments` (globs over env names, `globMatches`). Do not invent
+other merge rules: options replace, severity-only keeps options, later wins.
+`overrides` is structure, not a rule setting, so it is the one new top-level
+key; an environment is a config-level selector (like `files`), not an entry
+key like `loop:`.
+
+The engine (`envGroups`) groups environments by `policyKey(configFor(…))`
+and runs the rules once per group. One group over every environment (no env
+overrides, no `env` option) is the old single pass, byte for byte: keep it
+that way. In a split run a command rule sees only steps that `runsIn` a
+group env, an operation rule gets `ctx.environments` = the group's envs,
+and each hit's envs = the group's ∩ where its step runs (∩ `hit.env`). Hits
+collapse on rule + severity + message + location; the tag is omitted when
+the union is every checked env. A rule that checks `info.resolved()` sets
+`hit.env`.
 
 ## Rules never name a tool's verbs or options
 

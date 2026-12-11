@@ -99,7 +99,9 @@ full parity), postmortem / incident-report (RCA) documents, procedure lint
 flow / expect families, own shell lexer `src/lib/lint/shell-lexer.ts`,
 `lint:` config + `extends` presets + ESLint-style rule entries
 (`id: [severity, ...options]`, per-rule options schema; team rules as data
-via `step/restricted`) + `tools` (team tool profiles; built-ins
+via `step/restricted`, `matches:` per environment) + ESLint-style
+`overrides` (`files` / `environments` globs; findings tagged `[env]`) +
+`tools` (team tool profiles; built-ins
 in `src/lib/lint/tools/`) in `samaritan.config.yaml`, `line:col`
 from per-step provenance `src/operations/step-source.ts`, suppression
 comments; new rules feed `validate` as warnings only), `run --mock

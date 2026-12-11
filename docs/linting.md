@@ -534,7 +534,8 @@ or `glossary` key (it would match every line) is a config error (`lint` exits `2
 | `./path/to/preset.yaml` | A local file, relative to the file naming it: a `lint:` section (or the section itself), which may `extends` further. |
 
 `rules` merge (later wins; a later entry that gives only a severity keeps
-the options set before it, an entry with options replaces them), `banned`, `required` and `vague_phrases` add up,
+the options set before it, an entry with options replaces them; the same
+holds for `overrides`, below), `banned`, `required` and `vague_phrases` add up,
 `glossary` adds up with a later key replacing the same term (any case), and the other lists
 (`protected_branches`, `identities`, …) are replaced by the later one. Remote
 presets are not supported.
@@ -664,6 +665,83 @@ A command is in a loop when it is in the condition or the body of a
 `for` (`for x in $(seq 3)`) and what follows `done` (`done | tee log`) are
 not: they run once. Its severity is the rule's: split entries that need another
 severity into a preset that sets it differently, or use `cmd/banned`.
+
+### Per-environment rules (`overrides`)
+
+One operation runs in several environments, and a team often wants lint to
+say different things in each: a ticket's build is right in `dev` and wrong
+in `production`; deleting a namespace is routine in `dev` and an error in
+`production`. `overrides` does this the way ESLint's `.eslintrc` `overrides`
+does for files, with one more selector, `environments`:
+
+```yaml
+lint:
+  rules:
+    kubectl/delete-ns: off
+    step/restricted:
+      - error
+      - &pinned-build
+        command: 'aws ssm send-command'
+        matches: '/latest/'
+        message: deploy a pinned build
+
+  overrides:
+    - environments: [staging, 'prod*']     # globs over environment names
+      rules:
+        kubectl/delete-ns: error           # severity only
+        step/restricted:
+          - error
+          - *pinned-build                  # options replace: repeat what you keep
+          - command: 'aws ssm send-command'
+            matches: 's3://[^ ]*/tickets/'
+            message: staging and production deploy the shared release zip
+
+    - environments: [dev]
+      rules:
+        step/restricted:
+          - error
+          - *pinned-build
+          - command: 'aws ssm send-command'
+            matches: 's3://[^ ]*/releases/shared/'
+            message: dev deploys the ticket's build, not the shared release
+```
+
+| ESLint `.eslintrc` | SAMARITAN `lint:` | |
+| --- | --- | --- |
+| `overrides: [ … ]` | `overrides: [ … ]` | Same |
+| `files: ['src/**']` | `files: ['ops/web/**']` | Same: operation files, relative to the config file that declares the override; a glob without `/` matches the file name |
+| `excludedFiles` | `excluded_files` | Same, snake_case like the rest of the file |
+| — | `environments: ['prod*', staging]` | New: globs over the operation's environment names (`*`, `?`; case ignored) |
+| — | `excluded_environments` | New, the same way |
+| `rules`, `extends` inside an override | `rules`, `extends`, and the older keys (`banned`, `required`, `protected_branches`, …) | Same |
+| Several overrides match: applied in order, later wins | Same | |
+| A severity-only entry keeps the options set before it | Same | |
+| An entry with options **replaces** them (never adds up) | Same | Repeat the entries you keep; a YAML anchor (`&name` / `*name`) keeps that short |
+
+An override needs `files`, `environments` or `excluded_environments`, and
+every selector it gives must hold. `tools` cannot be set in an override:
+tools describe what a program does, which is the same everywhere. Overrides
+in a file named by `extends` apply before the section's own; a file an
+override itself extends cannot have `tools` or `overrides`. An operation
+that declares no environments gets only the overrides without
+environment selectors.
+
+**What you see.** Lint works out each environment's config and runs once per
+distinct config (two environments with the same config share a run). A
+finding that holds in only some environments names them, in the order the
+operation declares them; one that holds in all of them has no tag. The same
+finding at two severities is two lines:
+
+```
+  12:5  warning  kubectl/delete-ns  [dev] step "Reset the namespace": …
+  12:5  error    kubectl/delete-ns  [staging, production] step "Reset the namespace": …
+```
+
+With per-environment overrides, a step that runs in only some environments
+(`when:`) is tagged with them. Without any, lint runs once over everything
+and its output is what it was before overrides existed. `validate` uses the
+same config, so its lint warnings follow the overrides and carry the tags.
+See `examples/lint/env-scoped/`.
 
 ### Teaching lint about a tool (`tools`)
 

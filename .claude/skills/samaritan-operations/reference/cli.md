@@ -138,8 +138,18 @@ directory or example ships with this repo today.
   `protected_branches`, `identities`, `known_binaries`, `aws_sessions`,
   `aws_create_allowlist`, `vague_phrases` (adds up across `extends`),
   `glossary` (`{term: replacement}`; adds up, a later key replaces the same
-  term; a non-string value is a config error). Unknown keys / rule ids / presets, extends cycles →
-  exit 2.
+  term; a non-string value is a config error), `overrides` (ESLint
+  `.eslintrc` `overrides`: entries `{files, excluded_files, environments,
+  excluded_environments, extends, rules, banned, …}` — `files` globs relative
+  to the declaring config, `environments` globs over the operation's
+  environment names, every selector given must hold; applied in order after
+  the base (an `extends` file's overrides first), later wins, severity-only
+  keeps options, options replace; no `tools`. Lint runs once per distinct
+  per-environment config; a finding in only some environments is tagged
+  `[env, …]` (operation order), the same finding at two severities is two
+  lines; with env overrides a `when:`-limited step is tagged too; an
+  operation without environments gets only the non-env overrides). Unknown
+  keys / rule ids / presets, extends cycles → exit 2.
 - Patterns are parsed like commands: same program, every option anywhere
   (combined short flags expand, `--x=v` splits), assignments by name
   (`AWS_PAGER=`), other words as an ordered prefix; `*` = one whole word.
