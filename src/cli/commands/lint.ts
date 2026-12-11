@@ -1,13 +1,18 @@
+import { relative } from 'node:path';
 import { Command } from 'commander';
+import yaml from 'js-yaml';
 import { exitAfterFlush } from '../../lib/exit-after-flush';
 import {
+  DEFAULT_PROTECTED_BRANCHES,
   type LintConfig,
   LintConfigError,
   loadLintConfig,
 } from '../../lib/lint/config';
 import {
   countBySeverity,
+  envGroups,
   formatLocation,
+  LintEnvironmentError,
   type LintFinding,
   LintRuleError,
   lintOperation,
@@ -36,6 +41,7 @@ export async function lintFile(
   file: string,
   explicitConfig?: string,
   profiles: string[] = [],
+  env?: string,
 ): Promise<FileLintResult> {
   const empty = { file, findings: [], errorCount: 0, warningCount: 0 };
 
@@ -79,7 +85,11 @@ export async function lintFile(
   }
 
   try {
-    const findings = lintOperation(operation, { operationFile: file, config });
+    const findings = lintOperation(operation, {
+      operationFile: file,
+      config,
+      env,
+    });
     const { errors, warnings } = countBySeverity(findings);
     return {
       file,
@@ -90,9 +100,119 @@ export async function lintFile(
       ...(notices.length > 0 ? { notices } : {}),
     };
   } catch (error) {
-    if (!(error instanceof LintRuleError)) throw error;
+    if (
+      !(error instanceof LintRuleError) &&
+      !(error instanceof LintEnvironmentError)
+    ) {
+      throw error;
+    }
     return { ...empty, config: config.source, fatal: error.message };
   }
+}
+
+/** One block of `--print-config`: environments and what applies there. */
+export interface PrintedConfig {
+  /** The environments the block applies to; `all` = every one (or none declared). */
+  environments: string[] | 'all';
+  /** What the config sets, as it would be written: ESLint-style rules first. */
+  config: Record<string, unknown>;
+}
+
+/**
+ * What a config sets, in `lint:` shape: `rules` as written in YAML
+ * (`id: severity` or `[severity, ...options]`), then the other keys that
+ * differ from the defaults. Tool profiles are listed by their programs.
+ */
+export function configView(config: LintConfig): Record<string, unknown> {
+  const ids = [
+    ...new Set([
+      ...Object.keys(config.rules),
+      ...Object.keys(config.ruleOptions),
+    ]),
+  ].sort();
+  const rules = Object.fromEntries(
+    ids.map((id) => {
+      const severity = config.rules[id] ?? 'error';
+      const options = config.ruleOptions[id] ?? [];
+      return [id, options.length > 0 ? [severity, ...options] : severity];
+    }),
+  );
+  const view: Record<string, unknown> = { rules };
+  const lists = {
+    banned: config.banned,
+    required: config.required,
+    identities: config.identities,
+    known_binaries: config.known_binaries,
+    aws_sessions: config.aws_sessions,
+    aws_create_allowlist: config.aws_create_allowlist,
+    vague_phrases: config.vague_phrases,
+  };
+  if (
+    config.protected_branches.join('\0') !==
+    DEFAULT_PROTECTED_BRANCHES.join('\0')
+  ) {
+    view.protected_branches = config.protected_branches;
+  }
+  for (const [key, list] of Object.entries(lists)) {
+    if (list.length > 0) view[key] = list;
+  }
+  if (Object.keys(config.glossary).length > 0) view.glossary = config.glossary;
+  if (config.tools.length > 0) {
+    view.tools = config.tools.map((t) => ({ binaries: t.binaries }));
+  }
+  return view;
+}
+
+/**
+ * `lint --print-config <file>` (ESLint's `--print-config`): the config that
+ * applies to the operation, one block per group of environments that share
+ * it (one block for every environment when no override selects by
+ * environment), or for `env` alone.
+ */
+export async function printConfig(
+  file: string,
+  explicitConfig?: string,
+  profiles: string[] = [],
+  env?: string,
+): Promise<{ source?: string; blocks: PrintedConfig[] }> {
+  const config = loadLintConfig(file, LINT_REGISTRY, explicitConfig, profiles);
+  const operation = await parseOperation(file);
+  const environments = (operation.environments ?? []).map((e) => e.name);
+  const groups = envGroups({ config, operationFile: file, env }, environments);
+  return {
+    source: config.source,
+    blocks: groups.map((g) => ({
+      environments: g.envs,
+      config: configView(g.config),
+    })),
+  };
+}
+
+/** `--print-config` as text: a YAML document per block, headed by its environments. */
+export function formatPrintedConfig(
+  file: string,
+  printed: { source?: string; blocks: PrintedConfig[] },
+  format: string,
+): string {
+  if (format === 'json') {
+    return JSON.stringify(
+      { file, config: printed.source ?? null, ...printed },
+      null,
+      2,
+    );
+  }
+  const head = [
+    `# ${file}`,
+    `# config: ${printed.source ? relative(process.cwd(), printed.source) || printed.source : '(built-in defaults)'}`,
+  ];
+  const blocks = printed.blocks.map((b) =>
+    [
+      '---',
+      `# environments: ${b.environments === 'all' ? 'all' : b.environments.join(', ')}`,
+      yaml.dump({ lint: b.config }, { lineWidth: -1, noRefs: true }).trimEnd(),
+    ].join('\n'),
+  );
+  return [...head, ...blocks].join('\n');
 }
 
 export function lintExitCode(
@@ -226,6 +346,8 @@ interface LintCliOptions {
   maxWarnings?: string;
   listRules?: boolean;
   strict?: boolean;
+  env?: string;
+  printConfig?: string;
 }
 
 const lintCommand = new Command('lint')
@@ -243,6 +365,14 @@ const lintCommand = new Command('lint')
     'Apply the samaritan:strict profile (before the config file, which can still override it)',
   )
   .option('--list-rules', 'Print every rule with its default severity and tier')
+  .option(
+    '-e, --env <environment>',
+    'Lint one environment: its config (lint.overrides) and the steps that run there',
+  )
+  .option(
+    '--print-config <file>',
+    'Print the lint config that applies to <file>, per group of environments (with --env, that one), then exit',
+  )
   .action(async (files: string[], options: LintCliOptions, cmd: Command) => {
     // The global --config applies only when given on the command line;
     // otherwise each file uses its nearest samaritan.config.yaml.
@@ -255,6 +385,32 @@ const lintCommand = new Command('lint')
     if (options.listRules) {
       console.log(formatRuleList());
       return exitAfterFlush(LINT_EXIT.ok);
+    }
+    const profiles = options.strict ? ['samaritan:strict'] : [];
+    if (options.printConfig !== undefined) {
+      if (!['text', 'json'].includes(options.format)) {
+        console.error(
+          `error: unknown --format '${options.format}' (text, json)`,
+        );
+        return exitAfterFlush(LINT_EXIT.fatal);
+      }
+      try {
+        const printed = await printConfig(
+          options.printConfig,
+          explicitConfig,
+          profiles,
+          options.env,
+        );
+        console.log(
+          formatPrintedConfig(options.printConfig, printed, options.format),
+        );
+        return exitAfterFlush(LINT_EXIT.ok);
+      } catch (error) {
+        console.error(
+          `error: ${error instanceof Error ? error.message.split('\n')[0] : String(error)}`,
+        );
+        return exitAfterFlush(LINT_EXIT.fatal);
+      }
     }
     if (files.length === 0) {
       console.error('error: give at least one operation file');
@@ -275,13 +431,7 @@ const lintCommand = new Command('lint')
 
     const results: FileLintResult[] = [];
     for (const file of files) {
-      results.push(
-        await lintFile(
-          file,
-          explicitConfig,
-          options.strict ? ['samaritan:strict'] : [],
-        ),
-      );
+      results.push(await lintFile(file, explicitConfig, profiles, options.env));
     }
     console.log(
       options.format === 'json'

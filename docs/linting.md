@@ -743,6 +743,41 @@ and its output is what it was before overrides existed. `validate` uses the
 same config, so its lint warnings follow the overrides and carry the tags.
 See `examples/lint/env-scoped/`.
 
+**Checking what applies where.** As with ESLint's `--print-config`,
+`samaritan lint --print-config <file>` prints the config that applies to an
+operation, one YAML document per group of environments that share it:
+
+```
+$ samaritan lint --print-config examples/lint/env-scoped/deploy-package.yaml
+# examples/lint/env-scoped/deploy-package.yaml
+# config: examples/lint/env-scoped/samaritan.config.yaml
+---
+# environments: dev
+lint:
+  rules:
+    step/restricted:
+      - error
+      - …
+---
+# environments: staging, production
+lint:
+  rules:
+    aws/region-required: error
+    step/restricted:
+      - …
+```
+
+It lists what the config sets (rules as `id: severity` or `[severity,
+...options]`, and the other keys that differ from the defaults), not every
+rule's default; `--list-rules` shows those. `--format json` gives the same
+blocks as JSON.
+
+`samaritan lint <file> --env <name>` lints one environment: that
+environment's config, and only the steps that run there, without tags (like
+`generate manual --env`). A name the operation does not declare is a fatal
+error (exit `2`). `--print-config <file> --env <name>` prints that
+environment's config alone.
+
 ### Teaching lint about a tool (`tools`)
 
 Everything lint knows about a program is a **tool profile**: how its options

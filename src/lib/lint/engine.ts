@@ -331,7 +331,7 @@ export function buildStepInfos(
 }
 
 /** Environments that share one effective config ('all': every one). */
-interface EnvGroup {
+export interface EnvGroup {
   envs: string[] | 'all';
   config: LintConfig;
 }
@@ -342,7 +342,10 @@ interface EnvGroup {
  * every environment. Otherwise one group per distinct config, so a rule
  * runs once per config, not once per environment.
  */
-function envGroups(options: LintOptions, environments: string[]): EnvGroup[] {
+export function envGroups(
+  options: Pick<LintOptions, 'config' | 'operationFile' | 'env'>,
+  environments: string[],
+): EnvGroup[] {
   const { config, operationFile, env } = options;
   if (env !== undefined) {
     if (!environments.includes(env)) {

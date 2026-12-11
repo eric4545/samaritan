@@ -7,6 +7,11 @@ All notable changes to this project are documented here. This project follows
 
 ### Added
 
+- **`lint --env <name>` and `lint --print-config <file>`.** `--env` lints
+  one environment: its config (`lint.overrides`) and only the steps that run
+  there. `--print-config` prints the lint config that applies to an
+  operation, one YAML document per group of environments that share it, as
+  ESLint's `--print-config` does (`--format json` for JSON).
 - **Per-environment lint: ESLint-style `lint.overrides`.** Each entry selects
   operation files (`files`, `excluded_files`, as in ESLint) and/or
   environments (`environments`, `excluded_environments`: globs such as

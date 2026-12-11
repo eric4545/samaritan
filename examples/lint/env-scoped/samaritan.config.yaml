@@ -3,6 +3,8 @@
 # the environments their `environments:` globs select.
 #
 #   samaritan lint examples/lint/env-scoped/deploy-package.yaml
+#   samaritan lint examples/lint/env-scoped/deploy-package.yaml --env dev
+#   samaritan lint --print-config examples/lint/env-scoped/deploy-package.yaml
 #
 # `matches:` on a step/restricted entry is a regex tested against the command
 # as it runs in EACH environment: `${VAR}` is filled from that environment

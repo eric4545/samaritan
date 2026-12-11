@@ -150,6 +150,12 @@ directory or example ships with this repo today.
   lines; with env overrides a `when:`-limited step is tagged too; an
   operation without environments gets only the non-env overrides). Unknown
   keys / rule ids / presets, extends cycles → exit 2.
+- `lint <file> --env <name>` (`-e`): one environment — its config and the
+  steps that run there, no tags; an undeclared name is fatal (exit 2).
+  `lint --print-config <file> [--env <name>] [--format json]`: the config
+  that applies (ESLint `--print-config`), one YAML document per group of
+  environments sharing a config, headed `# environments: …` (`all` when
+  nothing splits); lists what the config sets, not rule defaults.
 - Patterns are parsed like commands: same program, every option anywhere
   (combined short flags expand, `--x=v` splits), assignments by name
   (`AWS_PAGER=`), other words as an ordered prefix; `*` = one whole word.
