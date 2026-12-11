@@ -279,6 +279,7 @@ describe('lint config: ESLint-style rule entries', () => {
   tools:
     - binaries: [web-ctl]
       shows_content: [logs]
+      inert: [version]
       outcomes:
         - { family: web-app, verb: deploy, tokens: [DEPLOYED] }
       known_options:
@@ -287,6 +288,7 @@ describe('lint config: ESLint-style rule entries', () => {
 `);
     const [tool] = loadLintConfig(op, RULE_IDS).tools;
     assert.deepStrictEqual(tool.showsContent, ['logs']);
+    assert.deepStrictEqual(tool.inert, ['version']);
     assert.deepStrictEqual(tool.outcomes, [
       { family: 'web-app', verb: 'deploy', tokens: ['DEPLOYED'] },
     ]);

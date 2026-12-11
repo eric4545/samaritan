@@ -27,7 +27,7 @@ Ask `ctx.tools` (a `ToolRegistry`: built-in profiles + the team's
 `lint.tools`): `isMutating`, `isBackup` (via `classify.ts`), `isDataDeletion`,
 `resourceIds`, `outputFormat`, `verbDepth`, `specOf`, and for pairing two
 commands about one resource `isRead`, `needsReadBack`, `resourceKey`,
-`sameTool`, `isSecretRead`, `hidesInput`, `showsContent`, `outcomeOf`,
+`sameTool`, `isSecretRead`, `hidesInput`, `showsContent`, `isInert`, `outcomeOf`,
 `knownOptionsOf`, `pairsOpenedBy` / `closes`
 (set-up / undo pairs; a matching `keep` pair returns none), `settingsOf`
 (values a restore puts back). `sameTool` = some declared profile lists
@@ -89,7 +89,14 @@ adding a JS hook.
   any other command-less step resets). Identity = parsed command with the
   step's own variables substituted, options sorted, + the step's `expect`
   for its output command. Only `isRead`/`isMutating` commands are reported;
-  every non-read resets what was seen.
+  every non-read resets what was seen. Derivations (`repeatedDerivations`):
+  commands with `assignedTo` NAME, some `isRead`, the rest `isInert`
+  (profile `inert`: `echo`, `jq`, …), same `sessionOf` and innermost
+  `usesScope`; a command between that is not read/inert/`NAME=…` resets,
+  unless `isMutating`, `sameTool` and the same key kind with `compareKeys`
+  `different` (kinds are related: never trust a different kind). Message
+  suggests `needs: [<id or name>]` (`canNeed`: top-level forward, or
+  sibling rollback entries), or "remove the copy" when already needed.
 - `flow/read-without-verify`: no mutating command in the step, a top-level
   `isRead`, no `expect`/`confirm`/`capture`/required evidence (base step's
   count), not `type: approval`, last command not redirected. Disjoint from

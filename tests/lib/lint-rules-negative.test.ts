@@ -668,6 +668,11 @@ describe('review-feedback rules: cases that must not fire', () => {
     silent('flow/duplicate-command', [
       s('kubectl get pods -n web', { name: 'A' }),
       s('kubectl get pods -n api', { name: 'B' }),
+    ]); // A derivation again after a change of what it reads.
+    silent('flow/duplicate-command', [
+      s('PODS=$(kubectl get pods -n web)', { name: 'A' }),
+      s('kubectl rollout restart deploy/web -n web', { name: 'B' }),
+      s('PODS=$(kubectl get pods -n web)', { name: 'C' }),
     ]);
   });
   it('expect/verb-token: the right status, or no known change', () => {

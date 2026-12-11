@@ -373,6 +373,10 @@ steps:
     command: kubectl rollout status deployment/"web-${ACTIVE_COLOR:?}" -n web
 ```
 
+`samaritan lint` (rule `flow/duplicate-command`) reports a derivation copied
+into a later step and names the step to list in `needs:`. See
+[Linting](linting.md#checks-from-review-feedback).
+
 What `needs` drives:
 
 - **`validate`** (errors): a reference that names no step, a self-reference, a

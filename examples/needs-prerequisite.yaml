@@ -24,6 +24,11 @@ description: |
   step, a dependency `when:` leaves out of an environment the dependent step
   runs in, and a rollback entry that needs a forward step.
 
+  `samaritan lint` (`flow/duplicate-command`) reports the opposite: the
+  derivation copied into a later step of the same session, with nothing in
+  between that changes what it reads. Its message names the step to list in
+  `needs:`.
+
 environments:
   - name: staging
     description: Staging environment

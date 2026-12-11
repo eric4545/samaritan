@@ -238,6 +238,7 @@ const TOOL = {
     output_options: OPTION_LIST,
     reads: VERB_LIST,
     read_back_exempt: VERB_LIST,
+    inert: VERB_LIST,
     resources: { type: 'array', items: RESOURCE },
     scope_options: { type: 'array', items: { ...OPTION_LIST, minItems: 1 } },
     kind_aliases: {
@@ -371,6 +372,7 @@ interface RawTool {
   output_options?: string[];
   reads?: (string | RawVerb)[];
   read_back_exempt?: (string | RawVerb)[];
+  inert?: (string | RawVerb)[];
   resources?: RawResource[];
   scope_options?: string[][];
   kind_aliases?: Record<string, string>;
@@ -591,6 +593,7 @@ export function toolProfile(raw: RawTool, label = 'lint'): ToolProfile {
     output: raw.output_options ? { options: raw.output_options } : undefined,
     reads: verbs(raw.reads),
     readBackExempt: verbs(raw.read_back_exempt),
+    inert: verbs(raw.inert),
     resources: raw.resources?.map((r) => toResource(r, label)),
     scopeOptions: raw.scope_options,
     kindAliases: raw.kind_aliases,

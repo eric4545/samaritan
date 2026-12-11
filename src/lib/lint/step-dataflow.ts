@@ -403,6 +403,171 @@ function commandIdentity(
 const groupsOnly = (info: StepInfo): boolean =>
   !info.text && ((info.step as Step).sub_steps?.length ?? 0) > 0;
 
+/** `NAME=$(read …)` in one step: the read that sets a shell variable. */
+interface Derivation {
+  name: string;
+  /** The commands inside the substitution, in parse order. */
+  cmds: NormalizedCommand[];
+  /** Its reads (`isRead`), and what each looks at (undefined: unknown). */
+  reads: NormalizedCommand[];
+  keys: (ResourceKey | undefined)[];
+  identity: string;
+}
+
+/**
+ * The step's derivations: a variable set from a command substitution whose
+ * commands only read (some `isRead`, the rest `isInert`, such as `jq`).
+ */
+function derivationsOf(
+  info: StepInfo,
+  tools: OperationRuleContext['tools'],
+): Derivation[] {
+  const byName = new Map<string, NormalizedCommand[]>();
+  for (const cmd of info.commands) {
+    if (!cmd.assignedTo) continue;
+    const list = byName.get(cmd.assignedTo);
+    if (list) list.push(cmd);
+    else byName.set(cmd.assignedTo, [cmd]);
+  }
+  const vars = stepVariables(info);
+  return [...byName].flatMap(([name, cmds]) => {
+    const reads = cmds.filter((c) => tools.isRead(c));
+    if (
+      !reads.length ||
+      cmds.some((c) => !tools.isRead(c) && !tools.isInert(c))
+    )
+      return [];
+    return [
+      {
+        name,
+        cmds,
+        reads,
+        keys: reads.map((c) => tools.resourceKey(c)),
+        identity: JSON.stringify([
+          name,
+          ...cmds.map((c) => commandIdentity(c, vars)),
+        ]),
+      },
+    ];
+  });
+}
+
+/** A command that may change state: not a read, not inert, not `NAME=…`. */
+const mayChange = (
+  cmd: NormalizedCommand,
+  tools: OperationRuleContext['tools'],
+): boolean =>
+  cmd.executable !== '' && !tools.isRead(cmd) && !tools.isInert(cmd);
+
+/**
+ * Could `change` alter what `d` reads? Only a change, by the same tool, of
+ * another resource of the same kind cannot (`kubectl scale deployment/b`
+ * between two reads of `deployment/a`). Kinds are related (a deployment
+ * owns pods, `helm` changes services), so anything else counts.
+ */
+function mayAffect(
+  change: NormalizedCommand,
+  d: Derivation,
+  tools: OperationRuleContext['tools'],
+): boolean {
+  if (!tools.isMutating(change)) return true;
+  const changed = tools.resourceKey(change);
+  if (!changed) return true;
+  return d.reads.some((read, i) => {
+    const key = d.keys[i];
+    return (
+      !key ||
+      !tools.sameTool(change, read) ||
+      key.kind === undefined ||
+      key.kind !== changed.kind ||
+      compareKeys(changed, key) !== 'different'
+    );
+  });
+}
+
+/** The `uses:` expansion a step came from (innermost), if any. */
+const usesScopeOf = (info: StepInfo): string | undefined =>
+  (info.step as Step).usesScope?.at(-1);
+
+/** How a step is named in `needs:`. */
+const needsRef = (info: StepInfo): string => {
+  const step = (info.base ?? info).step as Step;
+  return step.id ?? step.name ?? '';
+};
+
+/**
+ * Can `later` list `earlier` in `needs:`? Forward: both top-level steps.
+ * Rollback: entries of one list with the same parent.
+ */
+const canNeed = (earlier: StepInfo, later: StepInfo): boolean =>
+  earlier.rollback
+    ? earlier.ancestors.at(-1) === later.ancestors.at(-1)
+    : earlier.ancestors.length === 0 && later.ancestors.length === 0;
+
+/** The message for a derivation `later` repeats from `earlier`. */
+function rederiveMessage(
+  d: Derivation,
+  earlier: StepInfo,
+  later: StepInfo,
+  tools: OperationRuleContext['tools'],
+): string {
+  const read = d.reads[0];
+  const noun = later.rollback ? 'rollback entry' : 'step';
+  const ref = needsRef(earlier);
+  const head = `\`${d.name}=$(${describeCommand(read, tools)} …)\` derives \`${d.name}\` again, as ${noun} "${stepDisplayName(earlier.step)}" did, and nothing in between changes what it reads`;
+  const needs = ((later.base ?? later).step as Step).needs ?? [];
+  if (needs.includes(ref)) {
+    return `${head}; this ${noun} already \`needs\` it, so remove the copy`;
+  }
+  if (canNeed(earlier, later) && ref) {
+    return `${head}; derive it once and give this ${noun} \`needs: [${ref}]\` (the run walks that ${noun} first when it has not run), or list the command in the rule's \`allow\` option if the repeat is on purpose`;
+  }
+  return `${head}; derive it once and remove the copy, or list the command in the rule's \`allow\` option if the repeat is on purpose`;
+}
+
+/**
+ * Repeated derivations in one walk: the same `NAME=$(read)` in an earlier
+ * step of the same session and `uses:` expansion, when nothing between
+ * them may change what it reads.
+ */
+function repeatedDerivations(
+  steps: StepInfo[],
+  tools: OperationRuleContext['tools'],
+  allowed: (cmd: NormalizedCommand) => boolean,
+  found: Map<NormalizedCommand, RuleHit>,
+): void {
+  let derived: { info: StepInfo; d: Derivation }[] = [];
+  for (const info of steps) {
+    if (!info.text) {
+      if (!groupsOnly(info)) derived = [];
+      continue;
+    }
+    const changes = info.commands.filter((c) => mayChange(c, tools));
+    const ours = derivationsOf(info, tools).filter(
+      (d) => !changes.some((c) => mayAffect(c, d, tools)),
+    );
+    for (const d of ours) {
+      const earlier = derived.find(
+        (e) =>
+          e.info !== info &&
+          e.d.identity === d.identity &&
+          sessionOf(e.info) === sessionOf(info) &&
+          usesScopeOf(e.info) === usesScopeOf(info),
+      );
+      const at = d.reads[0];
+      if (!earlier || d.cmds.some(allowed) || found.has(at)) continue;
+      found.set(
+        at,
+        commandHit(info, at, rederiveMessage(d, earlier.info, info, tools)),
+      );
+    }
+    derived = derived.filter(
+      (e) => !changes.some((c) => mayAffect(c, e.d, tools)),
+    );
+    derived.push(...ours.map((d) => ({ info, d })));
+  }
+}
+
 const duplicateCommand: OperationRule = {
   kind: 'operation',
   id: 'flow/duplicate-command',
@@ -410,7 +575,7 @@ const duplicateCommand: OperationRule = {
   defaultSeverity: 'warning',
   inValidate: 'warning',
   description:
-    "A command that an earlier step already ran, with the same `expect`, when nothing in between could change what it shows: every command between them only reads, and no step between is done by hand. Usually a copy-paste leftover. Compared after the step's own `${VAR}`s are put in (so `foreach` items differ), option order ignored, per environment and inside each rollback list. A read repeated after a change, a wait or a manual step is not reported. Repeats on purpose go in the `allow` option.",
+    "A command that an earlier step already ran, with the same `expect`, when nothing in between could change what it shows: every command between them only reads, and no step between is done by hand. Usually a copy-paste leftover. Compared after the step's own `${VAR}`s are put in (so `foreach` items differ), option order ignored, per environment and inside each rollback list. A read repeated after a change, a wait or a manual step is not reported. Also a variable derived again (`NAME=$(read)`) in the same session and `uses:` copy, with only reads or `inert` commands (`echo`, `jq`) in between: the message names the step to list in `needs:`. Checks repeated on purpose (an identity check at a phase boundary) go in the `allow` option.",
   options: {
     schema: {
       type: 'array',
@@ -449,8 +614,11 @@ const duplicateCommand: OperationRule = {
       return identity;
     };
     const found = new Map<NormalizedCommand, RuleHit>();
+    const allowed = (cmd: NormalizedCommand) =>
+      allow.some((p) => matchesPattern(p, cmd));
     for (const env of envsOf(ctx)) {
       for (const steps of sequencesIn(ctx, env, true)) {
+        repeatedDerivations(steps, ctx.tools, allowed, found);
         /** What ran since the last possible change, by identity. */
         let seen = new Map<string, StepInfo>();
         for (const info of steps) {
@@ -465,7 +633,7 @@ const duplicateCommand: OperationRule = {
               earlier &&
               earlier !== info &&
               (ctx.tools.isRead(cmd) || ctx.tools.isMutating(cmd)) &&
-              !allow.some((p) => matchesPattern(p, cmd)) &&
+              !allowed(cmd) &&
               !found.has(cmd)
             ) {
               found.set(

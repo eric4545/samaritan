@@ -63,8 +63,11 @@ directory or example ships with this repo today.
   `flow/duplicate-command` (on: a read/change an earlier step already ran
   with the same `expect`, only reads in between, compared after the step's
   own `${VAR}`s, option order ignored, per env and per rollback list; a
-  change, `sleep`, unknown script or command-less step resets; option
-  `allow`), opt-in `flow/read-without-verify` (warning under strict/all: a
+  change, `sleep`, unknown script or command-less step resets; also a
+  `NAME=$(read)` derived again in the same session and `uses:` copy with
+  only reads / `inert` commands (`echo`, `jq`) or a same-tool change of
+  another resource of the same kind between → message names the step to
+  put in `needs:`; option `allow` = checks repeated on purpose), opt-in `flow/read-without-verify` (warning under strict/all: a
   read-only step with no expect/confirm/capture/required evidence; mutating
   steps left to mutate-without-verify, one finding per step),
   `expect/verb-token` (on: an expect looking for another change's status —

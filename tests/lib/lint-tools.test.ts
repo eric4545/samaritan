@@ -86,6 +86,19 @@ describe('tool registry', () => {
     assert.ok(!BUILTIN_TOOLS.showsContent(cmd('grep -l KEY app.env')));
   });
 
+  it('isInert: prints or tests and changes nothing (echo, jq), sleep is not', () => {
+    assert.ok(BUILTIN_TOOLS.isInert(cmd('echo "${ACTIVE:?}"')));
+    assert.ok(BUILTIN_TOOLS.isInert(cmd("printf '%s\\n' web")));
+    assert.ok(BUILTIN_TOOLS.isInert(cmd('jq -r .name')));
+    assert.ok(!BUILTIN_TOOLS.isInert(cmd('sleep 30')));
+    assert.ok(!BUILTIN_TOOLS.isInert(cmd('kubectl get pods')));
+    const team = BUILTIN_TOOLS.with([
+      { id: 'web-ctl', binaries: ['web-ctl'], inert: ['version'] },
+    ]);
+    assert.ok(team.isInert(cmd('web-ctl version', team)));
+    assert.ok(!team.isInert(cmd('web-ctl deploy', team)));
+  });
+
   it('a team profile extends a built-in one: lists add, unset settings keep', () => {
     const tools = BUILTIN_TOOLS.with([
       toolProfile({

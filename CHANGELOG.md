@@ -22,6 +22,17 @@ All notable changes to this project are documented here. This project follows
   resolves a name inside its own copy of the file first, so one file used
   twice keeps its own derivation each time. Rollback entries `needs` entries
   of the same list.
+- **`flow/duplicate-command` points repeated derivations at `needs`.** A
+  step that sets a variable from a read the earlier step already made
+  (`ACTIVE_COLOR=$(kubectl get service web …)`) in the same session, with
+  nothing between them that may change what it reads, is reported. The
+  message names the step to list in `needs:`, or says to remove the copy
+  when the step already needs it. Copies inside two uses of one `uses:`
+  file are not compared. The `allow` option is left for checks repeated on
+  purpose, such as an identity check at a phase boundary.
+- **`inert` in tool profiles.** Verbs that print or test and change nothing
+  (`echo`, `printf`, `true`, `export`, `jq` are built in). A team profile can
+  add its own (`inert: [version]`). `sleep` is not inert.
 
 - **`loop: outside` / `loop: inside` on bans.** A `lint.banned` entry (and a
   `step/restricted` entry) can apply only to commands outside, or inside, a

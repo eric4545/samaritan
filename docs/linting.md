@@ -200,6 +200,8 @@ sub-steps) and, where it matters, once per environment, using `when:`:
   reported.
 - `flow/duplicate-command` (tier 3): a command an earlier step already ran,
   with the same `expect`, when nothing in between could change what it shows.
+  It also reports a variable derived again (`NAME=$(read)`) and names the
+  step to list in `needs:` instead.
   See [Checks from review feedback](#checks-from-review-feedback).
 
 ### Read back what you changed
@@ -346,7 +348,7 @@ them its own CLI with `lint.tools`, never by changing the rule.
 
 | Rule | Reports | Passes |
 | --- | --- | --- |
-| `flow/duplicate-command` | `kubectl get pods -n web` in two steps in a row, same `expect` | the second read after a change (`kubectl scale`), a `sleep`, a step done by hand, or with another `expect`; `foreach` items (each step's `${VAR}`s are put in first) |
+| `flow/duplicate-command` | `kubectl get pods -n web` in two steps in a row, same `expect`; `ACTIVE_COLOR=$(kubectl get service web …)` in two steps of one session with only reads between | the second read after a change (`kubectl scale`), a `sleep`, a step done by hand, or with another `expect`; `foreach` items (each step's `${VAR}`s are put in first); a derivation in another `session:` or another copy of a `uses:` file |
 | `expect/verb-token` | `update-stack`, then `describe-stacks` expecting `CREATE_COMPLETE` | the status the change ends in (`UPDATE_COMPLETE`), another stack, a `not_contains` check, a command with no known status |
 | `cmd/unknown-option` | `aws ec2 describe-instances --filter …` (did you mean `--filters`?) | a valid or global option (`--region`, `--query`, `--no-cli-pager`), `--no-x` for a known `--x`, an operation with no option list |
 | `shell/secret-printed` | `cat /etc/app/credentials.env`, `tail ~/.ssh/id_ed25519`, `grep PASSWORD secrets.yaml` | `sha256sum`, `grep -q`, `ls -l` of the same file, `\| sha256sum`, `> file`, `X=$(cat …)`, `cat ca.pem` |
@@ -355,7 +357,25 @@ them its own CLI with `lint.tools`, never by changing the rule.
 `flow/duplicate-command` compares the parsed command, so option order does
 not matter. Only reads in between keep two commands "the same moment"; any
 other command (a change, a `sleep`, an unknown script) or a step with no
-command resets it. A repeat on purpose goes in the rule's `allow` option:
+command resets it.
+
+**Derivations.** A step that sets a variable from a read
+(`ACTIVE_COLOR=$(kubectl get service web …) && echo "${ACTIVE_COLOR:?}"`) is
+compared with the earlier derivations of the same variable in the same
+`session:`. Commands between them that only print or test (`echo`,
+`printf`, `jq`: the profiles' `inert` verbs) do not count. A change counts
+unless it is by the same tool to another resource of the same kind
+(`kubectl patch service api` between two reads of `service web`): kinds are
+related (a deployment owns pods, `helm` changes services). The fix is one
+derivation step and `needs:` on the steps that use the variable (see
+[`needs`](operation-yaml.md#step-dependencies-needs)): `run` walks that step first when it has not
+run, so the variable is set in the pane. The message names the step to
+list, or says to remove the copy when the step already needs it. Two uses
+of one `uses:` file each keep their own derivation and are not compared.
+
+A repeat on purpose goes in the rule's `allow` option. Since derivations
+move to `needs`, `allow` is for checks repeated on purpose, such as an
+identity check at a phase boundary:
 
 ```yaml
 lint:
@@ -710,6 +730,7 @@ lint:
 | `resource_options` / `resource_operand` | Options (they take a value) or the operand index that name a resource. |
 | `output_options` | Option whose value is the output format (`expect/json-shape`). |
 | `reads` | Verbs that only read state (`flow/read-back`). |
+| `inert` | Verbs that print or test and change nothing (`flow/duplicate-command` looks past them between two derivations). Built in for `echo`, `printf`, `true`, `false`, `:`, `export`, `local`, `declare`, `readonly`, `typeset`, `jq`. |
 | `resources` | How invocations name what they act on, a list where the first entry whose `verb` matches is used: `kind` (fixed), `kind_at` (operand index holding the kind; `kind/name` there gives both), `kind_prefix`, `name_at` (operand index; default right after the kind), `name_rest` (every operand from `name_at`), `name_options` (options whose value is a name; they take a value), `name_options_match` (a regex over option names), `name_matches` (a regex over operands), `name_pattern` (a regex whose group 1 is the name kept), `default_name` (the name meant when an invocation gives none: git `log` → `HEAD`; without it, no name is a listing of the whole kind). |
 | `scope_options` | Lists of option spellings that scope a resource (`[[-n, --namespace], [--context]]`): two commands that give different values act on different resources. |
 | `kind_aliases` | Kind spellings folded to one (`dep: deployment`). |
