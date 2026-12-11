@@ -4,6 +4,8 @@
 # - set production's PACKAGE_URL to a tickets/ zip        → step/restricted [production]
 # - put `latest` in any PACKAGE_URL                       → step/restricted [<that env>]
 # - drop --region from "Send the package to the fleet"    → aws/region-required [staging, production]
+# - type the shared zip URL in place of ${PACKAGE_URL}    → env/foreign-reference [dev]
+#                                                           (and step/restricted [dev])
 name: Deploy Web Server Package
 version: 1.0.0
 description: Send the web-server package to the fleet and check the new version

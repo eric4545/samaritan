@@ -778,6 +778,30 @@ environment's config, and only the steps that run there, without tags (like
 error (exit `2`). `--print-config <file> --env <name>` prints that
 environment's config alone.
 
+#### Values from another environment (`env/foreign-reference`)
+
+A step that runs in several environments but has one environment's value
+typed into it runs that value everywhere: a production URL pasted into a
+step that also runs in `dev`. `env/foreign-reference` (on, warning; `lint`
+only, not `validate`) needs no configuration. It collects each environment's
+variable values (chains resolved, so `tickets/${TICKET}/` counts as
+`tickets/OPS-0000/`) and reports a step whose command, or whose own
+`variables`, contains, typed literally, a value that only other environments
+declare. The finding names the environments the value is foreign to:
+
+```
+  47:9  warning  env/foreign-reference  [dev] step "Send the package to the fleet" (line 3): `s3://example-bucket/releases/shared/web-server-1.4.0.zip` is ${PACKAGE_URL} of staging, production only, typed literally; write ${PACKAGE_URL} so each environment gets its own value
+```
+
+Only what the author typed is searched: a value that arrives through
+`${VAR}` is never reported. Not reported either: values from
+`common_variables` (every environment's), values shorter than 8 characters
+(`true`, `web`), a value inside a longer word (production's `example.com`
+in `api.example.com`), and a step that runs only where the value belongs
+(`when:`, `variants.<env>`). Options: `ignore_values` (values never
+reported) and `min_value_length`. Environment *names* typed into a command
+are the opt-in `style/hardcoded-env`.
+
 ### Teaching lint about a tool (`tools`)
 
 Everything lint knows about a program is a **tool profile**: how its options

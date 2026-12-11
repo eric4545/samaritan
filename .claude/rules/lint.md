@@ -41,6 +41,12 @@ collapse on rule + severity + message + location; the tag is omitted when
 the union is every checked env. A rule that checks `info.resolved()` sets
 `hit.env`.
 
+`env/foreign-reference` (`env-lint.ts`) searches the RAW command with
+`${…}` blanked out (`literalText`), not `info.resolved()`: a leaked value
+must be typed, and a resolved text contains the env's own values, which can
+hold another env's value (false positive). It uses `resolved()` only for the
+envs a step's command runs in (variants replace the base).
+
 ## Rules never name a tool's verbs or options
 
 Ask `ctx.tools` (a `ToolRegistry`: built-in profiles + the team's

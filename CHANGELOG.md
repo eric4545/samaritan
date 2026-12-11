@@ -7,6 +7,13 @@ All notable changes to this project are documented here. This project follows
 
 ### Added
 
+- **`env/foreign-reference` (on, warning, `lint` only).** Reports a step
+  whose command (or own `variables`) has a value typed in that only other
+  environments declare, such as production's package URL in a step that
+  also runs in `dev`, and names the environments it is wrong in. A value
+  that arrives through `${VAR}`, a `common_variables` value, one shorter than
+  8 characters or one inside a longer word is never reported. Options:
+  `ignore_values`, `min_value_length`.
 - **`lint --env <name>` and `lint --print-config <file>`.** `--env` lints
   one environment: its config (`lint.overrides`) and only the steps that run
   there. `--print-config` prints the lint config that applies to an

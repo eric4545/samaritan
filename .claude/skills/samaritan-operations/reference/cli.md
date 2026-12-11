@@ -150,6 +150,12 @@ directory or example ships with this repo today.
   lines; with env overrides a `when:`-limited step is tagged too; an
   operation without environments gets only the non-env overrides). Unknown
   keys / rule ids / presets, extends cycles → exit 2.
+- `env/foreign-reference` (on, warning, lint only): a command (or the
+  step's own `variables`) with a value typed literally that only OTHER
+  environments declare (env vars, chains resolved; not `common_variables`,
+  not < 8 chars / `min_value_length`, not inside a longer word, not via
+  `${VAR}`), in an environment the step runs in; tagged with those
+  environments; option `ignore_values`. Env NAMES are `style/hardcoded-env`.
 - `lint <file> --env <name>` (`-e`): one environment — its config and the
   steps that run there, no tags; an undeclared name is fatal (exit 2).
   `lint --print-config <file> [--env <name>] [--format json]`: the config
