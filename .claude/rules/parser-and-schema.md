@@ -21,7 +21,10 @@ add it to `StepContent` so both types benefit automatically.
 `variables`, `capture`, `retry`, `rollback`, `section_heading`, `timeline`,
 `ticket`, `manual_override`, `manual_instructions`, `estimated_duration`, `env`,
 `usesGroup` (parser-set: groups steps expanded from one `uses:` block for
-block-aware phase grouping).
+block-aware phase grouping), `usesScope` (parser-set by `stampUsesScope` in
+BOTH `uses:` branches, steps and rollback: one id per enclosing expansion,
+outermost first; `buildStepDepGraph` resolves a `needs` ref inside the
+innermost expansion that holds a match, then outwards, then globally).
 
 ## YAML short forms — expanded BEFORE parsing, never after
 

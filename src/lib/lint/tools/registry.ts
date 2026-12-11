@@ -88,6 +88,7 @@ function mergeProfiles(a: ToolProfile, b: ToolProfile): ToolProfile {
     resourceOperands: b.resourceOperands ?? a.resourceOperands,
     reads: [...(a.reads ?? []), ...(b.reads ?? [])],
     readBackExempt: [...(a.readBackExempt ?? []), ...(b.readBackExempt ?? [])],
+    inert: [...(a.inert ?? []), ...(b.inert ?? [])],
     // First match wins: the later profile's (a team's) entries come first.
     resources: [...(b.resources ?? []), ...(a.resources ?? [])],
     scopeOptions: [...(a.scopeOptions ?? []), ...(b.scopeOptions ?? [])],
@@ -180,6 +181,11 @@ export class ToolRegistry {
   /** An invocation that only reads state (`kubectl get`, `aws … describe-*`). */
   isRead(cmd: NormalizedCommand): boolean {
     return anyVerbMatches(this.profile(cmd.executable)?.reads, cmd);
+  }
+
+  /** Prints or tests and changes nothing (`echo`, `printf`, `true`). */
+  isInert(cmd: NormalizedCommand): boolean {
+    return anyVerbMatches(this.profile(cmd.executable)?.inert, cmd);
   }
 
   /** A state change whose result a later read should show (`flow/read-back`). */

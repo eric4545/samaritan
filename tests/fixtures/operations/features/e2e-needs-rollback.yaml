@@ -1,0 +1,24 @@
+name: E2E Needs Rollback
+version: 1.0.0
+description: >-
+  A rollback list whose second entry needs the first: the derivation entry
+  sets a shell variable in the pane, the undo entry uses it.
+
+environments:
+  - name: staging
+    description: Staging
+
+steps:
+  - name: Deploy service
+    type: manual
+    instruction: Deploy the new version.
+    rollback:
+      - name: Derive service name
+        command: SERVICE_NAME=web-blue && echo "derived ${SERVICE_NAME:?}"
+        expect:
+          contains: derived web-blue
+      - name: Undo the deploy
+        needs: [Derive service name]
+        command: echo "undoing ${SERVICE_NAME:?}"
+        expect:
+          contains: undoing web-blue

@@ -180,11 +180,22 @@ steps:
 
 `needs: [<id-or-name>, …]` references earlier steps by `id` or `name` (a
 foreach step is matched by its original authored name → all expanded instances).
-Top-level steps only in v1 (sub-step `needs` is ignored with a warning).
-`validate`: unknown ref → warning (error under `--strict`); cycle / self-ref /
-forward-ref (needing a LATER step) → error. Drives run-loop forward-gating,
-dependents-aware `[r]` rollback, and reverse-topological global-rollback order.
-Example: `examples/deployment-with-needs.yaml`.
+Forward flow: top-level steps only (sub-step `needs` is ignored with a warning).
+A step from a `uses:` file resolves inside its own copy of the file first, then
+in the importing operation. Rollback entries `needs` entries of the SAME list
+(a step's `rollback:`, `rollback.steps:`, an entry's `sub_steps:`), never a
+forward step: import a shared derivation into the rollback with `uses:`.
+`validate` errors: unknown ref, self-ref, forward-ref (a LATER step), cycle,
+a dependency `when:` leaves out of an env the dependent runs in
+(`[staging] Step 2 …`), a rollback entry needing a forward step; ambiguous ref
+→ warning (lint: `deps/*`). Run: an unmet need is walked first (asked once:
+`Enter=run … first, then come back`, `y` starts without it), then the run comes
+back; a completed need is never re-run (run-once, safe for recorded values).
+This replaces copy-pasted derivations: one step sets `ACTIVE_COLOR=$(…)`,
+every step using `${ACTIVE_COLOR:?}` `needs` it. Also drives `[r]` nearest
+upstream rollback and reverse-topological global-rollback order.
+Examples: `examples/needs-prerequisite.yaml`,
+`examples/deployment-with-needs.yaml`.
 
 ## command vs script
 

@@ -642,3 +642,65 @@ describe('foldEvents — a rollback walked as steps', () => {
     assert.strictEqual(entries[3].approval?.approved, false);
   });
 });
+
+describe('foldEvents: notes from the needs gate', () => {
+  it('folds needs_prerequisite / needs_satisfied / needs_override as step notes', () => {
+    const { steps } = foldEvents([
+      ev({ type: 'step_start', step: 0, name: 'derive' }),
+      ev({
+        type: 'user_input',
+        step: 0,
+        action: 'needs_prerequisite',
+        notes: '⛓ Run first: Step 3: update needs it',
+      }),
+      ev({ type: 'step_complete', step: 0 }),
+      ev({ type: 'step_start', step: 2, name: 'update' }),
+      ev({
+        type: 'user_input',
+        step: 2,
+        action: 'needs_satisfied',
+        notes: '⛓ Its needs ran first: Step 1: derive',
+      }),
+      ev({ type: 'step_start', step: 3, name: 'verify' }),
+      ev({
+        type: 'user_input',
+        step: 3,
+        action: 'needs_override',
+        notes: '⚠️ Started without its needs: Step 1: derive (skipped)',
+      }),
+    ]);
+    assert.deepStrictEqual(
+      steps.map((s) => s.notes),
+      [
+        ['⛓ Run first: Step 3: update needs it'],
+        ['⛓ Its needs ran first: Step 1: derive'],
+        ['⚠️ Started without its needs: Step 1: derive (skipped)'],
+      ],
+    );
+  });
+
+  it('folds them onto a rollback entry too', () => {
+    const { rollbacks } = foldEvents([
+      ev({ type: 'rollback_start', step: 1, context: 'rollback' }),
+      ev({
+        type: 'step_start',
+        step: 1,
+        index: 1,
+        label: '2',
+        name: 'undo',
+        context: 'rollback',
+      }),
+      ev({
+        type: 'user_input',
+        step: 1,
+        index: 1,
+        action: 'needs_satisfied',
+        notes: '⛓ Its needs ran first: Rollback 1: derive',
+        context: 'rollback',
+      }),
+    ]);
+    assert.deepStrictEqual(rollbacks[0].commands.at(-1)?.notes, [
+      '⛓ Its needs ran first: Rollback 1: derive',
+    ]);
+  });
+});

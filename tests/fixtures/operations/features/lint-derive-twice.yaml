@@ -1,0 +1,33 @@
+name: Lint Derive Twice
+version: 1.0.0
+description: >-
+  A derivation copied into a later step (reported), and one uses: file used
+  twice (each copy keeps its own derivation: not reported).
+
+environments:
+  - name: staging
+    description: Staging
+
+steps:
+  - name: Before the switch
+    uses: ./lint-derive-twice/derive-service.yaml
+  - name: After the switch
+    uses: ./lint-derive-twice/derive-service.yaml
+  - name: Find the active color
+    id: find-color
+    type: manual
+    command: >-
+      ACTIVE_COLOR=$(kubectl get service web -n web -o jsonpath='{.spec.selector.color}') && echo "${ACTIVE_COLOR:?}"
+    expect:
+      matches: '^(blue|green)$'
+  - name: Show the pods
+    type: manual
+    command: kubectl get pods -n web
+    expect:
+      contains: Running
+  - name: Use the active color
+    type: manual
+    command: >-
+      ACTIVE_COLOR=$(kubectl get service web -n web -o jsonpath='{.spec.selector.color}') && echo "${ACTIVE_COLOR:?}"
+    expect:
+      matches: '^(blue|green)$'

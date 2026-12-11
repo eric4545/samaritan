@@ -21,7 +21,7 @@ import {
   isShellcheckAvailable,
   lintOperationCommands,
 } from '../shell-lint';
-import { validateStepDeps } from '../step-deps';
+import { operationNeedsIssues } from '../step-deps';
 import {
   capturedVariableNames,
   duplicateStepIds,
@@ -98,11 +98,11 @@ const depsRule = (
     severity,
     what,
     (ctx) =>
-      validateStepDeps(ctx.operation.steps)
+      operationNeedsIssues(ctx.operation)
         .filter((i) => i.kind === kind)
         .map((i) => ({
           message: i.message,
-          step: ctx.operation.steps[i.stepIndex],
+          step: i.step ?? ctx.operation.steps[i.stepIndex],
           field: 'needs',
         })),
     extra,
@@ -295,9 +295,19 @@ export const EXISTING_RULES: OperationRule[] = [
   depsRule('cycle', 1, 'error', 'Steps whose `needs` form a cycle.'),
   depsRule('self-ref', 1, 'error', 'A step that `needs` itself.'),
   depsRule('forward-ref', 1, 'error', 'A step that `needs` a later step.'),
-  depsRule('unknown-ref', 2, 'warning', 'A `needs` entry that names no step.', {
-    strictSeverity: 'error',
-  }),
+  depsRule('unknown-ref', 1, 'error', 'A `needs` entry that names no step.'),
+  depsRule(
+    'env-excluded',
+    1,
+    'error',
+    'A `needs` entry whose step `when:` leaves out of an environment the dependent step runs in.',
+  ),
+  depsRule(
+    'rollback-forward-ref',
+    1,
+    'error',
+    'A rollback entry that `needs` a step of the forward flow (a rollback list is its own scope).',
+  ),
   depsRule(
     'ambiguous-ref',
     2,

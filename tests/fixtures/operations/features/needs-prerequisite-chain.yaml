@@ -1,0 +1,23 @@
+name: Needs prerequisite chain
+version: 1.0.0
+description: Prerequisites run in listed order, their own needs first
+
+environments:
+  - name: staging
+    description: Staging
+
+steps:
+  - name: read-version
+    type: manual
+    command: VERSION=v1 && echo "${VERSION:?}"
+  - name: read-region
+    type: manual
+    command: REGION=us-east-1 && echo "${REGION:?}"
+  - name: compute-target
+    type: manual
+    needs: [read-version]
+    command: TARGET="web-${VERSION:?}" && echo "${TARGET:?}"
+  - name: apply
+    type: manual
+    needs: [compute-target, read-region]
+    command: echo apply "${TARGET:?}" "${REGION:?}"

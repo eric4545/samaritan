@@ -188,7 +188,7 @@ describe('samaritan lint: config, format, rules', () => {
 });
 
 describe('samaritan lint --strict and locations', () => {
-  it('--strict turns a needs on an unknown step into an error', () => {
+  it('--strict turns a backtracking-prone expect regex into an error', () => {
     const dir = mkdtempSync(join(tmpdir(), 'samaritan-lint-cli-'));
     const file = join(dir, 'op.yaml');
     writeFileSync(
@@ -202,14 +202,15 @@ environments:
 steps:
   - name: Step
     type: manual
-    instruction: check
-    needs: [nope]
+    command: echo aaa
+    expect:
+      matches: '(a+)+$'
 `,
     );
     assert.strictEqual(runCli(['lint', file]).status, 0);
     const r = runCli(['lint', file, '--strict']);
     assert.strictEqual(r.status, 1);
-    assert.match(r.stdout, /error +deps\/unknown-ref/);
+    assert.match(r.stdout, /error +expect\/redos-prone/);
   });
 
   it('prints line:col and the uses: file for findings there', () => {
@@ -246,5 +247,35 @@ describe('validate: command rules are warnings only', () => {
     assert.strictEqual(r.status, 0);
     assert.match(r.stdout, /lint config ignored/);
     assert.match(r.stdout, /lint \[shell\/exit-verbs\]/);
+  });
+});
+
+describe('lint / validate: a derivation copied into a later step', () => {
+  const OP = 'tests/fixtures/operations/features/lint-derive-twice.yaml';
+
+  it('lint names the step to put in needs:, and leaves the two uses: copies alone', () => {
+    const r = runCli(['lint', '--format', 'json', OP]);
+    assert.strictEqual(r.status, 0, r.stderr);
+    const findings = (
+      JSON.parse(r.stdout) as {
+        files: { findings: { ruleId: string; message: string }[] }[];
+      }
+    ).files[0].findings.filter((f) => f.ruleId === 'flow/duplicate-command');
+    // One finding: the parsed `uses:` copies are separate scopes.
+    assert.strictEqual(findings.length, 1, JSON.stringify(findings));
+    assert.match(
+      findings[0].message,
+      /step "Use the active color": `ACTIVE_COLOR=\$\(kubectl get …\)` derives `ACTIVE_COLOR` again, as step "Find the active color" did/,
+    );
+    assert.match(findings[0].message, /`needs: \[find-color\]`/);
+  });
+
+  it('validate prints it as a warning and still passes', () => {
+    const r = runCli(['validate', OP]);
+    assert.strictEqual(r.status, 0, r.stdout + r.stderr);
+    assert.match(
+      r.stdout,
+      /lint \[flow\/duplicate-command\] \(\d+:\d+\): step "Use the active color"/,
+    );
   });
 });

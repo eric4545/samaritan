@@ -7,6 +7,33 @@ All notable changes to this project are documented here. This project follows
 
 ### Added
 
+- **`needs` runs a missing prerequisite first, then comes back.** A step
+  whose `needs` have not completed in this run (skipped by `[j]`,
+  `--from-step` or `s`) asks once: Enter walks each prerequisite as a normal
+  step in the same pane (listed order, its own needs first), then returns to
+  the step that needs it; `y` starts without it. A prerequisite that already
+  completed is never walked again, so a value it recorded stays the one it
+  recorded. One derivation step (`ACTIVE_COLOR=$(…)`) can now serve every
+  step that uses the variable, instead of a copy in each. The report notes it
+  on both steps. A run stopped during the detour resumes on the prerequisite
+  and still comes back (also for `[b]` → re-run only). Works on rollback
+  entries within their own list. Example: `examples/needs-prerequisite.yaml`.
+- **`needs` in `uses:` files and rollback lists.** A step from a `uses:` file
+  resolves a name inside its own copy of the file first, so one file used
+  twice keeps its own derivation each time. Rollback entries `needs` entries
+  of the same list.
+- **`flow/duplicate-command` points repeated derivations at `needs`.** A
+  step that sets a variable from a read the earlier step already made
+  (`ACTIVE_COLOR=$(kubectl get service web …)`) in the same session, with
+  nothing between them that may change what it reads, is reported. The
+  message names the step to list in `needs:`, or says to remove the copy
+  when the step already needs it. Copies inside two uses of one `uses:`
+  file are not compared. The `allow` option is left for checks repeated on
+  purpose, such as an identity check at a phase boundary.
+- **`inert` in tool profiles.** Verbs that print or test and change nothing
+  (`echo`, `printf`, `true`, `export`, `jq` are built in). A team profile can
+  add its own (`inert: [version]`). `sleep` is not inert.
+
 - **`loop: outside` / `loop: inside` on bans.** A `lint.banned` entry (and a
   `step/restricted` entry) can apply only to commands outside, or inside, a
   `while` / `until` / `for` loop. `pattern: 'sleep *'` with `loop: outside`
@@ -270,6 +297,13 @@ All notable changes to this project are documented here. This project follows
 
 ### Changed
 
+- **`validate` errors on every `needs` that can never be met**: a name that
+  matches no step (was a warning), a dependency `when:` leaves out of an
+  environment the dependent step runs in (reported per environment), and a
+  rollback entry that needs a forward step (the rollback may run before the
+  forward flow got there; import the shared step with `uses:`). New lint rules
+  `deps/env-excluded` and `deps/rollback-forward-ref`; `deps/unknown-ref` is
+  an error by default.
 - **`flow/read-back` checks rollback entries.** A rollback entry that changes
   a named resource (`kubectl rollout undo deployment/web-server`, `kubectl
   scale … --replicas=3`, `helm rollback`) must be read back in that entry or

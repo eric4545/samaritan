@@ -802,6 +802,16 @@ async function expandUsesEntry<T>(
 }
 
 /**
+ * Mark the steps one `uses:` expansion produced with a fresh scope id, in
+ * front of the ids of any inner expansions (recursion expands inner blocks
+ * first), so a `needs` inside the fragment resolves there first.
+ */
+function stampUsesScope(steps: Array<Step | RollbackStep>): void {
+  const id = randomUUID();
+  for (const step of steps) step.usesScope = [id, ...(step.usesScope ?? [])];
+}
+
+/**
  * Resolve step references (use: step-name) to actual step definitions
  */
 async function resolveStepReferences(
@@ -862,6 +872,7 @@ async function resolveStepReferences(
         id: randomUUID(),
         name: typeof stepData.name === 'string' ? stepData.name : undefined,
       };
+      stampUsesScope(expandedSteps);
       for (const templateStep of expandedSteps) {
         if (!templateStep.phase) {
           templateStep.phase = 'flight';
@@ -1053,6 +1064,7 @@ async function resolveRollbackReferences(
         (substitutedSteps, ctx, path) =>
           resolveRollbackReferences(substitutedSteps, ctx, contextVars, path),
       );
+      stampUsesScope(imported);
       resolved.push(...imported);
     } else {
       const normalized = normalizeRollbackStep(entry);
