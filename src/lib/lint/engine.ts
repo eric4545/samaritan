@@ -37,6 +37,11 @@ export interface LintFinding {
   tier: Tier;
   message: string;
   location: LintLocation | null;
+  /**
+   * The environments the finding applies to, in the operation's order.
+   * Absent when it applies to every environment (or none are declared).
+   */
+  environments?: string[];
 }
 
 export interface LintOptions {
@@ -124,9 +129,16 @@ function attachResolution(
       ]) {
         Object.assign(stepVariables, (s as Step).variables ?? {});
       }
+      // A base step's command does not run where a variant replaces it.
+      const variants = (info.step as Step).variants;
       const envs =
         envNames.length > 0
-          ? envNames.filter((env) => runsIn(info, env))
+          ? envNames.filter(
+              (env) =>
+                runsIn(info, env) &&
+                (info.onlyEnv !== undefined ||
+                  variants?.[env]?.command === undefined),
+            )
           : [undefined];
       cache = envs.map((env) => {
         const envVariables = {
@@ -380,8 +392,9 @@ export function lintOperation(
     return undefined;
   };
 
-  const findings: (LintFinding & { order: number })[] = [];
-  const seen = new Set<string>();
+  const findings: (LintFinding & { order: number; key?: string })[] = [];
+  /** Per finding key: the environments seen so far (`all`: every one). */
+  const seen = new Map<string, { envs: Set<string> | 'all' }>();
   hits.forEach(({ rule, hit }, order) => {
     const where = locate(hit);
     if (
@@ -391,9 +404,19 @@ export function lintOperation(
       return;
     }
     const key = `${rule.id}\u0000${hit.message}\u0000${where?.file}:${where?.line}`;
-    if (seen.has(key)) return;
-    seen.add(key);
+    const known = seen.get(key);
+    if (known) {
+      if (known.envs !== 'all') {
+        if (hit.env === undefined) known.envs = 'all';
+        else known.envs.add(hit.env);
+      }
+      return;
+    }
+    seen.set(key, {
+      envs: hit.env === undefined ? 'all' : new Set([hit.env]),
+    });
     findings.push({
+      key,
       ruleId: rule.id,
       severity: ruleSetting(rule, options.config) as Severity,
       tier: rule.tier,
@@ -442,6 +465,14 @@ export function lintOperation(
     }
   }
 
+  // Tag what applies to only some environments.
+  for (const finding of findings) {
+    const envs = finding.key ? seen.get(finding.key)?.envs : undefined;
+    if (!envs || envs === 'all') continue;
+    const named = environments.filter((e) => envs.has(e));
+    if (named.length < environments.length) finding.environments = named;
+  }
+
   findings.sort((a, b) => {
     const fa = a.location?.file ?? '￿';
     const fb = b.location?.file ?? '￿';
@@ -455,7 +486,7 @@ export function lintOperation(
       a.order - b.order
     );
   });
-  return findings.map(({ order: _order, ...f }) => f);
+  return findings.map(({ order: _order, key: _key, ...f }) => f);
 }
 
 export function countBySeverity(findings: LintFinding[]): {

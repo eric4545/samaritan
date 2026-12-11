@@ -468,7 +468,9 @@ constant) and SC1091. `script:` files are checked as they are.
 ## What `validate` shows
 
 `validate` runs every enabled rule that it did not already have, and prints
-the findings as warnings, prefixed `lint [<rule id>] (line:col):`. They never
+the findings as warnings, prefixed `lint [<rule id>] (line:col):` (with
+`[<environments>]` after the rule id when a finding holds in only some
+environments). They never
 fail `validate` and never change its exit code, even under `--strict`. Rules
 your config turns `off` stay off there too. A broken `lint:` section is
 reported as `lint config ignored: …` and the defaults are used. A rule that crashes is reported as
@@ -602,13 +604,50 @@ lint:
 | --- | --- |
 | `command` | A pattern over the parsed command, matched as in `banned` (whole tokens, `*` any one). |
 | `class` | What the tool profiles say the command does: `read`, `mutating`, `backup`, `deletes-data`, `secret-read`. With `command`, both must hold. |
+| `matches` | A regex tested against the command as it runs in each environment, `${VAR}` filled from that environment (see below). With `command` or `class`, all must hold. |
 | `in` | Only `forward` steps or only `rollback` entries. Default both. |
 | `loop` | Only commands `inside` or `outside` a `while` / `until` / `for` loop (its condition or body). Default both. |
 | `unless` | Step fields that make the command fine: `expect`, `confirm`, `capture`, `evidence` (required evidence), `rollback` (a step-level rollback; a rollback entry counts as one). |
 | `message` | What the finding says after the command. |
 
-An entry needs `command` or `class`. Without entries the rule reports
-nothing.
+An entry needs `command`, `class` or `matches`. Without entries the rule
+reports nothing.
+
+#### Values that come from the environment (`matches:`)
+
+`command` patterns read the command as written, so a value that lives in an
+environment's `variables` (`--parameters url=${PACKAGE_URL}`) is invisible
+to them. `matches` is a regex tested against the command **as it runs in
+each environment**: `${VAR}` is filled the way a run fills it (common
+variables, the environment's, then the step's own `variables`), only for the
+environments the step runs in (`when:`; where a `variants.<env>` replaces the
+command, the variant's command). Run-time values (`${DATE}`, captures) stay
+as written.
+
+The regex sees the command's words joined by one space: the program, its
+operands, then each option and its value (`--image example.com/web:1.4.0`).
+Quoting and line continuations do not matter.
+
+```yaml
+lint:
+  rules:
+    step/restricted:
+      - error
+      - command: 'aws ssm send-command'
+        matches: ':latest(\s|$)'
+        message: deploy a pinned image tag
+```
+
+A finding that holds in only some environments names them, before the
+message; one that holds in every environment has no tag:
+
+```
+  41:7  error    step/restricted  [dev] step "Send the package to the fleet" (line 1): `aws ssm send-command`: deploy a pinned image tag
+```
+
+`--format json` gives them as `"environments": ["dev"]`, and `validate`
+prints `lint [step/restricted] [dev] (41:7): …`. See
+`examples/lint/env-scoped/`.
 
 #### Bans that depend on a loop (`loop:`)
 

@@ -75,8 +75,12 @@ directory or example ships with this repo today.
   did-you-mean; built in for a few stable `aws` reads; no list, no finding),
   `step/restricted` (team rules as options, like ESLint
   `no-restricted-syntax`: entries `{command, class: read|mutating|backup|deletes-data|secret-read,
-  in: forward|rollback, unless: [expect|confirm|capture|evidence|rollback],
-  message}`; no entries, no findings), opt-in `flow/cleanup` and
+  matches: <regex>, in: forward|rollback, unless: [expect|confirm|capture|evidence|rollback],
+  message}`; `matches` is tested per environment on the command with
+  `${VAR}` filled from that environment (words joined by one space:
+  program, operands, then options with values), and the finding is tagged
+  `[env, …]` (text, `validate`) / `"environments"` (json) when it holds in
+  only some environments; no entries, no findings), opt-in `flow/cleanup` and
   `flow/hold-release` (errors under all: profile `pairs` — mktemp→rm,
   `kubectl run` w/o `--rm`→delete, background `port-forward &`→kill, SG
   authorize→revoke, iam access key, amtool silence add→expire;

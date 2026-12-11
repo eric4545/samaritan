@@ -7,6 +7,13 @@ All notable changes to this project are documented here. This project follows
 
 ### Added
 
+- **`matches:` on `step/restricted` entries: lint by the value an
+  environment gives.** A regex tested against the command as it runs in each
+  environment, `${VAR}` filled from that environment's variables, so
+  `--parameters url=${PACKAGE_URL}` is checked against each environment's
+  URL. A finding that holds in only some environments names them
+  (`[dev]` in text and `validate`, `"environments"` in `--format json`).
+  Example: `examples/lint/env-scoped/`.
 - **`loop: outside` / `loop: inside` on bans.** A `lint.banned` entry (and a
   `step/restricted` entry) can apply only to commands outside, or inside, a
   `while` / `until` / `for` loop. `pattern: 'sleep *'` with `loop: outside`

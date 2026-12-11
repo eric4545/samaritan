@@ -135,6 +135,8 @@ describe('lint: per-environment command resolution', () => {
       },
     ]);
     assert.deepStrictEqual(Object.keys(resolvedTexts(op, 'Dev only')), ['dev']);
+    // The base command does not run where the variant replaces it.
+    assert.deepStrictEqual(Object.keys(resolvedTexts(op, 'Varied')), ['dev']);
     assert.deepStrictEqual(resolvedTexts(op, 'Varied [variants.production]'), {
       production: 'deploy --prod s3://example-bucket/releases/shared/app.zip',
     });

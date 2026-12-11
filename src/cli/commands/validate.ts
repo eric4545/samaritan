@@ -582,7 +582,12 @@ export class OperationValidator {
         finding.location && finding.location.file === filePath
           ? ` (${finding.location.line}:${finding.location.column})`
           : '';
-      result.warnings.push(`lint [${finding.ruleId}]${at}: ${finding.message}`);
+      const envs = finding.environments
+        ? ` [${finding.environments.join(', ')}]`
+        : '';
+      result.warnings.push(
+        `lint [${finding.ruleId}]${envs}${at}: ${finding.message}`,
+      );
     }
   }
 

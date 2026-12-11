@@ -1,0 +1,57 @@
+# Clean under ./samaritan.config.yaml. Try breaking it, then run
+#   samaritan lint examples/lint/env-scoped/deploy-package.yaml
+# - set dev's IMAGE_TAG to latest                        → step/restricted [dev]
+name: Deploy Web Server Package
+version: 1.0.0
+description: Send the web-server package to the fleet and check the new version
+author: ops@example.com
+category: deployment
+
+common_variables:
+  APP: web-server
+  REGION: us-east-1
+
+environments:
+  - name: dev
+    description: Developer fleet, tests one ticket's build
+    variables:
+      FLEET: web-server-dev
+      IMAGE_TAG: 1.4.0-ops-0000
+  - name: staging
+    description: Staging fleet, runs the shared release
+    variables:
+      FLEET: web-server-staging
+      IMAGE_TAG: 1.4.0
+  - name: production
+    description: Production fleet, runs the shared release
+    variables:
+      FLEET: web-server-production
+      IMAGE_TAG: 1.4.0
+
+steps:
+  - name: Check the account
+    type: manual
+    command: aws sts get-caller-identity --region ${REGION} --no-cli-pager
+    expect:
+      contains: '123456789012'
+
+  - name: Send the package to the fleet
+    type: manual
+    command: |
+      aws ssm send-command --document-name deploy-app \
+        --targets Key=tag:fleet,Values=${FLEET} \
+        --parameters image=example.com/${APP}:${IMAGE_TAG} \
+        --region ${REGION} --no-cli-pager
+    confirm: The command shows Success for every instance in the console
+    rollback:
+      - command: |
+          aws ssm send-command --document-name rollback-app \
+            --targets Key=tag:fleet,Values=${FLEET} \
+            --region ${REGION} --no-cli-pager
+        confirm: The previous version is back on every instance
+
+  - name: Check the version
+    type: manual
+    command: curl -fsS https://${FLEET}.example.com/version
+    expect:
+      contains: ${IMAGE_TAG}

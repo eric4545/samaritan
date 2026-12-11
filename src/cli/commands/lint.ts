@@ -109,6 +109,11 @@ export function lintExitCode(
   return LINT_EXIT.ok;
 }
 
+/** `[production, staging] ` for a finding about some environments only. */
+export function envTag(finding: Pick<LintFinding, 'environments'>): string {
+  return finding.environments ? `[${finding.environments.join(', ')}] ` : '';
+}
+
 export function formatText(
   results: FileLintResult[],
   maxWarnings?: number,
@@ -124,7 +129,7 @@ export function formatText(
     const whereWidth = Math.max(0, ...where.map((w) => w.length));
     r.findings.forEach((f, k) => {
       out.push(
-        `  ${where[k].padEnd(whereWidth)}  ${f.severity.padEnd(7)}  ${f.ruleId.padEnd(width)}  ${f.message}`,
+        `  ${where[k].padEnd(whereWidth)}  ${f.severity.padEnd(7)}  ${f.ruleId.padEnd(width)}  ${envTag(f)}${f.message}`,
       );
     });
     out.push('');

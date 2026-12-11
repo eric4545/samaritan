@@ -24,6 +24,11 @@ export interface RuleHit {
   commandLine?: number;
   /** YAML path in the operation file, when no step object is at hand. */
   path?: (string | number)[];
+  /**
+   * The one environment the finding is about (a check on `info.resolved()`).
+   * Unset: every environment the step runs in.
+   */
+  env?: string;
 }
 
 /** One step, its command parsed once for every rule. */

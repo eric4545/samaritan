@@ -1,0 +1,19 @@
+# Lint policy that depends on the environment a step runs in.
+#
+#   samaritan lint examples/lint/env-scoped/deploy-package.yaml
+#
+# `matches:` on a step/restricted entry is a regex tested against the command
+# as it runs in EACH environment: `${VAR}` is filled from that environment
+# first. A finding that holds in only some environments names them:
+#
+#   12:5  error  step/restricted  [dev] `aws ssm send-command`: …
+
+lint:
+  rules:
+    step/restricted:
+      - error
+      # The tag comes from each environment's IMAGE_TAG, so the raw command
+      # (`:${IMAGE_TAG}`) never shows it; the resolved one does.
+      - command: 'aws ssm send-command'
+        matches: ':latest(\s|$)'
+        message: deploy a pinned image tag; `latest` changes under you
