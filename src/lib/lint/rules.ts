@@ -1,5 +1,6 @@
 import { COMMAND_RULES, protectedPushTargets } from './command-lint';
 import type { RuleOptionsSpec, RuleSetting } from './config';
+import { ENV_RULES } from './env-lint';
 import { EXISTING_RULES } from './existing-rules';
 import { EXPECT_RULES } from './expect-consistency';
 import { INSTRUCTION_RULES } from './instruction-lint';
@@ -35,6 +36,7 @@ export const RULES: readonly Rule[] = [
   ...EXPECT_RULES,
   ...INSTRUCTION_RULES,
   ...EXISTING_RULES,
+  ...ENV_RULES,
   INVALID_DIRECTIVE_RULE,
 ];
 

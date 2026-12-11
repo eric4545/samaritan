@@ -1,0 +1,49 @@
+# Lint policy that depends on the environment a step runs in, written the
+# ESLint way: `overrides` apply in order on top of the rules above them, to
+# the environments their `environments:` globs select.
+#
+#   samaritan lint examples/lint/env-scoped/deploy-package.yaml
+#   samaritan lint examples/lint/env-scoped/deploy-package.yaml --env dev
+#   samaritan lint --print-config examples/lint/env-scoped/deploy-package.yaml
+#
+# `matches:` on a step/restricted entry is a regex tested against the command
+# as it runs in EACH environment: `${VAR}` is filled from that environment
+# first. A finding that holds in only some environments names them:
+#
+#   45:7  error  step/restricted  [dev] step "Send the package …": …
+
+lint:
+  rules:
+    step/restricted:
+      - error
+      # Applies in every environment. The URL comes from each environment's
+      # PACKAGE_URL, so the raw command (`package=${PACKAGE_URL}`) never
+      # shows it; the resolved one does.
+      - &pinned-build
+        command: 'aws ssm send-command'
+        matches: '/latest/'
+        message: deploy a pinned build; `latest` changes under you
+
+  overrides:
+    # Staging and production run the shared release, never a ticket's build.
+    - environments: [staging, 'prod*']
+      rules:
+        aws/region-required: error         # severity only
+        step/restricted:
+          - error
+          # Options REPLACE the ones above (as in ESLint): repeat the shared
+          # entry, a YAML anchor keeps it to one line.
+          - *pinned-build
+          - command: 'aws ssm send-command'
+            matches: 's3://[^ ]*/tickets/'
+            message: staging and production deploy the shared release zip
+
+    # dev tests the ticket's build, not the shared release.
+    - environments: [dev]
+      rules:
+        step/restricted:
+          - error
+          - *pinned-build
+          - command: 'aws ssm send-command'
+            matches: 's3://[^ ]*/releases/shared/'
+            message: dev deploys the ticket's build (tickets/<ticket>/), not the shared release

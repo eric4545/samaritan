@@ -75,8 +75,12 @@ directory or example ships with this repo today.
   did-you-mean; built in for a few stable `aws` reads; no list, no finding),
   `step/restricted` (team rules as options, like ESLint
   `no-restricted-syntax`: entries `{command, class: read|mutating|backup|deletes-data|secret-read,
-  in: forward|rollback, unless: [expect|confirm|capture|evidence|rollback],
-  message}`; no entries, no findings), opt-in `flow/cleanup` and
+  matches: <regex>, in: forward|rollback, unless: [expect|confirm|capture|evidence|rollback],
+  message}`; `matches` is tested per environment on the command with
+  `${VAR}` filled from that environment (words joined by one space:
+  program, operands, then options with values), and the finding is tagged
+  `[env, …]` (text, `validate`) / `"environments"` (json) when it holds in
+  only some environments; no entries, no findings), opt-in `flow/cleanup` and
   `flow/hold-release` (errors under all: profile `pairs` — mktemp→rm,
   `kubectl run` w/o `--rm`→delete, background `port-forward &`→kill, SG
   authorize→revoke, iam access key, amtool silence add→expire;
@@ -134,8 +138,30 @@ directory or example ships with this repo today.
   `protected_branches`, `identities`, `known_binaries`, `aws_sessions`,
   `aws_create_allowlist`, `vague_phrases` (adds up across `extends`),
   `glossary` (`{term: replacement}`; adds up, a later key replaces the same
-  term; a non-string value is a config error). Unknown keys / rule ids / presets, extends cycles →
-  exit 2.
+  term; a non-string value is a config error), `overrides` (ESLint
+  `.eslintrc` `overrides`: entries `{files, excluded_files, environments,
+  excluded_environments, extends, rules, banned, …}` — `files` globs relative
+  to the declaring config, `environments` globs over the operation's
+  environment names, every selector given must hold; applied in order after
+  the base (an `extends` file's overrides first), later wins, severity-only
+  keeps options, options replace; no `tools`. Lint runs once per distinct
+  per-environment config; a finding in only some environments is tagged
+  `[env, …]` (operation order), the same finding at two severities is two
+  lines; with env overrides a `when:`-limited step is tagged too; an
+  operation without environments gets only the non-env overrides). Unknown
+  keys / rule ids / presets, extends cycles → exit 2.
+- `env/foreign-reference` (on, warning, lint only): a command (or the
+  step's own `variables`) with a value typed literally that only OTHER
+  environments declare (env vars, chains resolved; not `common_variables`,
+  not < 8 chars / `min_value_length`, not inside a longer word, not via
+  `${VAR}`), in an environment the step runs in; tagged with those
+  environments; option `ignore_values`. Env NAMES are `style/hardcoded-env`.
+- `lint <file> --env <name>` (`-e`): one environment — its config and the
+  steps that run there, no tags; an undeclared name is fatal (exit 2).
+  `lint --print-config <file> [--env <name>] [--format json]`: the config
+  that applies (ESLint `--print-config`), one YAML document per group of
+  environments sharing a config, headed `# environments: …` (`all` when
+  nothing splits); lists what the config sets, not rule defaults.
 - Patterns are parsed like commands: same program, every option anywhere
   (combined short flags expand, `--x=v` splits), assignments by name
   (`AWS_PAGER=`), other words as an ordered prefix; `*` = one whole word.

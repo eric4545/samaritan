@@ -1,7 +1,8 @@
 import { readFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import Ajv from 'ajv';
 import yaml from 'js-yaml';
+import { globMatches } from './classify';
 import { patternError } from './command-model';
 import type {
   ActionPair,
@@ -73,8 +74,28 @@ export interface LintConfig {
   glossary: Record<string, string>;
   /** Team tool profiles (`lint.tools`), merged over the built-in ones. */
   tools: ToolProfile[];
+  /**
+   * `lint.overrides`, ESLint-style, in the order they apply (those of
+   * `extends` files first). Not merged in: `configFor` applies the ones that
+   * match an operation file and an environment.
+   */
+  overrides: LintOverride[];
   /** File the config came from; undefined for built-in defaults. */
   source?: string;
+}
+
+/** One `lint.overrides` entry, its `extends` already resolved to layers. */
+export interface LintOverride {
+  files?: string[];
+  excluded_files?: string[];
+  environments?: string[];
+  excluded_environments?: string[];
+  /** The directory `files` globs are relative to: the declaring file's. */
+  baseDir: string;
+  /** What it sets, in order: its `extends`, then its own keys. */
+  layers: LintSection[];
+  /** The file that declares it, for messages. */
+  label: string;
 }
 
 /** What the loader needs from the rule registry (avoids an import cycle). */
@@ -104,6 +125,7 @@ export function defaultLintConfig(): LintConfig {
     vague_phrases: [],
     glossary: {},
     tools: [],
+    overrides: [],
   };
 }
 
@@ -257,62 +279,92 @@ const TOOL = {
 
 const SEVERITIES = ['off', 'warn', 'warning', 'error', 0, 1, 2];
 
+/** What a `lint:` section and an override both may set (not `tools`). */
+const POLICY_PROPERTIES = {
+  extends: STRING_LIST,
+  // `id: severity` or ESLint's `id: [severity, ...options]`; the severity
+  // and the options are checked per rule in `normalizeRules`.
+  rules: {
+    type: 'object',
+    additionalProperties: {
+      oneOf: [{ enum: SEVERITIES }, { type: 'array', minItems: 1 }],
+    },
+  },
+  banned: {
+    type: 'array',
+    items: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['pattern'],
+      properties: {
+        pattern: { type: 'string', minLength: 1 },
+        message: { type: 'string' },
+        loop: LOOP_SELECTOR,
+      },
+    },
+  },
+  required: {
+    type: 'array',
+    items: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['pattern', 'flags'],
+      properties: {
+        pattern: { type: 'string', minLength: 1 },
+        flags: {
+          type: 'array',
+          minItems: 1,
+          items: { type: 'string', pattern: '^-' },
+        },
+        message: { type: 'string' },
+      },
+    },
+  },
+  protected_branches: STRING_LIST,
+  identities: STRING_LIST,
+  known_binaries: STRING_LIST,
+  aws_sessions: STRING_LIST,
+  aws_create_allowlist: STRING_LIST,
+  vague_phrases: PHRASE_LIST,
+  // A key with no word in it would match every line.
+  glossary: {
+    type: 'object',
+    propertyNames: { pattern: '\\S' },
+    additionalProperties: { type: 'string', minLength: 1 },
+  },
+} as const;
+
+const NON_EMPTY_STRING_LIST = { ...STRING_LIST, minItems: 1 } as const;
+
+/**
+ * A `lint.overrides` entry (ESLint `.eslintrc` `overrides`): which operation
+ * files and which environments it applies to, and what it sets. Tools
+ * describe programs, not policy, so they are not set per override.
+ */
+const OVERRIDE = {
+  type: 'object',
+  additionalProperties: false,
+  anyOf: [
+    { required: ['files'] },
+    { required: ['environments'] },
+    { required: ['excluded_environments'] },
+  ],
+  properties: {
+    files: NON_EMPTY_STRING_LIST,
+    excluded_files: NON_EMPTY_STRING_LIST,
+    environments: NON_EMPTY_STRING_LIST,
+    excluded_environments: NON_EMPTY_STRING_LIST,
+    ...POLICY_PROPERTIES,
+  },
+} as const;
+
 const LINT_SCHEMA = {
   type: 'object',
   additionalProperties: false,
   properties: {
-    extends: STRING_LIST,
-    // `id: severity` or ESLint's `id: [severity, ...options]`; the severity
-    // and the options are checked per rule in `normalizeRules`.
-    rules: {
-      type: 'object',
-      additionalProperties: {
-        oneOf: [{ enum: SEVERITIES }, { type: 'array', minItems: 1 }],
-      },
-    },
-    banned: {
-      type: 'array',
-      items: {
-        type: 'object',
-        additionalProperties: false,
-        required: ['pattern'],
-        properties: {
-          pattern: { type: 'string', minLength: 1 },
-          message: { type: 'string' },
-          loop: LOOP_SELECTOR,
-        },
-      },
-    },
-    required: {
-      type: 'array',
-      items: {
-        type: 'object',
-        additionalProperties: false,
-        required: ['pattern', 'flags'],
-        properties: {
-          pattern: { type: 'string', minLength: 1 },
-          flags: {
-            type: 'array',
-            minItems: 1,
-            items: { type: 'string', pattern: '^-' },
-          },
-          message: { type: 'string' },
-        },
-      },
-    },
-    protected_branches: STRING_LIST,
-    identities: STRING_LIST,
-    known_binaries: STRING_LIST,
-    aws_sessions: STRING_LIST,
-    aws_create_allowlist: STRING_LIST,
-    vague_phrases: PHRASE_LIST,
-    // A key with no word in it would match every line.
-    glossary: {
-      type: 'object',
-      propertyNames: { pattern: '\\S' },
-      additionalProperties: { type: 'string', minLength: 1 },
-    },
+    ...POLICY_PROPERTIES,
     tools: { type: 'array', items: TOOL },
+    overrides: { type: 'array', items: OVERRIDE },
   },
 } as const;
 
@@ -385,12 +437,28 @@ interface RawTool {
 }
 
 type LintSection = Partial<
-  Omit<LintConfig, 'source' | 'tools' | 'ruleOptions'>
+  Omit<LintConfig, 'source' | 'tools' | 'ruleOptions' | 'overrides'>
 > & {
   extends?: string[];
   tools?: RawTool[];
   ruleOptions?: Record<string, unknown[]>;
+  overrides?: RawOverride[];
 };
+
+/** A `lint.overrides` entry as written. */
+type RawOverride = Omit<LintSection, 'tools' | 'overrides'> & {
+  files?: string[];
+  excluded_files?: string[];
+  environments?: string[];
+  excluded_environments?: string[];
+};
+
+const SELECTOR_KEYS = [
+  'files',
+  'excluded_files',
+  'environments',
+  'excluded_environments',
+] as const;
 
 const SEVERITY_OF: Record<string, RuleSetting> = {
   off: 'off',
@@ -679,7 +747,28 @@ function checkSection(
     ]);
     throw new LintConfigError(`${label}: ${problems.join('; ')}`);
   }
-  const raw = section as Omit<LintSection, 'rules'> & {
+  const checked = checkPolicy(section as LintSection, label, registry);
+  if (!checked.overrides) return checked;
+  return {
+    ...checked,
+    overrides: checked.overrides.map(
+      (o, k) =>
+        checkPolicy(
+          o as LintSection,
+          `${label}: lint.overrides.${k}`,
+          registry,
+        ) as RawOverride,
+    ),
+  };
+}
+
+/** Rule ids, rule options and patterns of a section or an override. */
+function checkPolicy<T extends LintSection>(
+  section: T,
+  label: string,
+  registry: LintRegistry,
+): T {
+  const raw = section as Omit<T, 'rules'> & {
     rules?: Record<string, RawRuleEntry>;
   };
   for (const id of Object.keys(raw.rules ?? {})) {
@@ -691,8 +780,8 @@ function checkSection(
     [...(raw.banned ?? []), ...(raw.required ?? [])].map((e) => e.pattern),
   );
   if (badPattern) throw new LintConfigError(`${label}: ${badPattern}`);
-  if (raw.rules === undefined) return raw as LintSection;
-  return { ...raw, ...normalizeRules(raw.rules, label, registry) };
+  if (raw.rules === undefined) return raw as unknown as T;
+  return { ...raw, ...normalizeRules(raw.rules, label, registry) } as T;
 }
 
 /** A glossary key as matched: case and runs of whitespace do not count. */
@@ -740,20 +829,22 @@ function merge(
 }
 
 /**
- * Resolve a `lint:` section and its `extends:` chain. Each preset applies
- * first, in order; the section's own keys apply last. A preset is a built-in
- * name (`samaritan:recommended|strict|all`) or a path, relative to the file
- * naming it, to a YAML file holding a `lint:` section (or the section itself).
+ * A section and its `extends:` chain as layers to merge in order, plus the
+ * overrides they declare. Each preset applies first, in order; the section's
+ * own keys last. A preset is a built-in name (`samaritan:recommended|strict|
+ * all`) or a path, relative to the file naming it, to a YAML file holding a
+ * `lint:` section (or the section itself). Overrides come out in the same
+ * order: an `extends` file's before the section's own.
  */
-function resolveSection(
+function sectionLayers(
   section: LintSection,
   label: string,
   baseDir: string,
   registry: LintRegistry,
   seen: Set<string>,
-  base: LintConfig,
-): LintConfig {
-  let config = base;
+): { layers: LintSection[]; overrides: LintOverride[] } {
+  const layers: LintSection[] = [];
+  const overrides: LintOverride[] = [];
   for (const name of section.extends ?? []) {
     if (name.startsWith('samaritan:')) {
       const preset = registry.presets[name];
@@ -762,7 +853,7 @@ function resolveSection(
           `${label}: lint.extends: unknown preset '${name}' (${Object.keys(registry.presets).join(', ')})`,
         );
       }
-      config = merge(config, { rules: preset });
+      layers.push({ rules: preset });
       continue;
     }
     const file = resolve(baseDir, name);
@@ -783,16 +874,146 @@ function resolveSection(
         ? document.lint
         : document;
     const checked = checkSection(inner ?? {}, file, registry);
-    config = resolveSection(
+    const nested = sectionLayers(
       checked,
       file,
       dirname(file),
       registry,
       new Set([...seen, file]),
-      config,
     );
+    layers.push(...nested.layers);
+    overrides.push(...nested.overrides);
   }
-  return merge(config, { ...section, extends: undefined }, label);
+  layers.push({ ...section, extends: undefined, overrides: undefined });
+  (section.overrides ?? []).forEach((raw, k) => {
+    const where = `${label}: lint.overrides.${k}`;
+    const own: LintSection = { ...raw, extends: undefined };
+    for (const key of SELECTOR_KEYS) delete (own as RawOverride)[key];
+    const nested = sectionLayers(
+      { extends: raw.extends },
+      where,
+      baseDir,
+      registry,
+      seen,
+    );
+    if (nested.overrides.length > 0) {
+      throw new LintConfigError(
+        `${where}: lint.extends: a file an override extends cannot have overrides of its own`,
+      );
+    }
+    if (nested.layers.some((l) => l.tools !== undefined)) {
+      throw new LintConfigError(
+        `${where}: lint.extends: a file an override extends cannot set tools (tools apply to every file and environment)`,
+      );
+    }
+    overrides.push({
+      ...Object.fromEntries(
+        SELECTOR_KEYS.filter((key) => raw[key] !== undefined).map((key) => [
+          key,
+          raw[key],
+        ]),
+      ),
+      baseDir,
+      // The `{ extends }` shell layer sets nothing: drop it.
+      layers: [...nested.layers.slice(0, -1), own],
+      label: where,
+    });
+  });
+  return { layers, overrides };
+}
+
+/** Merge a section, its `extends` and its overrides (kept as data) over `base`. */
+function resolveSection(
+  section: LintSection,
+  label: string,
+  baseDir: string,
+  registry: LintRegistry,
+  seen: Set<string>,
+  base: LintConfig,
+): LintConfig {
+  const { layers, overrides } = sectionLayers(
+    section,
+    label,
+    baseDir,
+    registry,
+    seen,
+  );
+  const merged = layers.reduce(
+    (config, layer) => merge(config, layer, label),
+    base,
+  );
+  return { ...merged, overrides: [...base.overrides, ...overrides] };
+}
+
+/** Does `override` apply to `operationFile` in `env`? Every key given must hold. */
+export function overrideApplies(
+  override: LintOverride,
+  operationFile: string,
+  env: string | undefined,
+): boolean {
+  if (override.files || override.excluded_files) {
+    const rel = relative(override.baseDir, resolve(operationFile));
+    // ESLint: `files` globs are relative to the config; outside it, no match.
+    const inside = rel !== '' && !rel.startsWith('..') && !isAbsolute(rel);
+    const path = rel.split('\\').join('/');
+    if (
+      override.files &&
+      !(inside && override.files.some((g) => globMatches(g, path)))
+    ) {
+      return false;
+    }
+    if (
+      override.excluded_files &&
+      inside &&
+      override.excluded_files.some((g) => globMatches(g, path))
+    ) {
+      return false;
+    }
+  }
+  if (override.environments || override.excluded_environments) {
+    // An operation without environments has nothing to select.
+    if (env === undefined) return false;
+    if (
+      override.environments &&
+      !override.environments.some((g) => globMatches(g, env))
+    ) {
+      return false;
+    }
+    if (override.excluded_environments?.some((g) => globMatches(g, env))) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/** Does any override select by environment? */
+export function hasEnvironmentOverrides(config: LintConfig): boolean {
+  return config.overrides.some(
+    (o) =>
+      o.environments !== undefined || o.excluded_environments !== undefined,
+  );
+}
+
+/**
+ * The config for one operation file in one environment (`env` undefined:
+ * no environment, so overrides that select by environment do not apply):
+ * the base config, then each override that applies, in order, merged the
+ * ESLint way (later wins; a severity-only entry keeps earlier options, an
+ * entry with options replaces them).
+ */
+export function configFor(
+  config: LintConfig,
+  operationFile: string,
+  env?: string,
+): LintConfig {
+  let out = config;
+  for (const override of config.overrides) {
+    if (!overrideApplies(override, operationFile, env)) continue;
+    for (const layer of override.layers) {
+      out = merge(out, layer, override.label);
+    }
+  }
+  return out;
 }
 
 /**

@@ -468,7 +468,9 @@ constant) and SC1091. `script:` files are checked as they are.
 ## What `validate` shows
 
 `validate` runs every enabled rule that it did not already have, and prints
-the findings as warnings, prefixed `lint [<rule id>] (line:col):`. They never
+the findings as warnings, prefixed `lint [<rule id>] (line:col):` (with
+`[<environments>]` after the rule id when a finding holds in only some
+environments). They never
 fail `validate` and never change its exit code, even under `--strict`. Rules
 your config turns `off` stay off there too. A broken `lint:` section is
 reported as `lint config ignored: …` and the defaults are used. A rule that crashes is reported as
@@ -532,7 +534,8 @@ or `glossary` key (it would match every line) is a config error (`lint` exits `2
 | `./path/to/preset.yaml` | A local file, relative to the file naming it: a `lint:` section (or the section itself), which may `extends` further. |
 
 `rules` merge (later wins; a later entry that gives only a severity keeps
-the options set before it, an entry with options replaces them), `banned`, `required` and `vague_phrases` add up,
+the options set before it, an entry with options replaces them; the same
+holds for `overrides`, below), `banned`, `required` and `vague_phrases` add up,
 `glossary` adds up with a later key replacing the same term (any case), and the other lists
 (`protected_branches`, `identities`, …) are replaced by the later one. Remote
 presets are not supported.
@@ -602,13 +605,50 @@ lint:
 | --- | --- |
 | `command` | A pattern over the parsed command, matched as in `banned` (whole tokens, `*` any one). |
 | `class` | What the tool profiles say the command does: `read`, `mutating`, `backup`, `deletes-data`, `secret-read`. With `command`, both must hold. |
+| `matches` | A regex tested against the command as it runs in each environment, `${VAR}` filled from that environment (see below). With `command` or `class`, all must hold. |
 | `in` | Only `forward` steps or only `rollback` entries. Default both. |
 | `loop` | Only commands `inside` or `outside` a `while` / `until` / `for` loop (its condition or body). Default both. |
 | `unless` | Step fields that make the command fine: `expect`, `confirm`, `capture`, `evidence` (required evidence), `rollback` (a step-level rollback; a rollback entry counts as one). |
 | `message` | What the finding says after the command. |
 
-An entry needs `command` or `class`. Without entries the rule reports
-nothing.
+An entry needs `command`, `class` or `matches`. Without entries the rule
+reports nothing.
+
+#### Values that come from the environment (`matches:`)
+
+`command` patterns read the command as written, so a value that lives in an
+environment's `variables` (`--parameters url=${PACKAGE_URL}`) is invisible
+to them. `matches` is a regex tested against the command **as it runs in
+each environment**: `${VAR}` is filled the way a run fills it (common
+variables, the environment's, then the step's own `variables`), only for the
+environments the step runs in (`when:`; where a `variants.<env>` replaces the
+command, the variant's command). Run-time values (`${DATE}`, captures) stay
+as written.
+
+The regex sees the command's words joined by one space: the program, its
+operands, then each option and its value (`--image example.com/web:1.4.0`).
+Quoting and line continuations do not matter.
+
+```yaml
+lint:
+  rules:
+    step/restricted:
+      - error
+      - command: 'aws ssm send-command'
+        matches: ':latest(\s|$)'
+        message: deploy a pinned image tag
+```
+
+A finding that holds in only some environments names them, before the
+message; one that holds in every environment has no tag:
+
+```
+  41:7  error    step/restricted  [dev] step "Send the package to the fleet" (line 1): `aws ssm send-command`: deploy a pinned image tag
+```
+
+`--format json` gives them as `"environments": ["dev"]`, and `validate`
+prints `lint [step/restricted] [dev] (41:7): …`. See
+`examples/lint/env-scoped/`.
 
 #### Bans that depend on a loop (`loop:`)
 
@@ -625,6 +665,142 @@ A command is in a loop when it is in the condition or the body of a
 `for` (`for x in $(seq 3)`) and what follows `done` (`done | tee log`) are
 not: they run once. Its severity is the rule's: split entries that need another
 severity into a preset that sets it differently, or use `cmd/banned`.
+
+### Per-environment rules (`overrides`)
+
+One operation runs in several environments, and a team often wants lint to
+say different things in each: a ticket's build is right in `dev` and wrong
+in `production`; deleting a namespace is routine in `dev` and an error in
+`production`. `overrides` does this the way ESLint's `.eslintrc` `overrides`
+does for files, with one more selector, `environments`:
+
+```yaml
+lint:
+  rules:
+    kubectl/delete-ns: off
+    step/restricted:
+      - error
+      - &pinned-build
+        command: 'aws ssm send-command'
+        matches: '/latest/'
+        message: deploy a pinned build
+
+  overrides:
+    - environments: [staging, 'prod*']     # globs over environment names
+      rules:
+        kubectl/delete-ns: error           # severity only
+        step/restricted:
+          - error
+          - *pinned-build                  # options replace: repeat what you keep
+          - command: 'aws ssm send-command'
+            matches: 's3://[^ ]*/tickets/'
+            message: staging and production deploy the shared release zip
+
+    - environments: [dev]
+      rules:
+        step/restricted:
+          - error
+          - *pinned-build
+          - command: 'aws ssm send-command'
+            matches: 's3://[^ ]*/releases/shared/'
+            message: dev deploys the ticket's build, not the shared release
+```
+
+| ESLint `.eslintrc` | SAMARITAN `lint:` | |
+| --- | --- | --- |
+| `overrides: [ … ]` | `overrides: [ … ]` | Same |
+| `files: ['src/**']` | `files: ['ops/web/**']` | Same: operation files, relative to the config file that declares the override; a glob without `/` matches the file name |
+| `excludedFiles` | `excluded_files` | Same, snake_case like the rest of the file |
+| — | `environments: ['prod*', staging]` | New: globs over the operation's environment names (`*`, `?`; case ignored) |
+| — | `excluded_environments` | New, the same way |
+| `rules`, `extends` inside an override | `rules`, `extends`, and the older keys (`banned`, `required`, `protected_branches`, …) | Same |
+| Several overrides match: applied in order, later wins | Same | |
+| A severity-only entry keeps the options set before it | Same | |
+| An entry with options **replaces** them (never adds up) | Same | Repeat the entries you keep; a YAML anchor (`&name` / `*name`) keeps that short |
+
+An override needs `files`, `environments` or `excluded_environments`, and
+every selector it gives must hold. `tools` cannot be set in an override:
+tools describe what a program does, which is the same everywhere. Overrides
+in a file named by `extends` apply before the section's own; a file an
+override itself extends cannot have `tools` or `overrides`. An operation
+that declares no environments gets only the overrides without
+environment selectors.
+
+**What you see.** Lint works out each environment's config and runs once per
+distinct config (two environments with the same config share a run). A
+finding that holds in only some environments names them, in the order the
+operation declares them; one that holds in all of them has no tag. The same
+finding at two severities is two lines:
+
+```
+  12:5  warning  kubectl/delete-ns  [dev] step "Reset the namespace": …
+  12:5  error    kubectl/delete-ns  [staging, production] step "Reset the namespace": …
+```
+
+With per-environment overrides, a step that runs in only some environments
+(`when:`) is tagged with them. Without any, lint runs once over everything
+and its output is what it was before overrides existed. `validate` uses the
+same config, so its lint warnings follow the overrides and carry the tags.
+See `examples/lint/env-scoped/`.
+
+**Checking what applies where.** As with ESLint's `--print-config`,
+`samaritan lint --print-config <file>` prints the config that applies to an
+operation, one YAML document per group of environments that share it:
+
+```
+$ samaritan lint --print-config examples/lint/env-scoped/deploy-package.yaml
+# examples/lint/env-scoped/deploy-package.yaml
+# config: examples/lint/env-scoped/samaritan.config.yaml
+---
+# environments: dev
+lint:
+  rules:
+    step/restricted:
+      - error
+      - …
+---
+# environments: staging, production
+lint:
+  rules:
+    aws/region-required: error
+    step/restricted:
+      - …
+```
+
+It lists what the config sets (rules as `id: severity` or `[severity,
+...options]`, and the other keys that differ from the defaults), not every
+rule's default; `--list-rules` shows those. `--format json` gives the same
+blocks as JSON.
+
+`samaritan lint <file> --env <name>` lints one environment: that
+environment's config, and only the steps that run there, without tags (like
+`generate manual --env`). A name the operation does not declare is a fatal
+error (exit `2`). `--print-config <file> --env <name>` prints that
+environment's config alone.
+
+#### Values from another environment (`env/foreign-reference`)
+
+A step that runs in several environments but has one environment's value
+typed into it runs that value everywhere: a production URL pasted into a
+step that also runs in `dev`. `env/foreign-reference` (on, warning; `lint`
+only, not `validate`) needs no configuration. It collects each environment's
+variable values (chains resolved, so `tickets/${TICKET}/` counts as
+`tickets/OPS-0000/`) and reports a step whose command, or whose own
+`variables`, contains, typed literally, a value that only other environments
+declare. The finding names the environments the value is foreign to:
+
+```
+  47:9  warning  env/foreign-reference  [dev] step "Send the package to the fleet" (line 3): `s3://example-bucket/releases/shared/web-server-1.4.0.zip` is ${PACKAGE_URL} of staging, production only, typed literally; write ${PACKAGE_URL} so each environment gets its own value
+```
+
+Only what the author typed is searched: a value that arrives through
+`${VAR}` is never reported. Not reported either: values from
+`common_variables` (every environment's), values shorter than 8 characters
+(`true`, `web`), a value inside a longer word (production's `example.com`
+in `api.example.com`), and a step that runs only where the value belongs
+(`when:`, `variants.<env>`). Options: `ignore_values` (values never
+reported) and `min_value_length`. Environment *names* typed into a command
+are the opt-in `style/hardcoded-env`.
 
 ### Teaching lint about a tool (`tools`)
 
