@@ -2,6 +2,7 @@ import { dirname, join, relative, resolve } from 'node:path';
 import type { Operation, Step } from '../../models/operation';
 import { getStepSource, setStepSource } from '../../operations/step-source';
 import { BUILTIN_VARIABLE_NAMES } from '../builtin-variables';
+import { substituteVariables } from '../step-resolution';
 import { stepDisplayName } from '../step-walk';
 import { parseCommands } from './command-model';
 import type { LintConfig, RuleSetting } from './config';
@@ -9,13 +10,14 @@ import type {
   AnyStep,
   CommandRuleContext,
   OperationRuleContext,
+  ResolvedCommand,
   Rule,
   RuleHit,
   Severity,
   StepInfo,
   Tier,
 } from './rule-types';
-import { sessionOf } from './rule-types';
+import { runsIn, sessionOf } from './rule-types';
 import { INVALID_DIRECTIVE_RULE, RULE_IDS, RULES } from './rules';
 import { SourceIndex, type SourceLocation, suppresses } from './source-index';
 import { BUILTIN_TOOLS, type ToolRegistry } from './tools/registry';
@@ -92,8 +94,66 @@ function operationVariableNames(operation: Operation): Set<string> {
   return names;
 }
 
+/**
+ * Give each step its per-environment commands (`StepInfo.resolved`): the
+ * variables the run loop would use there (common variables, then the
+ * environment's), then the step chain's own `variables` (a rollback's owner
+ * step, the ancestors, the step), via the run loop's `substituteVariables`.
+ * Lazy: only rules that ask pay for the extra parse.
+ */
+function attachResolution(
+  infos: StepInfo[],
+  operation: Operation,
+  tools: ToolRegistry,
+): void {
+  const envNames = (operation.environments ?? []).map((e) => e.name);
+  const common = operation.common_variables ?? {};
+  for (const info of infos) {
+    let cache: ResolvedCommand[] | undefined;
+    info.resolved = () => {
+      if (cache) return cache;
+      if (!info.text) {
+        cache = [];
+        return cache;
+      }
+      const stepVariables: Record<string, unknown> = {};
+      for (const s of [
+        ...(info.owner ? [info.owner] : []),
+        ...info.ancestors,
+        info.step,
+      ]) {
+        Object.assign(stepVariables, (s as Step).variables ?? {});
+      }
+      const envs =
+        envNames.length > 0
+          ? envNames.filter((env) => runsIn(info, env))
+          : [undefined];
+      cache = envs.map((env) => {
+        const envVariables = {
+          ...common,
+          ...(env === undefined ? {} : (operation.variables?.[env] ?? {})),
+        };
+        const text = substituteVariables(
+          info.text,
+          envVariables,
+          stepVariables,
+        );
+        return {
+          ...(env === undefined ? {} : { env }),
+          text,
+          commands:
+            text === info.text
+              ? info.commands
+              : parseCommands(text, tools.specOf).commands,
+        };
+      });
+      return cache;
+    };
+  }
+}
+
 /** Forward steps in run order, then every rollback, with parsed commands. */
-function buildStepInfos(
+export function buildStepInfos(
   operation: Operation,
   tools: ToolRegistry,
 ): {
@@ -133,6 +193,8 @@ function buildStepInfos(
       order,
       owner,
       ancestors,
+      // Set by `attachResolution` once the step list is complete.
+      resolved: () => [],
     };
   };
 
@@ -240,11 +302,9 @@ function buildStepInfos(
   };
   visit(operation.steps, []);
   visitRollback(operation.rollback?.steps, []);
-  return {
-    forward,
-    all: [...forward, ...variants, ...rollbacks],
-    declared,
-  };
+  const all = [...forward, ...variants, ...rollbacks];
+  attachResolution(all, operation, tools);
+  return { forward, all, declared };
 }
 
 /**

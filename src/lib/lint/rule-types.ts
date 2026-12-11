@@ -59,6 +59,21 @@ export interface StepInfo {
   onlyEnv?: string;
   /** For a variant: the step it overrides. */
   base?: StepInfo;
+  /**
+   * The command as it runs in each environment the step runs in, `${VAR}`
+   * filled from that environment (computed on first call, then cached).
+   * One entry with `env` undefined when the operation declares none. The
+   * raw `text` / `commands` above stay as written.
+   */
+  resolved: () => ResolvedCommand[];
+}
+
+/** A step's command in one environment, variables filled in. */
+export interface ResolvedCommand {
+  /** Undefined when the operation declares no environments. */
+  env?: string;
+  text: string;
+  commands: NormalizedCommand[];
 }
 
 /** Does this step (with its ancestors / owner) run in `env`? */

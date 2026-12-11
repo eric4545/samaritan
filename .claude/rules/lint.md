@@ -18,7 +18,7 @@ paths:
 | Resource keys | `resource-key.ts` | `resourceKeyOf(cmd, profile)` → `{kind, names, whole, scope}` from a profile's `resources`; `compareKeys` → `same` / `different` / `unknown` (variable on one side, scope on one side, kind `*`). Generic: never names a tool. |
 | Rules | `command-lint.ts` (family A), `step-dataflow.ts` (B), `expect-consistency.ts` (C), `instruction-lint.ts` (step prose: `instruction/vague-decision`, `style/terminology`; phrase lists and the glossary are data), `existing-rules.ts` (validate checks) | One rule = id + tier + default severity + `check`. |
 | Registry, presets | `rules.ts` | The canonical list of rule ids; `samaritan:recommended|strict|all`. |
-| Engine | `engine.ts` | Builds step infos (variants included), runs rules, locates (`source-index.ts`), suppresses, sorts. Wraps a crashing rule in `LintRuleError`. |
+| Engine | `engine.ts` | Builds step infos (variants included), runs rules, locates (`source-index.ts`), suppresses, sorts. Wraps a crashing rule in `LintRuleError`. `info.resolved()` (lazy, cached) gives the step's command per environment it runs in, `${VAR}` filled by the run loop's `substituteVariables` (common vars, the env's vars, then owner / ancestors / step `variables`); run-time values stay literal. `text` / `commands` stay raw: rules about `${…}` syntax read those. |
 | Config | `config.ts` | `lint:` section, `extends`, `tools`, ajv-validated. `rules` entries are ESLint-style (`id: severity` or `[severity, ...options]`, `warn`/`0`/`1`/`2` accepted); options → `LintConfig.ruleOptions`. |
 
 ## Rules never name a tool's verbs or options
