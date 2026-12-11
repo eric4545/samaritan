@@ -1144,6 +1144,99 @@ describe('sidecar e2e (real tmux)', () => {
   );
 
   it(
+    'needs: the prerequisite runs first in the same pane, the step comes back, abort → resume comes back too',
+    { skip, timeout: 180_000 },
+    async () => {
+      const ws = workspace('e2e-needs.yaml');
+      const d = TmuxDriver.create({ split: true });
+      try {
+        const work = d.work as string;
+        // Start at Step 3: the derivation (Step 1) is recorded as skipped.
+        d.type(
+          launch(
+            ws.dir,
+            `run ${ws.op} --env staging --attach ${work} --from-step 3`,
+          ),
+        );
+        await d.waitFor('This step needs: Step 1: Derive service name', {
+          timeoutMs: 40_000,
+        });
+        await d.waitFor('Enter=run Step 1: Derive service name first');
+        d.enter();
+        await d.waitFor(
+          'Next     : back to Step 3: Update service (it needs this step)',
+          { timeoutMs: 15_000 },
+        );
+        await d.waitFor(/↵ done .*\? more/);
+        // Abort while the prerequisite is up.
+        d.key('q');
+        const aborted = await d.waitFor(RESUME_HINT, { timeoutMs: 15_000 });
+        const sessionId = (aborted.match(RESUME_HINT) as RegExpMatchArray)[1];
+
+        d.type(launch(ws.dir, `resume ${sessionId}`));
+        await d.waitFor('Resuming at Step 1: Derive service name', {
+          timeoutMs: 30_000,
+        });
+        await d.waitFor(
+          'Then back to Step 3: Update service (it needs this step).',
+        );
+        await d.waitFor(/↵ done .*\? more/, { timeoutMs: 15_000 });
+        // Run the derivation in the work pane: it sets SERVICE_NAME there.
+        d.key('p');
+        await d.waitFor('[y] to run it', { timeoutMs: 15_000 });
+        d.key('y');
+        await d.waitFor('✅ contains: derived web-blue', { timeoutMs: 15_000 });
+        d.enter();
+        await d.waitFor('Back at Step 3: Update service.', {
+          timeoutMs: 15_000,
+        });
+        await d.waitFor(/\[Step 3 · \d+\/\d+\][\s\S]*\? more/, {
+          timeoutMs: 15_000,
+        });
+        // The variable reached this step through the pane's shell.
+        d.key('p');
+        await d.waitFor('[y] to run it', { timeoutMs: 15_000 });
+        d.key('y');
+        await d.waitFor('✅ contains: updating web-blue', {
+          timeoutMs: 15_000,
+        });
+        await sleep(ENTER_DEBOUNCE_MS + 100);
+        d.enter();
+        await d.waitFor('Session resumed and completed', {
+          timeoutMs: 20_000,
+        });
+
+        const report = readReport(ws.dir);
+        assert.ok(report.includes('Steps completed: 2/3'), report);
+        assert.ok(
+          report.includes('⛓ Run first: Step 3: Update service needs it'),
+          report,
+        );
+        assert.ok(
+          report.includes('⛓ Its needs ran first: Step 1: Derive service name'),
+          report,
+        );
+        const events = readFileSync(
+          findFile(ws.dir, 'events.jsonl') as string,
+          'utf8',
+        );
+        // Run-once: the derivation completed exactly once.
+        assert.strictEqual(
+          events
+            .trim()
+            .split('\n')
+            .map((l) => JSON.parse(l))
+            .filter((e) => e.type === 'step_complete' && e.step === 0).length,
+          1,
+        );
+      } finally {
+        d.kill();
+        ws.cleanup();
+      }
+    },
+  );
+
+  it(
     'rollback [p] then [y]: Enter sent for the rollback entry, auto-verified, credited in the report',
     { skip, timeout: 120_000 },
     async () => {

@@ -27,7 +27,7 @@ import {
   isShellcheckAvailable,
   lintOperationCommands,
 } from '../../lib/shell-lint';
-import { validateStepDeps } from '../../lib/step-deps';
+import { operationNeedsIssues } from '../../lib/step-deps';
 import {
   capturedVariableNames,
   duplicateStepIds,
@@ -281,7 +281,7 @@ export class OperationValidator {
   private validateSteps(
     operation: Operation,
     result: ValidationResult,
-    options: ValidationOptions,
+    _options: ValidationOptions,
   ): void {
     if (operation.steps.length === 0) {
       result.errors.push('At least one step must be defined');
@@ -295,21 +295,17 @@ export class OperationValidator {
       result.errors.push(formatDuplicateStepId(dup));
     }
 
-    // Dependency (`needs`) validation via the shared graph module:
-    //  - cycle / self-ref / forward-ref  → errors (can never be satisfied)
-    //  - unknown-ref                      → warning (error under --strict)
+    // Dependency (`needs`) validation via the shared graph module, forward
+    // flow, per environment and every rollback list:
+    //  - unknown / self / forward ref, cycle, a dependency `when:` leaves
+    //    out of an environment, a rollback entry needing a forward step
+    //                                     → errors (can never be satisfied)
     //  - ambiguous-ref / sub-step-needs   → warnings
-    for (const issue of validateStepDeps(operation.steps)) {
-      if (
-        issue.kind === 'cycle' ||
-        issue.kind === 'self-ref' ||
-        issue.kind === 'forward-ref'
-      ) {
-        result.errors.push(issue.message);
-      } else if (issue.kind === 'unknown-ref' && options.strict) {
-        result.errors.push(issue.message);
-      } else {
+    for (const issue of operationNeedsIssues(operation)) {
+      if (issue.kind === 'ambiguous-ref' || issue.kind === 'sub-step-needs') {
         result.warnings.push(issue.message);
+      } else {
+        result.errors.push(issue.message);
       }
     }
 

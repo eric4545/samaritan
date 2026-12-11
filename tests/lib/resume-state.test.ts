@@ -3,6 +3,7 @@ import { describe, it } from 'node:test';
 import {
   interruptedStepRecap,
   mayHaveRun,
+  pendingReturns,
   recapLines,
   recapNote,
   recordedStatusOf,
@@ -247,5 +248,52 @@ describe('resume-state: recap text', () => {
   it('says nothing was sent when the step only started', () => {
     assert.match(recapLines(base).join('\n'), /Nothing was pasted or sent/);
     assert.match(recapNote(base), /Nothing was pasted or sent/);
+  });
+});
+
+describe('pendingReturns', () => {
+  const nav = (action: string, stack?: unknown, extra = {}) =>
+    ev('user_input', {
+      action,
+      step: 3,
+      ...(stack !== undefined ? { return_stack: stack } : {}),
+      ...extra,
+    });
+
+  it('is the stack of the last navigation event', () => {
+    const events = [
+      nav('needs_goto', [{ to: 3, revisiting: 0, needs: true }]),
+      ev('step_start', { step: 0 }),
+    ];
+    assert.deepStrictEqual(pendingReturns(events, 0), [
+      { to: 3, revisiting: 0, needs: true },
+    ]);
+  });
+
+  it('is empty once the run came back', () => {
+    const events = [
+      nav('needs_goto', [{ to: 3, revisiting: 0, needs: true }]),
+      nav('rerun_return', []),
+    ];
+    assert.deepStrictEqual(pendingReturns(events, 3), []);
+  });
+
+  it('drops a return the loop already went past ([j] beyond it)', () => {
+    const events = [
+      nav('rerun', [{ to: 3, revisiting: 1 }]),
+      nav('jump', [{ to: 3, revisiting: 1 }]),
+    ];
+    assert.deepStrictEqual(pendingReturns(events, 5), []);
+  });
+
+  it('ignores rollback walks and old logs without the field', () => {
+    assert.deepStrictEqual(
+      pendingReturns(
+        [nav('rerun', [{ to: 2, revisiting: 0 }], { context: 'rollback' })],
+        0,
+      ),
+      [],
+    );
+    assert.deepStrictEqual(pendingReturns([nav('rerun')], 0), []);
   });
 });

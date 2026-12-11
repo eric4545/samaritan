@@ -248,6 +248,12 @@ export class OperationExecutor {
    * (`recordedStatus`, folded from `events.jsonl`): a skipped step stays
    * skipped, so `needs` gating still sees it. A step with no record (jumped
    * over by `resume --from-step`, or an older log) counts as completed.
+   *
+   * `returns`: the run stopped while it ran an earlier step out of order (a
+   * `needs` prerequisite, `[b]` re-run only) and still has to come back to
+   * `recordedUpTo`. The steps after `stepIndex` up to there keep their
+   * recorded status too (no record: still pending), and the steps being run
+   * out of order (`pending`) start over as pending.
    */
   resumeFromIndex(
     stepIndex: number,
@@ -255,16 +261,22 @@ export class OperationExecutor {
       index: number,
     ) => 'completed' | 'failed' | 'skipped' | 'pending' | undefined = () =>
       undefined,
+    returns: { recordedUpTo?: number; pending?: number[] } = {},
   ): void {
     if (this.state.status !== 'pending') {
       throw new Error(`Cannot resume operation in ${this.state.status} state`);
     }
-    for (let i = 0; i < stepIndex && i < this.state.steps.length; i++) {
+    const upTo = Math.max(stepIndex, returns.recordedUpTo ?? 0);
+    const reopened = new Set([stepIndex, ...(returns.pending ?? [])]);
+    for (let i = 0; i < upTo && i < this.state.steps.length; i++) {
       if (this.excluded.has(i)) {
         this.state.steps[i].status = 'skipped';
         continue;
       }
-      const status = recordedStatus(i) ?? 'completed';
+      if (reopened.has(i)) continue;
+      const recorded = recordedStatus(i);
+      if (i >= stepIndex && recorded === undefined) continue;
+      const status = recorded ?? 'completed';
       this.state.steps[i].status = status;
       if (status === 'completed') this.state.completedSteps++;
       else if (status === 'skipped') this.state.skippedSteps++;

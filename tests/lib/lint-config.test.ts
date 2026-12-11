@@ -205,13 +205,13 @@ describe('lint config: extends and profiles', () => {
     const none = loadLintConfig(tree().op, RULE_IDS, undefined, [
       'samaritan:strict',
     ]);
-    assert.strictEqual(none.rules['deps/unknown-ref'], 'error');
+    assert.strictEqual(none.rules['expect/redos-prone'], 'error');
     assert.strictEqual(none.rules['style/hardcoded-env'], 'warning');
-    const { op } = tree('lint:\n  rules:\n    deps/unknown-ref: warning\n');
+    const { op } = tree('lint:\n  rules:\n    expect/redos-prone: warning\n');
     const config = loadLintConfig(op, RULE_IDS, undefined, [
       'samaritan:strict',
     ]);
-    assert.strictEqual(config.rules['deps/unknown-ref'], 'warning');
+    assert.strictEqual(config.rules['expect/redos-prone'], 'warning');
   });
 });
 

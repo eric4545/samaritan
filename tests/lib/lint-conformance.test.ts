@@ -215,6 +215,19 @@ const SAMPLES: Record<string, Sample> = {
     { id: 'b', name: 'B', type: 'manual' },
   ]),
   'deps/unknown-ref': steps([{ name: 'A', type: 'manual', needs: ['nope'] }]),
+  'deps/env-excluded': steps([
+    { name: 'A', type: 'manual', when: ['production'] },
+    { name: 'B', type: 'manual', needs: ['A'] },
+  ]),
+  'deps/rollback-forward-ref': steps([
+    { name: 'A', type: 'manual', command: 'echo a' },
+    {
+      name: 'B',
+      type: 'manual',
+      command: 'echo b',
+      rollback: [{ name: 'Undo B', command: 'echo undo', needs: ['A'] }],
+    },
+  ]),
   'deps/ambiguous-ref': steps([
     { name: 'X', type: 'manual' },
     { name: 'X', type: 'manual' },

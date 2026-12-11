@@ -389,7 +389,7 @@ describe('validate step dependencies (needs)', () => {
     assert.match(result.stdout, /depends on a later step/);
   });
 
-  it('warns (but passes) on an unknown dependency by default', () => {
+  it('fails on an unknown dependency (it can never be met)', () => {
     const dir = mkdtempSync(join(tmpdir(), 'samaritan-needs-'));
     const file = join(dir, 'op.yaml');
     writeFileSync(
@@ -407,7 +407,7 @@ steps:
 `,
     );
     const result = runCli(['validate', file]);
-    assert.strictEqual(result.status, 0, result.stderr);
+    assert.strictEqual(result.status, 1, result.stderr);
     assert.match(result.stdout, /dependency 'ghost' not found/);
   });
 
@@ -431,6 +431,46 @@ steps:
     const result = runCli(['validate', file, '--strict']);
     assert.strictEqual(result.status, 1);
     assert.match(result.stdout, /dependency 'ghost' not found/);
+  });
+
+  it('fails on a dependency `when:` leaves out, per env, and on a rollback entry needing a forward step', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'samaritan-needs-scope-'));
+    const file = join(dir, 'op.yaml');
+    writeFileSync(
+      file,
+      `name: Needs Scope
+version: 1.0.0
+environments:
+  - name: staging
+    description: Staging
+  - name: production
+    description: Production
+steps:
+  - name: prod-only-derive
+    type: manual
+    when: [production]
+    command: echo derive
+  - name: uses-it
+    type: manual
+    needs: [prod-only-derive]
+    command: echo use
+    rollback:
+      - name: undo
+        needs: [prod-only-derive]
+        command: echo undo
+`,
+    );
+    const result = runCli(['validate', file]);
+    assert.strictEqual(result.status, 1);
+    assert.match(
+      result.stdout,
+      /\[staging\] Step 2 \(uses-it\): needs 'prod-only-derive', which does not run in staging \(when: \[production\]\)/,
+    );
+    assert.ok(!result.stdout.includes('[production] Step 2'), result.stdout);
+    assert.match(
+      result.stdout,
+      /Step 2 \(uses-it\) rollback, entry 1 \(undo\): needs 'prod-only-derive', a step of the forward flow/,
+    );
   });
 
   it('accepts a valid backward chain including a foreach dependency', () => {

@@ -1,0 +1,14 @@
+# Shared derivation: which color (blue/green) the `web` service routes to.
+#
+# It sets ACTIVE_COLOR in the operator's shell. A step that uses the value
+# says `needs: [Derive the active color]`; when the run reaches it and this
+# step has not completed in this run, the run walks this step first and
+# then comes back. Imported into both the forward flow and a rollback list,
+# so the rollback derives the value itself (it may run after a forward flow
+# that failed before getting here).
+- name: Derive the active color
+  type: manual
+  command: >-
+    ACTIVE_COLOR=$(kubectl get service web -n web -o jsonpath='{.spec.selector.color}') && echo "${ACTIVE_COLOR:?}"
+  expect:
+    matches: '^(blue|green)$'

@@ -570,6 +570,40 @@ describe('Bug fixes — review findings', () => {
     assert.strictEqual(state.currentStepIndex, 3);
   });
 
+  it('resumeFromIndex with a pending return keeps the later recorded statuses', () => {
+    // Stopped on Step A, run as a prerequisite of Step D: B (skipped) and C
+    // (completed) keep their status, A starts over, D is still to come.
+    const executor = createExecutor(
+      {
+        ...twoStepOperation,
+        steps: [
+          { name: 'Step A', type: 'manual' },
+          { name: 'Step B', type: 'manual' },
+          { name: 'Step C', type: 'manual' },
+          { name: 'Step D', type: 'manual' },
+        ],
+      },
+      ExecutorUtils.createContext('bug-fix-op', 'test', {}, 'tester'),
+    );
+    const recorded: Record<number, 'skipped' | 'completed' | 'pending'> = {
+      0: 'pending',
+      1: 'skipped',
+      2: 'completed',
+    };
+    executor.resumeFromIndex(0, (i) => recorded[i], {
+      recordedUpTo: 3,
+      pending: [0],
+    });
+    const state = executor.getState();
+    assert.deepStrictEqual(
+      state.steps.map((s) => s.status),
+      ['pending', 'skipped', 'completed', 'pending'],
+    );
+    assert.strictEqual(state.completedSteps, 1);
+    assert.strictEqual(state.skippedSteps, 1);
+    assert.strictEqual(state.currentStepIndex, 0);
+  });
+
   it('resumeFromIndex treats an earlier step with no record as completed', () => {
     // `resume --from-step` jumps over steps that never ran: documented as
     // completed, and older logs have no record at all.

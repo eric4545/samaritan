@@ -6,13 +6,16 @@ description: |
   `name` (and, for a foreach step, its original authored name).
 
   What `needs` drives in SAMARITAN:
-   - validate: unknown refs warn (error under --strict); cycles, self-refs, and
-     forward references (needing a LATER step) are always errors
-   - interactive run: before a step whose dependencies aren't complete, the run
-     loop warns and offers to go back (e.g. after a [j] jump or --from-step)
-   - rollback: rolling a step back via [r] offers to roll back the completed
-     steps that DEPEND on it too (reverse dependency order); the global rollback
-     plan is ordered by reverse-topological order
+   - validate: unknown refs, cycles, self-refs, forward references (needing a
+     LATER step) and a dependency `when:` leaves out of an environment are
+     errors
+   - interactive run: before a step whose dependencies have not completed in
+     this run (e.g. after a [j] jump or --from-step), the run offers to walk
+     them first and then comes back; a completed dependency never runs again
+     (see examples/needs-prerequisite.yaml)
+   - rollback: [r] on a step with no rollback of its own offers the nearest
+     upstream step's rollback (following `needs`); the global rollback plan is
+     ordered by reverse-topological order
 
   Step `id`s also name a step in the run: the [b] back / [j] jump pickers
   list them and take them as an answer (`b` then `deploy`), and so does

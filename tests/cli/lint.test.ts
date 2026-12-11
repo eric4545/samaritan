@@ -188,7 +188,7 @@ describe('samaritan lint: config, format, rules', () => {
 });
 
 describe('samaritan lint --strict and locations', () => {
-  it('--strict turns a needs on an unknown step into an error', () => {
+  it('--strict turns a backtracking-prone expect regex into an error', () => {
     const dir = mkdtempSync(join(tmpdir(), 'samaritan-lint-cli-'));
     const file = join(dir, 'op.yaml');
     writeFileSync(
@@ -202,14 +202,15 @@ environments:
 steps:
   - name: Step
     type: manual
-    instruction: check
-    needs: [nope]
+    command: echo aaa
+    expect:
+      matches: '(a+)+$'
 `,
     );
     assert.strictEqual(runCli(['lint', file]).status, 0);
     const r = runCli(['lint', file, '--strict']);
     assert.strictEqual(r.status, 1);
-    assert.match(r.stdout, /error +deps\/unknown-ref/);
+    assert.match(r.stdout, /error +expect\/redos-prone/);
   });
 
   it('prints line:col and the uses: file for findings there', () => {

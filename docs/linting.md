@@ -527,7 +527,7 @@ or `glossary` key (it would match every line) is a config error (`lint` exits `2
 | Preset | What it sets |
 | --- | --- |
 | `samaritan:recommended` | The defaults: what you get without `extends`. |
-| `samaritan:strict` | What `validate --strict` tightens, as severities (`deps/unknown-ref` → error, `style/hardcoded-env` on, …). `samaritan lint --strict` applies it before your config. |
+| `samaritan:strict` | What `validate --strict` tightens, as severities (`expect/redos-prone` → error, `style/hardcoded-env` on, …). `samaritan lint --strict` applies it before your config. |
 | `samaritan:all` | Every rule on, the opt-in ones included, at their preset level. |
 | `./path/to/preset.yaml` | A local file, relative to the file naming it: a `lint:` section (or the section itself), which may `extends` further. |
 

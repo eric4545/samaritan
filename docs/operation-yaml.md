@@ -354,21 +354,68 @@ steps:
     command: curl -f https://app/health
 ```
 
+`needs` also replaces copy-pasted derivations. A step that sets a shell
+variable (`ACTIVE_COLOR=$(kubectl get service …)`) is written once; every step
+that uses the variable `needs` it. Each step stays re-runnable on its own: the
+run walks the derivation first whenever it has not completed in this run, in
+the same pane, so the variable reaches the step through the shell.
+
+```yaml
+steps:
+  - name: Derive the active color
+    id: derive-color
+    command: ACTIVE_COLOR=$(kubectl get service web -n web -o jsonpath='{.spec.selector.color}') && echo "${ACTIVE_COLOR:?}"
+  - name: Restart the active deployment
+    needs: [derive-color]
+    command: kubectl rollout restart deployment/"web-${ACTIVE_COLOR:?}" -n web
+  - name: Verify the rollout
+    needs: [derive-color]
+    command: kubectl rollout status deployment/"web-${ACTIVE_COLOR:?}" -n web
+```
+
 What `needs` drives:
 
-- **`validate`**: unknown references warn (error under `--strict`); **cycles,
-  self-references, and forward references** (a step needing a *later* step, which
-  can never be satisfied at run time) are always errors.
-- **Interactive `run`**: before a step whose dependencies aren't complete (e.g.
-  after a `[j]` jump or `--from-step`), the run loop warns and offers to go back.
+- **`validate`** (errors): a reference that names no step, a self-reference, a
+  **forward reference** (a step needing a *later* step), a **cycle**, a
+  dependency that `when:` leaves out of an environment the dependent step runs
+  in (reported per environment, `[staging] Step 2 …`), and a rollback entry
+  that needs a forward step (below). A reference that matches several steps
+  warns. The same checks are `deps/*` rules in `samaritan lint`.
+- **Interactive `run`**: before a step whose needs have not completed in this
+  run (skipped by `[j]` or `--from-step`, skipped by hand), the run says which
+  and asks `Start anyway? [y=start without it / Enter=run Step 1: … first,
+  then come back]`. Enter walks the prerequisite (its own unmet needs first,
+  then each in the order the list names them, asked once), then comes back.
+  A prerequisite that **completed** in this run is never walked again, so a
+  value it recorded (a version captured before a change) stays the one it
+  recorded. See [Running](./running.md#manual-step-actions-note-evidence-verify).
 - **Rollback**: the global rollback plan (`[g]`) unwinds completed steps in
   **reverse-topological order** when `needs` are present, so a step is undone
   before the steps it depends on. Pressing `[r]` on a step with no rollback of
   its own offers the nearest upstream step's rollback (following the `needs`
   chain).
 
-`needs` is honored on **top-level steps** (v1); on sub-steps it is reported and
-ignored. See `examples/deployment-with-needs.yaml`.
+**Scope.** In the forward flow `needs` is honored on **top-level steps**; on
+sub-steps it is reported and ignored. A step that comes from a `uses:` file
+resolves a name inside that file's copy first, then in the operation that
+imports it: one file used twice keeps its own derivation step each time.
+
+**Rollback entries** take `needs` too, naming entries of the **same rollback
+list** (a step's `rollback:`, the operation's `rollback.steps:`, or one
+entry's `sub_steps:`). A rollback entry can never need a forward step: the
+rollback runs when the forward flow failed or never got that far. Put a
+derivation both directions use in a file and import it in the rollback with
+`uses:`:
+
+```yaml
+    rollback:
+      - uses: ./templates/derive-active-color.yaml
+      - name: Undo the restart
+        needs: [Derive the active color]
+        command: kubectl rollout undo deployment/"web-${ACTIVE_COLOR:?}" -n web
+```
+
+See `examples/needs-prerequisite.yaml` and `examples/deployment-with-needs.yaml`.
 
 ## External Script Files (`script`)
 

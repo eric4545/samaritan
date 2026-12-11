@@ -1,0 +1,23 @@
+name: E2E Needs
+version: 1.0.0
+description: A derivation step that a later step needs, run in one pane
+
+environments:
+  - name: staging
+    description: Staging
+
+steps:
+  - name: Derive service name
+    type: manual
+    command: SERVICE_NAME=web-blue && echo "derived ${SERVICE_NAME:?}"
+    expect:
+      contains: derived web-blue
+  - name: Announce
+    type: manual
+    instruction: Say that the update starts.
+  - name: Update service
+    type: manual
+    needs: [Derive service name]
+    command: echo "updating ${SERVICE_NAME:?}"
+    expect:
+      contains: updating web-blue

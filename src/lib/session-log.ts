@@ -197,6 +197,11 @@ export function foldEvents(events: SessionEvent[]): {
             currentStep.notes.push(
               `⚠️ Marked done while the pasted command was not run: ${event.command as string}`,
             );
+          } else if (NEEDS_NOTE_ACTIONS.has(action)) {
+            // What `needs` did on the way to this step: run it first for a
+            // step that needs it, its needs ran first, or started without.
+            const notes = event.notes as string | undefined;
+            if (notes) currentStep.notes.push(notes);
           } else if (action === 'resumed_after_abort') {
             // `resume` picked this step up again: what had been done on it
             // before the run stopped (pasted, Enter sent, verified).
@@ -336,6 +341,13 @@ export function foldEvents(events: SessionEvent[]): {
 }
 
 /** Step-loop events that, with a `context`, belong to a rollback entry. */
+/** `user_input` actions of the `needs` gate, folded as step notes. */
+const NEEDS_NOTE_ACTIONS: ReadonlySet<string> = new Set([
+  'needs_prerequisite',
+  'needs_satisfied',
+  'needs_override',
+]);
+
 const ROLLBACK_ENTRY_EVENTS: ReadonlySet<string> = new Set([
   'step_start',
   'step_complete',
@@ -463,7 +475,8 @@ function foldRollbackEntry(rb: RollbackRecord, event: SessionEvent): void {
       else if (action === 'enter_sent') entry.enterSent = true;
       else if (isConfirmAction(action))
         entry.confirmation = foldConfirmation(entry.confirmation, event);
-      else if (action === 'note') note(event.notes as string | undefined);
+      else if (action === 'note' || NEEDS_NOTE_ACTIONS.has(action))
+        note(event.notes as string | undefined);
       else if (action === 'approved' || action === 'rejected')
         entry.approval = {
           approver: event.actor as string,
