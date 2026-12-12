@@ -107,7 +107,8 @@ comments; new rules feed `validate` as warnings only), `run --mock
 --fail-on-skipped` (CI gate), Lean 4 proofs of the core algorithms
 (`formal/`: `needs` walk, cycle check + stable sort, rollback order, resume
 return stack, `report merge`, executor counters, `[y]` guard, `[p]` paste
-text; `tests/formal/vectors.test.ts` checks the TypeScript against the proved
+text, manual step numbers, rollback link anchors (`rollbackAnchors`:
+GitHub `headingSlug`, one table per manual); `tests/formal/vectors.test.ts` checks the TypeScript against the proved
 models, see `.claude/rules/formal.md`).
 CLI: `validate`, `lint`, `generate manual|docs|postmortem|schedule`, `postmortem`,
 `report`, `schema`, `diff`, `init`, `operation`, `run`, `resume`, `sessions`, `qrh`.

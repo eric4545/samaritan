@@ -20,7 +20,12 @@ import {
   tableRow,
   text,
 } from '@atlaskit/adf-utils/builders';
-import { stepRollbackAnchor, stepRollbackHeadingText } from '../lib/anchor';
+import {
+  type RollbackAnchors,
+  type RollbackLink,
+  rollbackAnchors,
+  rollbackLinkFor,
+} from '../lib/anchor';
 import { renderExpectParts } from '../lib/assertions';
 import { confirmLine } from '../lib/confirm';
 import { evidenceLinkUrl } from '../lib/evidence-input';
@@ -88,11 +93,11 @@ function rollbackAnchorNode(name: string): any {
  * A one-cell jump-link paragraph replacing an inline rollback in aggregate mode:
  * points at the step's folded entry in the bottom Rollback Plan.
  */
-function rollbackJumpParagraph(anchorId: string, label: string): any {
+function rollbackJumpParagraph({ anchor, heading }: RollbackLink): any {
   return paragraph(
     text('↩ '),
     strong(text('Rollback: ')),
-    link({ href: `#${anchorId}` })(text(`${label} ↓`)),
+    link({ href: `#${anchor}` })(text(`${heading} ↓`)),
   );
 }
 
@@ -277,8 +282,12 @@ export function generateADF(
   // When aggregate_step_rollbacks is on, per-step rollbacks are centralized in
   // the Rollback Plan (jump-link targets); the duplicate Rollback Procedures
   // section is dropped and inline sub-step rollbacks collapse to jump-links.
+  // One anchor table for the inline links AND the Rollback Plan anchors.
+  const rollbackLinks = rollbackAnchors(operation.steps);
   const aggregateRollbacks =
-    operation.rollback?.aggregate_step_rollbacks === true;
+    operation.rollback?.aggregate_step_rollbacks === true
+      ? rollbackLinks
+      : undefined;
 
   // Build ADF content nodes
   const content = [];
@@ -487,6 +496,7 @@ export function generateADF(
   const globalRollbackSteps = buildEffectiveRollback(
     operation.rollback,
     operation.steps,
+    rollbackLinks,
   );
   if (operation.rollback && globalRollbackSteps.length > 0) {
     content.push(heading({ level: 2 })(text('🔄 Rollback Plan')));
@@ -707,7 +717,7 @@ function createStepsTable(
   currentPhase?: string,
   operationDir?: string,
   commonVariables?: Record<string, any>,
-  linkRollbacks = false,
+  linkRollbacks?: RollbackAnchors,
 ): any {
   // Build header row
   const headerCells = [tableHeader()(paragraph(text('Step')))];
@@ -1028,7 +1038,7 @@ function addSubStepRows(
   dataRows: any[],
   operationDir?: string,
   commonVariables?: Record<string, any>,
-  linkRollbacks = false,
+  linkRollbacks?: RollbackAnchors,
 ): void {
   // First loop: render all sub-step rows
   subSteps.forEach((subStep, subIndex) => {
@@ -1342,10 +1352,7 @@ function addSubStepRows(
       dataRows.push(
         tableRow([
           tableCell()(
-            rollbackJumpParagraph(
-              stepRollbackAnchor(subStep),
-              stepRollbackHeadingText(subStep),
-            ),
+            rollbackJumpParagraph(rollbackLinkFor(linkRollbacks, subStep)),
           ),
           ...environments.map(() => tableCell()(paragraph(text('—')))),
         ]),

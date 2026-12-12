@@ -11,11 +11,13 @@ import assert from 'node:assert';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
+import { rollbackAnchors } from '../../src/lib/anchor';
 import { OperationExecutor } from '../../src/lib/executor';
 import {
   buildEffectiveRollback,
   buildGlobalRollback,
 } from '../../src/lib/global-rollback';
+import { indexToLetters } from '../../src/lib/letter-sequence';
 import {
   checkEnterSafe,
   commandFinished,
@@ -30,6 +32,7 @@ import {
   sortStepsByDependencies,
   validateStepDeps,
 } from '../../src/lib/step-deps';
+import { childStepLabel, multiEnvStepLabel } from '../../src/lib/step-position';
 import { normalizePasteText } from '../../src/lib/tmux-session';
 import type { Operation, RollbackStep, Step } from '../../src/models/operation';
 import type { StepRecord } from '../../src/models/step-record';
@@ -335,6 +338,61 @@ describe('formal vectors: [p] paste text', () => {
         c.expected,
         JSON.stringify(c),
       );
+    }
+  });
+});
+
+describe('formal vectors: manual step numbers', () => {
+  interface Case {
+    path: number[];
+    dotted: string;
+    multiEnv: string;
+    letters: string[];
+  }
+  it('childStepLabel, multiEnvStepLabel and indexToLetters match the proved model', () => {
+    for (const c of load<Case>('numbering')) {
+      // A step's label is built the way the flattener builds it: parent by
+      // parent, from 0-based sibling indices.
+      const label = c.path.reduce(
+        (parent, n) => childStepLabel(parent, n - 1),
+        '',
+      );
+      assert.strictEqual(label, c.dotted, JSON.stringify(c));
+      assert.strictEqual(
+        multiEnvStepLabel(label),
+        c.multiEnv,
+        JSON.stringify(c),
+      );
+      assert.deepStrictEqual(
+        c.path.map((n) => indexToLetters(n - 1)),
+        c.letters,
+        JSON.stringify(c),
+      );
+    }
+  });
+});
+
+describe('formal vectors: rollback anchors', () => {
+  interface Case {
+    names: string[];
+    expected: { name: string; heading: string; anchor: string }[];
+  }
+  it('rollbackAnchors matches the proved model', () => {
+    for (const c of load<Case>('rollback-anchors')) {
+      const steps = c.names.map(
+        (name) =>
+          ({
+            name,
+            type: 'manual',
+            rollback: [{ command: `undo ${name}` }],
+          }) as Step,
+      );
+      const got = [...rollbackAnchors(steps)].map(([name, link]) => ({
+        name,
+        heading: link.heading,
+        anchor: link.anchor,
+      }));
+      assert.deepStrictEqual(got, c.expected, JSON.stringify(c));
     }
   });
 });

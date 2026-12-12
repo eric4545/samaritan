@@ -332,6 +332,42 @@ def pasteCase : Gen J := do
   let s := String.ofList chars
   return .obj [("input", .str s), ("expected", .str (Paste.normalizePasteText s))]
 
+/-! ## Manual numbering and rollback anchors -/
+
+def charsJ (l : List Char) : J := .str (String.ofList l)
+
+def numberingCase : Gen J := do
+  let depth := (← below 4) + 1
+  let path ← listOf depth (do
+    if (← below 5) = 0 then return (← below 800) + 1 else return (← below 30) + 1)
+  return .obj [("path", nums path),
+    ("dotted", charsJ (Manual.dotted path)),
+    ("multiEnv", charsJ (Manual.menv 0 path)),
+    ("letters", .arr (path.map fun n => charsJ (Manual.letters (n - 1))))]
+
+/-- `headingSlug` on ASCII text (the vector names are ASCII). -/
+def asciiHeadingSlug (s : String) : List Char :=
+  (s.toList.map Char.toLower).filterMap fun c =>
+    if c = ' ' then some '-'
+    else if c.isLower || c.isDigit || c = '_' || c = '-' then some c
+    else none
+
+def plainHeading (name : List Char) : String := "Rollback for \"" ++ String.ofList name ++ "\""
+
+def rollbackNames : List String :=
+  ["Deploy app", "Deploy-App", "deploy  app", "Deploy app 2", "Deploy_app",
+    "deploy app (2)", "Deploy app\" (2", "A-b", "a b", "ab", "AB", "v1.2", "v12"]
+
+def anchorsCase : Gen J := do
+  let n := (← below 6) + 1
+  let names ← listOf n (pick rollbackNames)
+  let st := Manual.assign (fun nm => asciiHeadingSlug (plainHeading nm)) (names.map String.toList)
+  return .obj [("names", .arr (names.map .str)),
+    ("expected", .arr (st.table.map fun (nm, k, a) => .obj [
+      ("name", charsJ nm),
+      ("heading", .str (if k = 1 then plainHeading nm else plainHeading nm ++ s!" ({k})")),
+      ("anchor", charsJ a)]))]
+
 /-! ## Write the files -/
 
 def write (name : String) (count seed : Nat) (g : Gen J) : IO Unit := do
@@ -352,3 +388,5 @@ def main : IO Unit := do
   write "enter-guard" 300 7 guardCase
   write "command-finished" 300 8 finishCase
   write "paste" 300 9 pasteCase
+  write "numbering" 300 10 numberingCase
+  write "rollback-anchors" 300 11 anchorsCase

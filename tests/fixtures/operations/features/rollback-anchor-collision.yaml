@@ -1,0 +1,41 @@
+# Two steps whose names differ only in case and punctuation, plus a step whose
+# name has no ASCII letters. Under aggregate_step_rollbacks each one's inline
+# rollback link must land on its OWN heading in the Rollback Plan.
+name: Rollback anchor collision
+version: 1.0.0
+environments:
+  - name: staging
+    description: Staging
+  - name: production
+    description: Production
+steps:
+  - name: Deploy app
+    type: manual
+    command: kubectl apply -f web-server-a.yaml
+    rollback:
+      - name: Undo A
+        command: kubectl delete -f web-server-a.yaml
+  - name: Deploy-App
+    type: manual
+    command: kubectl apply -f web-server-b.yaml
+    rollback:
+      - name: Undo B
+        command: kubectl delete -f web-server-b.yaml
+  - name: 部署
+    type: manual
+    command: kubectl apply -f api-gateway.yaml
+    sub_steps:
+      - name: 回滾檢查
+        type: manual
+        command: kubectl get pods
+        rollback:
+          - name: Undo D
+            command: kubectl delete pod -l app=api-gateway
+    rollback:
+      - name: Undo C
+        command: kubectl delete -f api-gateway.yaml
+rollback:
+  aggregate_step_rollbacks: true
+  steps:
+    - name: Notify
+      instruction: Tell the on-call channel.

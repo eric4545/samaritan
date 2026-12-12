@@ -14,7 +14,9 @@ All notable changes to this project are documented here. This project follows
   `needs` another is undone first), `resume` restoring the return stack,
   `report merge` (status independent of session order), the executor
   counters (progress never passes 100 %), the `[y]` Enter guard and `[p]`
-  paste text. `tests/formal/vectors.test.ts` checks the TypeScript against
+  paste text, the manual step numbers (no two steps share one, and the
+  single-env and multi-env numbers never name different steps) and the
+  rollback jump-link anchors (pairwise distinct). `tests/formal/vectors.test.ts` checks the TypeScript against
   the proved models; a CI job checks the proofs. See
   `docs/formal-verification.md`.
 
@@ -449,6 +451,17 @@ All notable changes to this project are documented here. This project follows
   raised the new counter without lowering the old one, and completing a step
   left out by `when:` counted it. Found by the counter proof; no CLI path is
   known to trigger it.
+
+- **Rollback jump-links of steps with similar names jumped to the wrong
+  undo.** With `aggregate_step_rollbacks`, `Deploy app` and `Deploy-App` (or
+  any two names written in a non-Latin script, which all became
+  `#rollback-for`) shared one anchor: both links landed on the second step's
+  undo, and the first step's undo rendered without its heading. The anchor is
+  now the one GitHub gives the heading (`#rollback-for-部署`, `v1.2` →
+  `v12`), and a later colliding name gets its own heading and link,
+  `Rollback for "Deploy-App" (2)`. Manuals without a collision are unchanged.
+  All four formats. Found while proving the anchors distinct
+  (`formal/Samaritan/Manual.lean`).
 
 - **`validate` warned that a captured variable was undefined.** A
   `${NAME}` that a step's or sub-step's `capture:` sets printed `Variable 'NAME' used in steps but not defined in

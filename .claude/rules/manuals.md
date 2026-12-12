@@ -80,12 +80,12 @@ in all four formats. Tests: `tests/manuals/rollback-nested-when.test.ts`.
 ## `aggregate_step_rollbacks` centralizes rollbacks + emits jump-links/anchors
 
 When `operation.rollback?.aggregate_step_rollbacks` is true, every generator
-(gated on a `linkRollbacks`/`aggregateRollbacks` boolean threaded to the row
+(gated on a `linkRollbacks`/`aggregateRollbacks` anchor table, `undefined` when off, threaded to the row
 helpers) does THREE things — keep them in lock-step across all four paths:
 
 1. **Inline rollback → jump-link.** Each step/sub-step inline rollback block
    collapses to a single link instead of the full table/heading. The label is the
-   SEMANTIC `stepRollbackHeadingText(step)` (`Rollback for "<name>"`), NOT a
+   SEMANTIC heading from `rollbackLinkFor` (`Rollback for "<name>"`), NOT a
    numeric position — so link text and target heading share a searchable phrase:
    Markdown `↩ **Rollback:** [Rollback for "<name>" ↓](#<anchor>)`, Confluence
    wiki `[Rollback for "<name>" |#<anchor>]`, ADF a `link` mark to `#<anchor>`.
@@ -103,13 +103,26 @@ helpers) does THREE things — keep them in lock-step across all four paths:
 3. **Drop the duplicate `Rollback Procedures` section** (Markdown multi-env + ADF)
    so full content lives only in the Plan.
 
-The anchor id MUST match on both sides — always `stepRollbackAnchor(step)`
-(= `slugify(stepRollbackHeadingText(step))` = `slugify('Rollback for "<name>"')`,
-in `src/lib/anchor.ts`), computed from the SAME source step at the inline site
-and inside `buildGlobalRollback`. Deriving the anchor by slugifying the heading
-text is what guarantees the Markdown link resolves to its heading; keep the
-heading emoji-free so `slugify` matches the renderer's own slug. Never re-derive
-it from the provenance label. ADF top-level step rollbacks have no inline row (they only
+The anchor id MUST match on both sides, and two steps must never share one.
+Both come from ONE table per manual: `rollbackAnchors(steps)` (`src/lib/anchor.ts`)
+maps each RAW step name to `{heading, anchor}`; each renderer builds it once from
+the SAME step list it passes to `buildEffectiveRollback(plan, steps, table)` (multi-env
+and ADF: `operation.steps`; single-env: `stepsForRollback`, computed before
+`renderStep`; Confluence: `filteredOperation.steps`) and threads it as
+`linkRollbacks?: RollbackAnchors` (was a boolean) to the link sites, which call
+`rollbackLinkFor(table, step)`. The anchor is `headingSlug(heading)` — GitHub's
+rule (github-slugger: keep letters/marks/digits/`_`/space/`-`, space → `-`), NOT
+`slugify` (ASCII-only, collapses punctuation: `slugify` gave every CJK name
+`rollback-for`, and `Deploy app`/`Deploy-App` one anchor, so both links landed
+on the second step's undo and the first rendered without a heading). A later,
+different name whose anchor is taken gets ` (2)`, ` (3)`… (`headingSlug(h + " (k)")
+= headingSlug(h) + "-k"`). Proved distinct in `formal/Samaritan/Manual.lean`;
+`tests/lib/anchor.test.ts` checks `headingSlug` against github-slugger;
+`tests/manuals/rollback-anchor-collision.test.ts` checks every format.
+`slugify` stays for run-manifest keys only (`resolveStepKey`). Never re-derive
+an anchor from the provenance label or at a link site. Caveat: a heading inside
+user-authored text with the same slug would still shift GitHub's numbering.
+ADF top-level step rollbacks have no inline row (they only
 lived in Procedures/Plan), and the Confluence wiki only renders a sub-step's
 inline rollback when that sub-step has nested `sub_steps` — both are pre-existing
 structural quirks, so those inline jump-links simply don't appear there.

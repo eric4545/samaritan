@@ -1,7 +1,7 @@
 import assert from 'node:assert';
 import { describe, it } from 'node:test';
 import { generateConfluenceContent } from '../../src/cli/commands/generate';
-import { slugify } from '../../src/lib/anchor';
+import { headingSlug } from '../../src/lib/anchor';
 import { generateADFString } from '../../src/manuals/adf-generator';
 import {
   generateManual,
@@ -78,7 +78,7 @@ describe('aggregate_step_rollbacks jump-links + centralization', () => {
     const hrefs = [...md.matchAll(/\]\(#([a-z0-9-]+)\)/g)].map((m) => m[1]);
     assert.ok(hrefs.length > 0, 'expected at least one inline jump-link');
     const headingSlugs = new Set(
-      [...md.matchAll(/^#{1,6}\s+(.+)$/gm)].map((m) => slugify(m[1])),
+      [...md.matchAll(/^#{1,6}\s+(.+)$/gm)].map((m) => headingSlug(m[1])),
     );
     for (const href of hrefs) {
       assert.ok(
@@ -187,7 +187,7 @@ describe('aggregate_step_rollbacks jump-links + centralization', () => {
     assert.ok(md.includes(`](#${anchor})`));
     assert.ok(!md.includes('<a id='));
     const headingSlugs = new Set(
-      [...md.matchAll(/^#{1,6}\s+(.+)$/gm)].map((m) => slugify(m[1])),
+      [...md.matchAll(/^#{1,6}\s+(.+)$/gm)].map((m) => headingSlug(m[1])),
     );
     assert.ok(headingSlugs.has(anchor), 'sub-step link resolves to a heading');
     assert.ok(!md.includes('🔄 Rollback for Step'));

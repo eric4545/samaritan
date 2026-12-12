@@ -6,5 +6,6 @@ import Samaritan.Merge
 import Samaritan.Executor
 import Samaritan.EnterGuard
 import Samaritan.Paste
+import Samaritan.Manual
 
 /-! Machine-checked properties of SAMARITAN's core algorithms. See `README.md`. -/

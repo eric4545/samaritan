@@ -12,6 +12,7 @@ Core Lean only (no Mathlib). The toolchain version is in `lean-toolchain`.
 | `Samaritan/Executor.lean` | `OperationExecutor` counters (`src/lib/executor.ts`) |
 | `Samaritan/EnterGuard.lean` | `checkEnterSafe`, `commandFinished` (`src/lib/pane-enter-guard.ts`) |
 | `Samaritan/Paste.lean` | `normalizePasteText` (`src/lib/tmux-session.ts`) |
+| `Samaritan/Manual.lean` | `childStepLabel`, `multiEnvStepLabel` (`src/lib/step-position.ts`), `indexToLetters`, `rollbackAnchors` (`src/lib/anchor.ts`) |
 | `Vectors.lean` | writes `vectors/*.json`, checked by `tests/formal/vectors.test.ts` |
 
 ```bash

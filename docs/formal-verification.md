@@ -10,7 +10,7 @@ checks tie the model to the code:
 | Check | Where | What it proves |
 |---|---|---|
 | The proofs | `formal/Samaritan/*.lean`, `lake build` | The model has the properties below, for every input. |
-| Golden vectors | `formal/vectors/*.json`, `tests/formal/vectors.test.ts` | The real TypeScript returns what the model returns on ~2,700 generated inputs. |
+| Golden vectors | `formal/vectors/*.json`, `tests/formal/vectors.test.ts` | The real TypeScript returns what the model returns on ~3,300 generated inputs. |
 | Vectors are fresh | CI job `Formal proofs (Lean)` | The committed vectors are what the proved model computes now. |
 
 ## What is proved
@@ -101,6 +101,36 @@ this today. Both methods now lower the old counter first, like
 | The pasted text holds no carriage return. It never ends with a newline, so pasting alone never presses Enter. |
 | A command with neither is pasted exactly as written. Normalizing twice changes nothing. |
 | Every line break (LF, CR or CRLF) becomes exactly one LF. No line is joined or added. |
+
+### Manual step numbers (`childStepLabel`, `multiEnvStepLabel`, `indexToLetters`)
+
+| Property |
+|---|
+| No two steps get the same single-env number (`1.2.1`). |
+| No two steps get the same multi-env number (`1b1`), and the letters (`a` … `z`, `aa`, …) never repeat. |
+| A single-env number and a multi-env number name the same step only when they are the same step, so the `[b]`/`[j]` picker and `--from-step`, which accept both, can never pick the wrong one. |
+| `childStepLabel` builds exactly the proved label. |
+
+`tests/manuals/step-numbering.test.ts` checks that the manuals print these numbers.
+
+### Rollback links (`rollbackAnchors`, under `aggregate_step_rollbacks`)
+
+| Property |
+|---|
+| No two steps' rollback links share an anchor. |
+| Every step with a rollback gets a link, and each anchor is the one its heading gets. |
+| The search for a free heading number always ends. |
+| When no two step names collide, every heading stays `Rollback for "<name>"`: the manual is unchanged. |
+
+Writing this model surfaced a broken link. The anchor was built with an
+ASCII-only slug, so `Deploy app` and `Deploy-App` shared one, as did every
+name written in a non-Latin script (all became `rollback-for`). Both inline
+links then jumped to the second step's undo, and the first step's undo
+appeared without its heading. The anchor is now the slug GitHub gives the
+heading (checked against github-slugger), and a later colliding name gets
+`Rollback for "Deploy-App" (2)`. The proof takes one fact about that slug as
+given, that appending ` (k)` to a heading appends `-k` to its anchor;
+`tests/lib/anchor.test.ts` checks it.
 
 ## Working on the proofs
 
