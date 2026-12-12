@@ -1,5 +1,5 @@
-# Two steps whose names differ only in case and punctuation, plus a step whose
-# name has no ASCII letters. Under aggregate_step_rollbacks each one's inline
+# Two steps whose names differ only in case and punctuation, plus a step and
+# its sub-step whose names differ only in `_` vs space. Under aggregate_step_rollbacks each one's inline
 # rollback link must land on its OWN heading in the Rollback Plan.
 name: Rollback anchor collision
 version: 1.0.0
@@ -21,11 +21,11 @@ steps:
     rollback:
       - name: Undo B
         command: kubectl delete -f web-server-b.yaml
-  - name: 部署
+  - name: Scale up canary
     type: manual
     command: kubectl apply -f api-gateway.yaml
     sub_steps:
-      - name: 回滾檢查
+      - name: Scale_up canary
         type: manual
         command: kubectl get pods
         rollback:

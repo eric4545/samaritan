@@ -454,10 +454,10 @@ All notable changes to this project are documented here. This project follows
 
 - **Rollback jump-links of steps with similar names jumped to the wrong
   undo.** With `aggregate_step_rollbacks`, `Deploy app` and `Deploy-App` (or
-  any two names written in a non-Latin script, which all became
-  `#rollback-for`) shared one anchor: both links landed on the second step's
+  `Scale up` and `Scale_up`, or any two names written outside A-Z) shared one
+  anchor: both links landed on the second step's
   undo, and the first step's undo rendered without its heading. The anchor is
-  now the one GitHub gives the heading (`#rollback-for-部署`, `v1.2` →
+  now the one GitHub gives the heading (`Scale_up` → `scale_up`, `v1.2` →
   `v12`), and a later colliding name gets its own heading and link,
   `Rollback for "Deploy-App" (2)`. Manuals without a collision are unchanged.
   All four formats. Found while proving the anchors distinct

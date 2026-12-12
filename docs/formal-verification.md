@@ -123,8 +123,8 @@ this today. Both methods now lower the old counter first, like
 | When no two step names collide, every heading stays `Rollback for "<name>"`: the manual is unchanged. |
 
 Writing this model surfaced a broken link. The anchor was built with an
-ASCII-only slug, so `Deploy app` and `Deploy-App` shared one, as did every
-name written in a non-Latin script (all became `rollback-for`). Both inline
+slug that turned every punctuation run into `-`, so `Deploy app` and
+`Deploy-App` shared one, as did `Scale up` and `Scale_up`. Both inline
 links then jumped to the second step's undo, and the first step's undo
 appeared without its heading. The anchor is now the slug GitHub gives the
 heading (checked against github-slugger), and a later colliding name gets

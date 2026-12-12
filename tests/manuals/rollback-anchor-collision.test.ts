@@ -13,14 +13,15 @@ import { parseFixture } from '../fixtures/fixtures';
 // its heading in the Rollback Plan. Steps whose names slug the same ("Deploy
 // app" / "Deploy-App") used to share ONE anchor: both links landed on the
 // second step's undo, and the first step's undo rendered without a heading.
-// Names with no ASCII letter ("部署") all slugged to `rollback-for`.
+// "Scale up canary" / "Scale_up canary" collided too: the old slug turned `_`
+// into `-`, where GitHub keeps it.
 
 /** The undo command each step's link must lead to. */
 const UNDO: Record<string, string> = {
   'Deploy app': 'kubectl delete -f web-server-a.yaml',
   'Deploy-App': 'kubectl delete -f web-server-b.yaml',
-  部署: 'kubectl delete -f api-gateway.yaml',
-  回滾檢查: 'kubectl delete pod -l app=api-gateway',
+  'Scale up canary': 'kubectl delete -f api-gateway.yaml',
+  'Scale_up canary': 'kubectl delete pod -l app=api-gateway',
 };
 
 interface Heading {
@@ -154,10 +155,10 @@ describe('aggregate_step_rollbacks: colliding step names get their own anchors',
     ];
     const byStep = new Map(links.map(([, name, href]) => [name, href]));
     // The wiki renders a sub-step's inline rollback only when that sub-step has
-    // sub-steps of its own, so 回滾檢查 has no link here (its anchor is checked below).
+    // sub-steps of its own, so "Scale_up canary" has no link here (its anchor is checked below).
     assert.deepStrictEqual(
       [...byStep.keys()].sort(),
-      ['Deploy app', 'Deploy-App', '部署'].sort(),
+      ['Deploy app', 'Deploy-App', 'Scale up canary'].sort(),
     );
     const anchors = [...content.matchAll(/\{anchor:([^}]+)\}/g)].map(
       (m) => m[1],

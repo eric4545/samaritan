@@ -112,8 +112,8 @@ and ADF: `operation.steps`; single-env: `stepsForRollback`, computed before
 `linkRollbacks?: RollbackAnchors` (was a boolean) to the link sites, which call
 `rollbackLinkFor(table, step)`. The anchor is `headingSlug(heading)` — GitHub's
 rule (github-slugger: keep letters/marks/digits/`_`/space/`-`, space → `-`), NOT
-`slugify` (ASCII-only, collapses punctuation: `slugify` gave every CJK name
-`rollback-for`, and `Deploy app`/`Deploy-App` one anchor, so both links landed
+`slugify` (ASCII-only, collapses punctuation: `slugify` gave `Scale up`/`Scale_up`
+and `Deploy app`/`Deploy-App` one anchor each, so both links landed
 on the second step's undo and the first rendered without a heading). A later,
 different name whose anchor is taken gets ` (2)`, ` (3)`… (`headingSlug(h + " (k)")
 = headingSlug(h) + "-k"`). Proved distinct in `formal/Samaritan/Manual.lean`;

@@ -49,7 +49,7 @@ first (`uncount`), and a step `excludeSteps` left out never counts.
 Rollback links: the anchor is `headingSlug` (GitHub's slug), never
 `slugify`, and every renderer reads ONE `rollbackAnchors` table for both the
 inline link and the Plan heading. `slugify` gave `Deploy app` / `Deploy-App`
-(and every non-Latin name) one anchor: the links jumped to the wrong undo
+(and `Scale up` / `Scale_up`) one anchor: the links jumped to the wrong undo
 (found writing `Manual.lean`). The proof assumes `headingSlug(h + " (k)") =
 headingSlug(h) + "-k"`; `tests/lib/anchor.test.ts` checks it.
 

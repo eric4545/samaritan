@@ -27,8 +27,9 @@ export function resolveStepKey(step: Pick<Step, 'id' | 'name'>): string {
  * drop every character that is not a letter, mark, decimal digit, connector
  * punctuation (`_`), space or `-`, then turn each space into `-`. Nothing is
  * collapsed or trimmed: `Deploy  app` → `deploy--app`, `v1.2` → `v12`,
- * `部署` stays `部署`. `slugify` above is NOT this (it maps every non-ASCII
- * character to `-`), which is why it must never name a heading's anchor.
+ * `Scale_up` → `scale_up`, and letters outside A-Z are kept. `slugify` above
+ * is NOT this (it maps `_` and every non-ASCII letter to `-`), which is why it
+ * must never name a heading's anchor.
  *
  * Checked against github-slugger itself in `tests/lib/anchor.test.ts`; for a
  * character newer than github-slugger's Unicode tables this keeps it where
