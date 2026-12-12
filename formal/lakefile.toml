@@ -1,0 +1,11 @@
+name = "samaritan-formal"
+defaultTargets = ["Samaritan", "vectors"]
+
+# Core Lean only (no Mathlib): the proofs build in seconds and need no cache.
+
+[[lean_lib]]
+name = "Samaritan"
+
+[[lean_exe]]
+name = "vectors"
+root = "Vectors"

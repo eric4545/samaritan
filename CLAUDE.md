@@ -75,6 +75,7 @@ src/
 ├── lib/           # Utilities (run loop, git-metadata, session, executor)
 └── schemas/       # JSON schemas for validation
 tests/             # fixtures/, manuals/ (snapshots), unit + integration
+formal/            # Lean 4 proofs + golden vectors (npm run formal:build)
 ```
 
 Deeper, path-scoped guidance loads automatically from `.claude/rules/` when you
@@ -103,7 +104,11 @@ via `step/restricted`) + `tools` (team tool profiles; built-ins
 in `src/lib/lint/tools/`) in `samaritan.config.yaml`, `line:col`
 from per-step provenance `src/operations/step-source.ts`, suppression
 comments; new rules feed `validate` as warnings only), `run --mock
---fail-on-skipped` (CI gate).
+--fail-on-skipped` (CI gate), Lean 4 proofs of the core algorithms
+(`formal/`: `needs` walk, cycle check + stable sort, rollback order, resume
+return stack, `report merge`, executor counters, `[y]` guard, `[p]` paste
+text; `tests/formal/vectors.test.ts` checks the TypeScript against the proved
+models, see `.claude/rules/formal.md`).
 CLI: `validate`, `lint`, `generate manual|docs|postmortem|schedule`, `postmortem`,
 `report`, `schema`, `diff`, `init`, `operation`, `run`, `resume`, `sessions`, `qrh`.
 Confluence/ADF are **formats** (`generate manual -f confluence|adf`), not a

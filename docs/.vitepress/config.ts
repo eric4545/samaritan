@@ -60,7 +60,10 @@ export default defineConfig({
       },
       {
         text: 'Project',
-        items: [{ text: 'Contributing', link: '/contributing' }],
+        items: [
+          { text: 'Contributing', link: '/contributing' },
+          { text: 'Formal verification', link: '/formal-verification' },
+        ],
       },
     ],
 

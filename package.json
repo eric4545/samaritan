@@ -23,7 +23,9 @@
     "docs:gen": "tsx scripts/gen-docs/index.ts --write",
     "docs:dev": "npm run docs:gen && vitepress dev docs",
     "docs:build": "npm run docs:gen && vitepress build docs",
-    "docs:preview": "vitepress preview docs"
+    "docs:preview": "vitepress preview docs",
+    "formal:build": "cd formal && lake build",
+    "formal:vectors": "cd formal && lake exe vectors"
   },
   "repository": {
     "type": "git",

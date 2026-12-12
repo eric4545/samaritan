@@ -929,3 +929,64 @@ describe('jumpToStep (forward jump / skip-ahead navigation)', () => {
     assert.strictEqual(state.steps[0].status, 'pending');
   });
 });
+
+describe('counters stay equal to the step statuses (formal/Samaritan/Executor.lean)', () => {
+  const op: Operation = {
+    id: 'count-op',
+    name: 'Count Op',
+    version: '1.0.0',
+    description: 'Two steps, the second for another environment',
+    environments: [],
+    variables: {},
+    steps: [
+      { name: 'Step A', type: 'manual' },
+      { name: 'Prod only', type: 'manual' },
+    ],
+    metadata: {
+      created_at: new Date(),
+      updated_at: new Date(),
+      execution_count: 0,
+    },
+  };
+  const newExecutor = () => {
+    const ex = createExecutor(
+      op,
+      ExecutorUtils.createContext('count-op', 'staging', {}, 'tester'),
+    );
+    ex.excludeSteps([1]);
+    return ex;
+  };
+
+  it('skipping a step twice counts it once', () => {
+    const ex = newExecutor();
+    ex.skipStep(0);
+    ex.skipStep(0);
+    assert.strictEqual(ex.getState().skippedSteps, 1);
+  });
+
+  it('skipping a completed step moves it from completed to skipped', async () => {
+    const ex = newExecutor();
+    await ex.executeStepManually(0, 'done');
+    ex.skipStep(0);
+    const s = ex.getState();
+    assert.strictEqual(s.completedSteps, 0);
+    assert.strictEqual(s.skippedSteps, 1);
+  });
+
+  it('completing a step twice counts it once (progress never passes 100 %)', async () => {
+    const ex = newExecutor();
+    await ex.executeStepManually(0, 'done');
+    await ex.executeStepManually(0, 'again');
+    const s = ex.getState();
+    assert.strictEqual(s.completedSteps, 1);
+    assert.ok(s.completedSteps <= s.totalSteps);
+  });
+
+  it('completing a step left out for this environment is not counted', async () => {
+    const ex = newExecutor();
+    await ex.executeStepManually(1, 'done');
+    const s = ex.getState();
+    assert.strictEqual(s.completedSteps, 0);
+    assert.strictEqual(s.totalSteps, 1);
+  });
+});
