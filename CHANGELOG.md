@@ -7,6 +7,19 @@ All notable changes to this project are documented here. This project follows
 
 ### Added
 
+- **Lean 4 proofs of the core algorithms.** `formal/` proves the `needs`
+  prerequisite walk (each runs once, only unsatisfied ones, in dependency
+  order, exactly what is needed), the cycle check (no false positive or
+  negative) and stable sort, the operation-level rollback order (a step that
+  `needs` another is undone first), `resume` restoring the return stack,
+  `report merge` (status independent of session order), the executor
+  counters (progress never passes 100 %), the `[y]` Enter guard and `[p]`
+  paste text, the manual step numbers (no two steps share one, and the
+  single-env and multi-env numbers never name different steps) and the
+  rollback jump-link anchors (pairwise distinct). `tests/formal/vectors.test.ts` checks the TypeScript against
+  the proved models; a CI job checks the proofs. See
+  `docs/formal-verification.md`.
+
 - **`needs` runs a missing prerequisite first, then comes back.** A step
   whose `needs` have not completed in this run (skipped by `[j]`,
   `--from-step` or `s`) asks once: Enter walks each prerequisite as a normal
@@ -432,6 +445,23 @@ All notable changes to this project are documented here. This project follows
   put them back in their natural order.
 
 ### Fixed
+
+- **Executor counters no longer count a step twice.** Skipping or
+  completing a step whose status already counted (done, or skipped before)
+  raised the new counter without lowering the old one, and completing a step
+  left out by `when:` counted it. Found by the counter proof; no CLI path is
+  known to trigger it.
+
+- **Rollback jump-links of steps with similar names jumped to the wrong
+  undo.** With `aggregate_step_rollbacks`, `Deploy app` and `Deploy-App` (or
+  `Scale up` and `Scale_up`, or any two names written outside A-Z) shared one
+  anchor: both links landed on the second step's
+  undo, and the first step's undo rendered without its heading. The anchor is
+  now the one GitHub gives the heading (`Scale_up` → `scale_up`, `v1.2` →
+  `v12`), and a later colliding name gets its own heading and link,
+  `Rollback for "Deploy-App" (2)`. Manuals without a collision are unchanged.
+  All four formats. Found while proving the anchors distinct
+  (`formal/Samaritan/Manual.lean`).
 
 - **`validate` warned that a captured variable was undefined.** A
   `${NAME}` that a step's or sub-step's `capture:` sets printed `Variable 'NAME' used in steps but not defined in

@@ -153,6 +153,10 @@ export const FIXTURES = {
   aggregatedGlobalRollback:
     'tests/fixtures/operations/features/aggregated-global-rollback.yaml',
 
+  // aggregate_step_rollbacks with step names whose slugs collide
+  rollbackAnchorCollision:
+    'tests/fixtures/operations/features/rollback-anchor-collision.yaml',
+
   // Rollback steps with foreach/matrix (step-level + operation-level + nested)
   rollbackForeach: 'tests/fixtures/operations/features/rollback-foreach.yaml',
 
