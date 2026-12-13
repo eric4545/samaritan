@@ -37,14 +37,22 @@ describe('manual step numbers are the proved labels', () => {
 
     const multi = generateManual(operation);
     const single = generateSingleEnvManual(operation, 'production');
+    // Heading texts of the single-env manual, compared as plain strings: a
+    // RegExp built from a step name would treat its `.`, `\\`, `(`… as syntax.
+    const singleHeadings = new Set(
+      single
+        .split('\n')
+        .filter((line) => /^#{1,6} /.test(line))
+        .map((line) => line.replace(/^#{1,6} /, '')),
+    );
     for (const { label, name } of steps) {
       assert.ok(
         multi.includes(`Step ${multiEnvStepLabel(label)}: ${name}`),
         `multi-env manual lacks "Step ${multiEnvStepLabel(label)}: ${name}"`,
       );
-      assert.match(
-        single,
-        new RegExp(`^#+ Step ${label.replace(/\./g, '\\.')}: ${name}$`, 'm'),
+      assert.ok(
+        singleHeadings.has(`Step ${label}: ${name}`),
+        `single-env manual lacks the heading "Step ${label}: ${name}"`,
       );
     }
     // And no two steps share a number in either manual.
