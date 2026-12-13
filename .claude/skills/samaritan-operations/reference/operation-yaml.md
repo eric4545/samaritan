@@ -65,6 +65,8 @@ Procedures** section is dropped — so the rollback content lives in one place a
 the step flow stays readable. In Markdown the target is a renderer-safe **heading
 slug** (`### Rollback for "<step>"`) so the link jumps in sanitized previews
 (GitHub); Confluence wiki uses a `{anchor}` macro and ADF an anchor-macro node.
+Each step gets its own target: when two names slug the same (`Deploy app` /
+`Deploy-App`), the later heading and link read `Rollback for "Deploy-App" (2)`.
 Applies to all formats. With the flag off, rendering is unchanged.
 
 ## Step content fields (shared by steps AND rollback steps — `StepContent`)

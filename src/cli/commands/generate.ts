@@ -1,7 +1,11 @@
 import { mkdir, writeFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { Command } from 'commander';
-import { stepRollbackAnchor, stepRollbackHeadingText } from '../../lib/anchor';
+import {
+  type RollbackAnchors,
+  rollbackAnchors,
+  rollbackLinkFor,
+} from '../../lib/anchor';
 import { renderExpectParts } from '../../lib/assertions';
 import { getBuiltinVariables } from '../../lib/builtin-variables';
 import { confirmLine } from '../../lib/confirm';
@@ -1123,8 +1127,12 @@ export function generateConfluenceContent(
   // When aggregate_step_rollbacks is on, per-step rollbacks are centralized in
   // the Rollback Plan (with {anchor} jump targets) and inline rollbacks collapse
   // to jump-links into it.
+  // One anchor table for the inline links AND the Plan's {anchor} targets.
+  const rollbackLinks = rollbackAnchors(filteredOperation.steps);
   const aggregateRollbacks =
-    operation.rollback?.aggregate_step_rollbacks === true;
+    operation.rollback?.aggregate_step_rollbacks === true
+      ? rollbackLinks
+      : undefined;
 
   // Use Confluence emoticons instead of Unicode emojis for better compatibility
   const phaseIcons = {
@@ -1759,7 +1767,8 @@ ${filteredOperation.environments
         if (aggregateRollbacks && stepRollbacks.length > 0) {
           // Collapse the inline block to a single jump-link into the bottom
           // Rollback Plan (the {anchor} target lives there).
-          content += `\n(<) *Rollback:* [${stepRollbackHeadingText(step)} |#${stepRollbackAnchor(step)}]\n\n`;
+          const link = rollbackLinkFor(aggregateRollbacks, step);
+          content += `\n(<) *Rollback:* [${link.heading} |#${link.anchor}]\n\n`;
           tableOpen = false;
           return;
         }
@@ -1797,6 +1806,7 @@ ${filteredOperation.environments
   const globalRollbackSteps = buildEffectiveRollback(
     filteredOperation.rollback,
     filteredOperation.steps,
+    rollbackLinks,
   );
   if (filteredOperation.rollback && globalRollbackSteps.length > 0) {
     content += `h2. (<) Rollback Procedures
@@ -2219,7 +2229,7 @@ function addConfluenceSubStepRows(
   formatTimelineForDisplay: (timeline: any) => string,
   operationDir?: string,
   commonVariables?: Record<string, any>,
-  linkRollbacks = false,
+  linkRollbacks?: RollbackAnchors,
 ): string {
   // Resolve ${VAR} placeholders in sub-step names against common variables +
   // the sub-step's own variables when --resolve-vars is set. MUST run BEFORE
@@ -2462,7 +2472,8 @@ function addConfluenceSubStepRows(
       const subRollbacks = (subStep.rollback ?? []).filter(hasRollbackContent);
       if (linkRollbacks && subRollbacks.length > 0) {
         // Collapse the inline block to a jump-link into the bottom Rollback Plan.
-        content += `\n(<) *Rollback:* [${stepRollbackHeadingText(subStep)} |#${stepRollbackAnchor(subStep)}]\n\n`;
+        const link = rollbackLinkFor(linkRollbacks, subStep);
+        content += `\n(<) *Rollback:* [${link.heading} |#${link.anchor}]\n\n`;
         return;
       }
       subRollbacks.forEach((subRb: any, subRbIndex: number) => {

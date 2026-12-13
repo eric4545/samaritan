@@ -411,15 +411,20 @@ export class OperationExecutor {
       throw new Error(`Step ${stepIndex} not found`);
     }
 
+    // A step run again no longer counts under its old status (proved in
+    // formal/Samaritan/Executor.lean: counters equal their tallies only if
+    // every status change lowers the old counter first).
+    this.uncount(stepIndex);
     const result = await this.executeStep(stepState, userInput);
+    const counts = !this.excluded.has(stepIndex);
 
     if (result.status === 'completed') {
-      this.state.completedSteps++;
+      if (counts) this.state.completedSteps++;
       this.state.currentStepIndex = stepIndex + 1;
     } else if (result.status === 'failed') {
-      this.state.failedSteps++;
+      if (counts) this.state.failedSteps++;
     } else if (result.status === 'waiting') {
-      this.state.waitingSteps++;
+      if (counts) this.state.waitingSteps++;
     }
 
     return result;
@@ -431,6 +436,9 @@ export class OperationExecutor {
   skipStep(stepIndex: number): void {
     const stepState = this.state.steps[stepIndex];
     if (!stepState) return;
+    // Skipping a step that already counted (done, or skipped before) must
+    // not count it twice.
+    this.uncount(stepIndex);
     stepState.status = 'skipped';
     if (!this.excluded.has(stepIndex)) this.state.skippedSteps++;
     this.state.currentStepIndex = stepIndex + 1;

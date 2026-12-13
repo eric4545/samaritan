@@ -1,5 +1,9 @@
 import type { RollbackPlan, RollbackStep, Step } from '../models/operation';
-import { stepRollbackAnchor, stepRollbackHeadingText } from './anchor';
+import {
+  type RollbackAnchors,
+  rollbackAnchors,
+  rollbackLinkFor,
+} from './anchor';
 import { hasRollbackContent } from './rollback';
 import { sortStepsByDependencies } from './step-deps';
 
@@ -14,8 +18,9 @@ import { sortStepsByDependencies } from './step-deps';
 export interface EffectiveRollbackStep extends RollbackStep {
   sourceAnchor?: string;
   /**
-   * Renderer-safe heading text for this folded entry (e.g. `Rollback for
-   * "Deploy app"`), whose slug equals `sourceAnchor`. Set alongside
+   * Heading text for this folded entry (e.g. `Rollback for "Deploy app"`, or
+   * `Rollback for "Deploy-App" (2)` when that anchor is taken), whose
+   * `headingSlug` equals `sourceAnchor` (see `rollbackAnchors`). Set alongside
    * `sourceAnchor` so target renderers can emit the jump-link's heading without
    * re-deriving it from the source step. Same value for every sibling entry of
    * one source step (they share the anchor).
@@ -35,10 +40,15 @@ export interface EffectiveRollbackStep extends RollbackStep {
  * depends on). For a valid document (dependencies only ever point backward) the
  * topological order equals document order, so this is a no-op there — it only
  * matters for `needs`-reordered steps. `sortStepsByDependencies` is cycle-safe.
+ *
+ * Headings and anchors come from `anchors` — the table the renderer's inline
+ * links use — else from `rollbackAnchors(stepsToAggregate)` in DOCUMENT order
+ * (before the sort), which is how a renderer builds it.
  */
 export function buildEffectiveRollback(
   rollback: RollbackPlan | undefined,
   stepsToAggregate: Step[],
+  anchors: RollbackAnchors = rollbackAnchors(stepsToAggregate),
 ): EffectiveRollbackStep[] {
   if (!rollback) return [];
   return buildGlobalRollback(
@@ -46,6 +56,7 @@ export function buildEffectiveRollback(
     sortStepsByDependencies(stepsToAggregate),
     {
       aggregate: rollback.aggregate_step_rollbacks,
+      anchors,
     },
   );
 }
@@ -75,10 +86,11 @@ export function buildEffectiveRollback(
 export function buildGlobalRollback(
   globalSteps: RollbackStep[],
   stepsToAggregate: Step[],
-  opts: { aggregate?: boolean } = {},
+  opts: { aggregate?: boolean; anchors?: RollbackAnchors } = {},
 ): EffectiveRollbackStep[] {
   const result: EffectiveRollbackStep[] = [...globalSteps];
   if (!opts.aggregate) return result;
+  const anchors = opts.anchors ?? rollbackAnchors(stepsToAggregate);
 
   // Collect one group per step (its rollback entries in AUTHORED order) in
   // document order, recursing into sub-steps, then reverse the GROUPS so the
@@ -88,8 +100,7 @@ export function buildGlobalRollback(
   const walk = (steps: Step[] | undefined): void => {
     if (!steps) return;
     for (const step of steps) {
-      const anchor = stepRollbackAnchor(step);
-      const heading = stepRollbackHeadingText(step);
+      const { anchor, heading } = rollbackLinkFor(anchors, step);
       const entries = (step.rollback ?? [])
         .filter(hasRollbackContent)
         .map((rb) => withProvenance(rb, step.name, anchor, heading));
