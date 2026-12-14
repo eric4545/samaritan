@@ -25,7 +25,8 @@ samaritan lint path/to/op.yaml
 # Generate a Markdown manual (omit --env for the multi-env table format)
 samaritan generate manual path/to/op.yaml --env production --output manual.md
 
-# Plain cheat-sheet Markdown: one-line headings, raw commands, `### expect` lines
+# Plain cheat-sheet Markdown: `# 3. <name>` headings, raw commands, `### expect` /
+# `### note` lines; non-shell code blocks (messages, queries) stay fenced
 samaritan generate manual path/to/op.yaml --env production --minimal
 
 # Generate Confluence markup or ADF — these are FORMATS of `generate manual`,

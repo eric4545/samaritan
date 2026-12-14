@@ -134,10 +134,17 @@ All notable changes to this project are documented here. This project follows
   `{ background: true }` and name a resource `$NAME` (`from_assignment`).
 
 - **A minimal Markdown manual.** `generate manual --env <name> --minimal`
-  writes a plain cheat sheet: a one-line `#` heading per step, the raw
-  command with variables resolved, and one `### expect <check>` line per
-  check, plus `### rollback` commands. No code fences, tables, front matter,
-  labels or step numbers. Gates stay visible (`### if`, `### approval`,
+  writes a plain cheat sheet: a one-line `# 3. <name>` heading per step
+  (`## 3.1. <name>` for a sub-step, the numbers of the `--env` manual and
+  the run), the raw command with variables resolved, and one
+  `### expect <check>` line per check, plus `### rollback` commands. No
+  tables, front matter or labels. A plain line is always a command:
+  description and instruction prose are `### note` lines (numbered items as
+  written), and a code block that is not shell, such as a message to post
+  or a query to paste into a UI, keeps a fence, so it is visibly not a
+  command and a rendered page shows its text literally (a `[label](url)`
+  stays text, `<!here>` stays visible). A fence does not make a mis-paste
+  into a shell safe. Gates stay visible (`### if`, `### approval`,
   `### confirm`), and rollback entries keep their own checks. Works with
   `--all-envs`; a file with one environment needs no `--env`, and an
   undeclared one is refused. See `docs/generating-manuals.md` and

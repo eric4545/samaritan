@@ -222,16 +222,27 @@ directory or example ships with this repo today.
 - `--resolve-vars` — substitute `${VAR}` against the selected env's variables at
   generation time.
 - `--minimal` — a third Markdown layout (`src/manuals/minimal-generator.ts`):
-  one environment, a one-line `#` heading per step (first description line
-  outside a code block, else the name; sub-steps `##`; a description's code
-  block lines follow raw), `### if <cond>`, the raw instruction lines (matched
-  fence pairs removed) and command lines (only a whole-command fence removed),
+  one environment, a one-line `# <number>. <name>` heading per step
+  (sub-steps `## 3.1. <name>`; the numbers of the `--env` manual and `run`,
+  so a step `when:` leaves out keeps the others' numbers), `### if <cond>`,
+  the description's first prose line as `### note <line>` then its code
+  blocks, instruction prose as numbered
+  items (as written) or `### note <paragraph>` lines (an instruction is never
+  a command), command lines (only a whole-command fence removed),
   variables always resolved, `### approval <approvers>`, one
   `### expect <check>` per check (multi-line value as `\n`, `retry` left out),
   `### confirm <question>`, `### rollback` + each entry's raw commands and its
   own expect/confirm, a final `# rollback` for explicit `rollback.steps`.
-  `script:` is the line `bash <path>` (vars resolved). No tables, front
-  matter, step numbers, PIC or evidence. Needs `--env` (must be declared) or
+  `script:` is the line `bash <path>` (vars resolved). A code block in an
+  instruction or description tagged `bash`/`sh`/`shell`/`zsh`/`ksh` renders as
+  plain command lines; any other (untagged, `text`, `markdown`, …) is a paste
+  target and keeps a fence (lengthened past any fence-like payload line;
+  pairing as CommonMark: a fence line indented > 3 past the opener is
+  content), text as parsed. Invariant: every unmarked plain line is a
+  command. A fence is NOT shell-safe: pasted into bash, a fenced block runs
+  (backtick command substitution, or line by line); only `#`/`###` lines are
+  comments. No tables, front
+  matter, PIC or evidence. Needs `--env` (must be declared) or
   `--all-envs` unless the file has one environment; refused with `-f` other
   than markdown, `--gantt` or `--run`. Default output
   `manuals/<file>-<env>-minimal.md`.
