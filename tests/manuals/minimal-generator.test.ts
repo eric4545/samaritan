@@ -3,6 +3,7 @@ import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
+import { generateSingleEnvManual } from '../../src/manuals/generator';
 import { generateMinimalManual } from '../../src/manuals/minimal-generator';
 import type { Operation } from '../../src/models/operation';
 import { parseOperation } from '../../src/operations/parser';
@@ -73,22 +74,23 @@ describe('generate manual --minimal (generateMinimalManual)', () => {
     assert.strictEqual(
       generateMinimalManual(op, 'staging'),
       [
-        '# Confirm the pods are running before the restart.',
+        '# 1. Check current pods',
+        '### note Confirm the pods are running before the restart.',
         'kubectl get pods -n web-staging -l app=web-server',
         '### expect contains: Running',
         '',
-        '# Restart deployment',
+        '# 2. Restart deployment',
         'kubectl rollout restart deployment/web-server -n web-staging',
         '### rollback',
         'kubectl rollout undo deployment/web-server -n web-staging',
         '',
-        '# Verify the restart',
+        '# 3. Verify the restart',
         '',
-        '## Wait for the rollout',
+        '## 3.1. Wait for the rollout',
         'kubectl rollout status deployment/web-server -n web-staging --timeout=300s',
         '### expect contains: successfully rolled out',
         '',
-        '## Check ready replicas',
+        '## 3.2. Check ready replicas',
         "kubectl get deployment web-server -n web-staging -o jsonpath='{.status.readyReplicas}'",
         '### expect equals 2',
         '',
@@ -121,7 +123,7 @@ describe('generate manual --minimal (generateMinimalManual)', () => {
     assert.ok(
       generateMinimalManual(op, 'production').endsWith(
         [
-          '# Announce in the production channel',
+          '# 4. Announce in the production channel',
           '1. Post this message in the release channel:',
           '```',
           '<!here> web-server restarted in web-production',
@@ -135,7 +137,7 @@ describe('generate manual --minimal (generateMinimalManual)', () => {
     );
   });
 
-  it('heading is the first line of the description, else the name', async () => {
+  it("heading is the step number and name; the description's first line is a `### note`", async () => {
     const md = await renderStaging(`
 steps:
   - name: Named only
@@ -146,8 +148,11 @@ steps:
       Second line is dropped.
     command: echo b
 `);
-    assert.ok(md.includes('# Named only\necho a'));
-    assert.ok(md.includes('# First line wins.\necho b'));
+    assert.ok(md.includes('# 1. Named only\necho a'), md);
+    assert.ok(
+      md.includes('# 2. Has description\n### note First line wins.\necho b'),
+      md,
+    );
     assert.ok(!md.includes('Second line'));
   });
 
@@ -164,8 +169,8 @@ steps:
       echo fenced
       \`\`\`
 `);
-    assert.ok(md.includes('# Multi\nkubectl get pods \\\n  -n web\n'));
-    assert.ok(md.includes('# Fenced\necho fenced'));
+    assert.ok(md.includes('# 1. Multi\nkubectl get pods \\\n  -n web\n'));
+    assert.ok(md.includes('# 2. Fenced\necho fenced'));
     assert.ok(!md.includes('```'));
   });
 
@@ -243,6 +248,91 @@ steps:
     assert.ok(!md.includes('production only'));
   });
 
+  describe("step numbers (the --env manual's and the run's labels)", () => {
+    it('a step `when:` leaves out keeps its number: the others do not shift', async () => {
+      const md = await renderStaging(`
+steps:
+  - name: First
+    command: echo one
+  - name: Production only
+    when: [production]
+    command: echo prod
+  - name: Third
+    command: echo three
+    sub_steps:
+      - name: Prod sub
+        when: [production]
+        command: echo prod-sub
+      - name: Staging sub
+        command: echo staging-sub
+        sub_steps:
+          - name: Deeper
+            command: echo deeper
+`);
+      assert.strictEqual(
+        md,
+        [
+          '# 1. First',
+          'echo one',
+          '',
+          '# 3. Third',
+          'echo three',
+          '',
+          '## 3.2. Staging sub',
+          'echo staging-sub',
+          '',
+          '## 3.2.1. Deeper',
+          'echo deeper',
+          '',
+        ].join('\n'),
+      );
+    });
+
+    it('the name resolves its variables; a multi-line name stays one line', async () => {
+      const md = await renderStaging(`
+steps:
+  - name: Deploy to \${NS}
+    variables: { PORT: 8080 }
+    command: echo deploy
+  - name: |
+      Check port
+      \${PORT}
+    variables: { PORT: 9090 }
+    command: echo check
+`);
+      assert.ok(md.includes('# 1. Deploy to web-staging\n'), md);
+      assert.ok(md.includes('# 2. Check port 9090\n'), md);
+    });
+
+    it('numbers match the `--env` manual for every example and environment', async () => {
+      const files = readdirSync('examples').filter((f) => f.endsWith('.yaml'));
+      let checked = 0;
+      for (const file of files) {
+        let op: Operation;
+        try {
+          op = await parseOperation(join('examples', file));
+        } catch {
+          continue;
+        }
+        for (const env of op.environments ?? []) {
+          const minimal = [
+            ...generateMinimalManual(op, env.name).matchAll(
+              /^#{1,2} (\d+(?:\.\d+)*)\. /gm,
+            ),
+          ].map((m) => m[1]);
+          const single = [
+            ...generateSingleEnvManual(op, env.name).matchAll(
+              /^#+ Step (\d+(?:\.\d+)*): /gm,
+            ),
+          ].map((m) => m[1]);
+          assert.deepStrictEqual(minimal, single, `${file} [${env.name}]`);
+          checked++;
+        }
+      }
+      assert.ok(checked > 20, `only ${checked} manuals checked`);
+    });
+  });
+
   describe('code blocks in description and instruction', () => {
     let md: string;
     before(async () => {
@@ -285,17 +375,17 @@ steps:
       assert.ok(!md.includes('~~~'), md);
     });
 
-    it('a description that is only a code block falls back to the name; its code is kept', async () => {
+    it('a description that is only a code block adds no note; its code is kept', async () => {
       assert.ok(
-        md.includes('# Desc starts with fence\nkubectl get pods\necho a\n'),
+        md.includes('# 1. Desc starts with fence\nkubectl get pods\necho a\n'),
         md,
       );
     });
 
-    it('heading is the first prose line; code in the description is kept as raw lines', async () => {
+    it("the description's first prose line is a note; its code is kept as raw lines", async () => {
       assert.ok(
         md.includes(
-          '# Check the pods first:\nkubectl get pods -n web-staging\necho b\n',
+          '# 2. Desc text then fence\n### note Check the pods first:\nkubectl get pods -n web-staging\necho b\n',
         ),
         md,
       );
@@ -344,7 +434,7 @@ steps:
       assert.strictEqual(
         md,
         [
-          '# announce',
+          '# 1. announce',
           '1. Post this message in the release channel:',
           '```',
           '<!here>',
@@ -355,7 +445,8 @@ steps:
           '```',
           '2. Reply in the same thread once it is done.',
           '',
-          '## Verify the session before the first command.',
+          '## 1.1. whoami',
+          '### note Verify the session before the first command.',
           'echo "$USER@$(hostname)"',
           '### expect contains: ops',
           '',
@@ -400,13 +491,13 @@ steps:
 `);
       assert.ok(
         md.includes(
-          '# search\n### note Paste this query in the log search UI:\n~~~text\nservice:web-server status:error | stats count by host\n~~~\n',
+          '# 1. search\n### note Paste this query in the log search UI:\n~~~text\nservice:web-server status:error | stats count by host\n~~~\n',
         ),
         md,
       );
       assert.ok(
         md.includes(
-          '# Ask the app team to confirm.\n```\nHi team, is web-staging healthy?\n```\necho asked\n',
+          '# 2. ask\n### note Ask the app team to confirm.\n```\nHi team, is web-staging healthy?\n```\necho asked\n',
         ),
         md,
       );
@@ -442,13 +533,13 @@ steps:
 `);
       assert.ok(
         md.includes(
-          '# tagged\necho one\necho two\necho three\necho four\necho five\n',
+          '# 1. tagged\necho one\necho two\necho three\necho four\necho five\n',
         ),
         md,
       );
       assert.ok(
         md.includes(
-          "# command field\ncat <<'EOF2' > notes.md\n```text\nnot a payload\n```\nEOF2\n",
+          "# 2. command field\ncat <<'EOF2' > notes.md\n```text\nnot a payload\n```\nEOF2\n",
         ),
         md,
       );
@@ -469,7 +560,7 @@ steps:
 `);
       assert.ok(
         md.includes(
-          '# nested\n1. Post this:\n````\nRun:\n```bash\necho hi\n```\n````\n',
+          '# 1. nested\n1. Post this:\n````\nRun:\n```bash\necho hi\n```\n````\n',
         ),
         md,
       );
@@ -484,7 +575,7 @@ steps:
       a \`\`\`\` b
       ~~~
 `);
-      assert.ok(md.includes('# tilde\n~~~\na ```` b\n~~~\n'), md);
+      assert.ok(md.includes('# 1. tilde\n~~~\na ```` b\n~~~\n'), md);
     });
 
     it('prose: wrapped lines join, each bullet is its own note, numbered items stay, blank lines drop', async () => {
@@ -503,7 +594,7 @@ steps:
       assert.ok(
         md.includes(
           [
-            '# prose',
+            '# 1. prose',
             '### note Take a snapshot named for the run start, so re-runs keep a stable name.',
             '### note - Create a test record',
             '### note * Delete it again',
@@ -540,7 +631,7 @@ steps:
       echo never-closed
 `);
       assert.ok(
-        md.includes('# unclosed\n### note ``` echo never-closed\n'),
+        md.includes('# 1. unclosed\n### note ``` echo never-closed\n'),
         md,
       );
     });
@@ -602,13 +693,13 @@ steps:
 `);
       assert.ok(
         md.includes(
-          '# Comment\ncurl -X POST https://example.com/notes -d "Output:\n~~~\nok\n~~~"\n',
+          '# 1. Comment\ncurl -X POST https://example.com/notes -d "Output:\n~~~\nok\n~~~"\n',
         ),
         md,
       );
       assert.ok(
         md.includes(
-          "# Heredoc\ncat <<'EOF2' > notes.md\n```\ncode\n```\nEOF2\n",
+          "# 2. Heredoc\ncat <<'EOF2' > notes.md\n```\ncode\n```\nEOF2\n",
         ),
         md,
       );
@@ -623,7 +714,7 @@ steps:
       echo wrapped
       \`\`\`
 `);
-      assert.ok(md.includes('# Wrapped\necho wrapped\n'));
+      assert.ok(md.includes('# 1. Wrapped\necho wrapped\n'));
     });
 
     it('rollback entries keep their expect and confirm (step and plan)', async () => {
@@ -716,7 +807,7 @@ steps:
           - command: echo prod-only-undo
             when: [production]
 `);
-      assert.strictEqual(md, '# Deploy\necho deploy\n');
+      assert.strictEqual(md, '# 1. Deploy\necho deploy\n');
     });
 
     it('keeps gates: "### if <condition>" and "### approval <approvers>"', async () => {
@@ -731,9 +822,14 @@ steps:
     if: \${ENV_NAME} == staging
     command: echo only-if
 `);
-      assert.ok(md.includes('# Approval gate\n### approval alice, bob\n'), md);
       assert.ok(
-        md.includes('# Conditional\n### if staging == staging\necho only-if\n'),
+        md.includes('# 1. Approval gate\n### approval alice, bob\n'),
+        md,
+      );
+      assert.ok(
+        md.includes(
+          '# 2. Conditional\n### if staging == staging\necho only-if\n',
+        ),
         md,
       );
     });

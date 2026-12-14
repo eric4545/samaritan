@@ -6,9 +6,10 @@ description: |
 
     samaritan generate manual minimal-manual.yaml --env staging --minimal
 
-  Each step becomes a one-line `#` heading (its description, or its name),
-  the raw command with variables resolved, and one `### expect` line per
-  check. Sub-steps use `##`. Rollbacks follow `### rollback`.
+  Each step becomes a one-line `# <number>. <name>` heading, its
+  description's first line as a `### note`, the raw command with variables
+  resolved, and one `### expect` line per check. Sub-steps use `##` and a
+  dotted number (`## 3.1.`). Rollbacks follow `### rollback`.
 
   A plain line is always a command. Instruction prose becomes a `### note`
   line (a numbered item stays as written), and a code block that is not

@@ -460,7 +460,7 @@ describe('Generate Command', () => {
       );
       assert.ok(
         md.startsWith(
-          '# Confirm the pods are running before the restart.\nkubectl get pods -n web-production -l app=web-server\n### expect contains: Running\n',
+          '# 1. Check current pods\n### note Confirm the pods are running before the restart.\nkubectl get pods -n web-production -l app=web-server\n### expect contains: Running\n',
         ),
         md,
       );
@@ -494,7 +494,7 @@ describe('Generate Command', () => {
       );
       assert.ok(staging.includes('-n web-staging'));
       assert.ok(!staging.includes('Announce'));
-      assert.ok(production.includes('# Announce in the production channel'));
+      assert.ok(production.includes('# 4. Announce in the production channel'));
     });
 
     it('a refusal exits non-zero with its reason on stderr', () => {

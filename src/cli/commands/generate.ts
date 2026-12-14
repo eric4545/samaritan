@@ -2549,7 +2549,7 @@ generateCommand
   )
   .option(
     '--minimal',
-    'Plain Markdown for one environment (--env or --all-envs): a one-line heading per step, raw commands with variables resolved, "### expect" and "### note" lines, non-shell code blocks (messages, queries) kept fenced; no tables or metadata',
+    'Plain Markdown for one environment (--env or --all-envs): a "# <number>. <name>" heading per step, raw commands with variables resolved, "### expect" and "### note" lines, non-shell code blocks (messages, queries) kept fenced; no tables or metadata',
   )
   .action(async (operation: string, options: GenerateOptions) => {
     try {

@@ -1,6 +1,7 @@
 import { renderExpectParts } from '../lib/assertions';
 import { normalizeConfirm } from '../lib/confirm';
 import { filterRollbackByEnv, hasRollbackContent } from '../lib/rollback';
+import { childStepLabel } from '../lib/step-position';
 import {
   mergeStepVariant,
   resolveDisplayText,
@@ -19,10 +20,12 @@ type Runnable = Pick<
 
 /**
  * Minimal Markdown manual (`generate manual --minimal`): one environment, a
- * one-line `#` heading per step, the raw command lines (no labels), and one
+ * one-line `# <number>. <name>` heading per step (`## 3.1. <name>` for a
+ * sub-step, numbered as the `--env` manual and the run), the description's
+ * first line as a `### note`, the raw command lines (no labels), and one
  * `### expect <check>` line per check. Built to be read raw or pasted into a
  * terminal; everything else (front matter, tables, emoji, PIC, evidence,
- * timeline, step numbers) is left out.
+ * timeline) is left out.
  *
  * Invariant: a plain line is a command. Commands (`command`, `script`, and a
  * `bash`/`sh`/`shell`/`zsh`/`ksh` code block in an instruction or
@@ -73,16 +76,22 @@ export function generateMinimalManual(
     if (confirm) lines.push(`### confirm ${joinLines(confirm.prompt)}`);
   }
 
-  function renderStep(step: Step, depth: number): void {
+  /**
+   * `label` is the step's number in the `--env` manual and the run (`3`,
+   * `3.1`): from its position among ALL its siblings, so a step `when:`
+   * leaves out keeps the others' numbers.
+   */
+  function renderStep(step: Step, label: string): void {
     const s = mergeStepVariant(step, envName);
-    // The heading is the description's first prose line; a code block in the
-    // description is content, so its lines follow the heading raw.
+    const name = joinLines(resolve(s.name, s.variables));
+    const level = label.includes('.') ? '##' : '#';
+    const lines = [`${level} ${label}. ${name}`];
+    if (s.if) lines.push(`### if ${joinLines(resolve(s.if, s.variables))}`);
+    // The description's first prose line is a note; its code blocks follow.
     const desc = splitDescription(
       s.description ? resolve(s.description, s.variables) : '',
     );
-    const heading = desc.heading || joinLines(resolve(s.name, s.variables));
-    const lines = [`${depth === 0 ? '#' : '##'} ${heading}`];
-    if (s.if) lines.push(`### if ${joinLines(resolve(s.if, s.variables))}`);
+    if (desc.summary) lines.push(`### note ${desc.summary}`);
     lines.push(...desc.code);
     pushRunnable(lines, s, s.variables);
     if (s.type === 'approval') {
@@ -101,11 +110,11 @@ export function generateMinimalManual(
     }
     blocks.push(lines.join('\n'));
 
-    for (const sub of step.sub_steps ?? []) {
+    (step.sub_steps ?? []).forEach((sub, k) => {
       if (shouldRenderStepForEnvironment(sub, envName)) {
-        renderStep(sub, depth + 1);
+        renderStep(sub, childStepLabel(label, k));
       }
-    }
+    });
   }
 
   /** A rollback entry (already env-filtered) and its sub-steps, raw. */
@@ -115,9 +124,11 @@ export function generateMinimalManual(
     for (const sub of rb.sub_steps ?? []) pushRollback(lines, sub, vars);
   }
 
-  for (const step of operation.steps ?? []) {
-    if (shouldRenderStepForEnvironment(step, envName)) renderStep(step, 0);
-  }
+  (operation.steps ?? []).forEach((step, k) => {
+    if (shouldRenderStepForEnvironment(step, envName)) {
+      renderStep(step, childStepLabel('', k));
+    }
+  });
 
   // Operation-level rollback plan: only the explicit `rollback.steps`.
   // Per-step rollbacks (aggregated or not) are already shown under each step.
@@ -292,21 +303,21 @@ function trimBlankLines(lines: string[]): string[] {
 }
 
 /**
- * Split a description into its heading (the first non-empty line outside any
+ * Split a description into its summary (the first non-empty line outside any
  * code block) and its code blocks, rendered as in an instruction. Other prose
- * is dropped: the heading stays one line.
+ * is dropped: the summary stays one line.
  */
-function splitDescription(text: string): { heading: string; code: string[] } {
-  let heading = '';
+function splitDescription(text: string): { summary: string; code: string[] } {
+  let summary = '';
   const code: string[] = [];
   for (const seg of splitCodeBlocks(text)) {
     if (seg.kind === 'code') {
       code.push(...renderCodeBlock(seg.opener, seg.lines));
-    } else if (!heading) {
-      heading = seg.lines.find((l) => l.trim())?.trim() ?? '';
+    } else if (!summary) {
+      summary = seg.lines.find((l) => l.trim())?.trim() ?? '';
     }
   }
-  return { heading, code };
+  return { summary, code };
 }
 
 /** A check value keeps every line: newlines become a literal `\n`. */

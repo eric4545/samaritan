@@ -222,9 +222,11 @@ directory or example ships with this repo today.
 - `--resolve-vars` — substitute `${VAR}` against the selected env's variables at
   generation time.
 - `--minimal` — a third Markdown layout (`src/manuals/minimal-generator.ts`):
-  one environment, a one-line `#` heading per step (first description line
-  outside a code block, else the name; sub-steps `##`; a description's code
-  block lines follow raw), `### if <cond>`, instruction prose as numbered
+  one environment, a one-line `# <number>. <name>` heading per step
+  (sub-steps `## 3.1. <name>`; the numbers of the `--env` manual and `run`,
+  so a step `when:` leaves out keeps the others' numbers), `### if <cond>`,
+  the description's first prose line as `### note <line>` then its code
+  blocks, instruction prose as numbered
   items (as written) or `### note <paragraph>` lines (an instruction is never
   a command), command lines (only a whole-command fence removed),
   variables always resolved, `### approval <approvers>`, one
@@ -236,7 +238,7 @@ directory or example ships with this repo today.
   plain command lines; any other (untagged, `text`, `markdown`, …) is a paste
   target and keeps its fence, byte-exact. Invariant: every unmarked plain line
   is a command. No tables, front
-  matter, step numbers, PIC or evidence. Needs `--env` (must be declared) or
+  matter, PIC or evidence. Needs `--env` (must be declared) or
   `--all-envs` unless the file has one environment; refused with `-f` other
   than markdown, `--gantt` or `--run`. Default output
   `manuals/<file>-<env>-minimal.md`.

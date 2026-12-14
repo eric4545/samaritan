@@ -134,10 +134,16 @@ All notable changes to this project are documented here. This project follows
   `{ background: true }` and name a resource `$NAME` (`from_assignment`).
 
 - **A minimal Markdown manual.** `generate manual --env <name> --minimal`
-  writes a plain cheat sheet: a one-line `#` heading per step, the raw
-  command with variables resolved, and one `### expect <check>` line per
-  check, plus `### rollback` commands. No code fences, tables, front matter,
-  labels or step numbers. Gates stay visible (`### if`, `### approval`,
+  writes a plain cheat sheet: a one-line `# 3. <name>` heading per step
+  (`## 3.1. <name>` for a sub-step, the numbers of the `--env` manual and
+  the run), the raw command with variables resolved, and one
+  `### expect <check>` line per check, plus `### rollback` commands. No
+  tables, front matter or labels. A plain line is always a command:
+  description and instruction prose are `### note` lines (numbered items as
+  written), and a code block that is not shell, such as a message to post
+  or a query to paste into a UI, keeps its fence, so it copies byte-exact
+  from the raw file and a rendered page and never runs if pasted into the
+  shell by mistake. Gates stay visible (`### if`, `### approval`,
   `### confirm`), and rollback entries keep their own checks. Works with
   `--all-envs`; a file with one environment needs no `--env`, and an
   undeclared one is refused. See `docs/generating-manuals.md` and
@@ -309,19 +315,6 @@ All notable changes to this project are documented here. This project follows
   `link` without a URL, an image type given inline text.
 
 ### Changed
-
-- **`--minimal` manuals: a plain line is always a command.** A code block in
-  an instruction or description that is not shell (untagged, `text`,
-  `markdown`, …), such as a message to post or a query to paste into a UI,
-  now keeps its fence instead of turning into plain lines. It copies
-  byte-exact from the raw file and from a rendered page, where a
-  `[label](url)` used to become a link and `<!here>` vanished as HTML, and a
-  payload pasted into the shell by mistake no longer runs as commands.
-  `bash`/`sh`/`shell`/`zsh`/`ksh` blocks stay plain command lines. Instruction
-  prose is a numbered item as written, or a `### note` line; an instruction
-  that only holds a command now renders as a note too (move it to
-  `command:`). Tools reading a minimal manual can take every unmarked line
-  as a command.
 
 - **`validate` errors on every `needs` that can never be met**: a name that
   matches no step (was a warning), a dependency `when:` leaves out of an
