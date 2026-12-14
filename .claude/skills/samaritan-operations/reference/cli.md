@@ -236,8 +236,12 @@ directory or example ships with this repo today.
   `script:` is the line `bash <path>` (vars resolved). A code block in an
   instruction or description tagged `bash`/`sh`/`shell`/`zsh`/`ksh` renders as
   plain command lines; any other (untagged, `text`, `markdown`, …) is a paste
-  target and keeps its fence, byte-exact. Invariant: every unmarked plain line
-  is a command. No tables, front
+  target and keeps a fence (lengthened past any fence-like payload line;
+  pairing as CommonMark: a fence line indented > 3 past the opener is
+  content), text as parsed. Invariant: every unmarked plain line is a
+  command. A fence is NOT shell-safe: pasted into bash, a fenced block runs
+  (backtick command substitution, or line by line); only `#`/`###` lines are
+  comments. No tables, front
   matter, PIC or evidence. Needs `--env` (must be declared) or
   `--all-envs` unless the file has one environment; refused with `-f` other
   than markdown, `--gantt` or `--run`. Default output

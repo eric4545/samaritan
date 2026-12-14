@@ -30,10 +30,10 @@ type Runnable = Pick<
  * Invariant: a plain line is a command. Commands (`command`, `script`, and a
  * `bash`/`sh`/`shell`/`zsh`/`ksh` code block in an instruction or
  * description) are plain lines. Any other code block (a message to post, a
- * query to paste into a UI) is a paste target and keeps its fence, so it
- * copies byte-exact from the raw and the rendered view and a mis-paste never
- * reaches the shell as commands. Instruction prose is a numbered item as
- * written, or a `### note` line.
+ * query to paste into a UI) is a paste target and keeps a fence, so it is
+ * visibly not a command and a rendered page shows its text literally.
+ * Instruction prose is a numbered item as written, or a `### note` line. A
+ * fence does NOT make a mis-paste safe: a shell runs the lines inside it.
  *
  * Variables are always substituted (env + step variables), so commands paste
  * as-is, except where a step sets `options.substitute_vars: false`.
@@ -172,20 +172,34 @@ function parseOpener(line: string): FenceOpener | undefined {
   };
 }
 
-/** A closing fence for `fence`: only its character, at least as many, on the line. */
-function closesFence(line: string, fence: string): boolean {
-  const trimmed = line.trim();
-  if (trimmed.length < fence.length) return false;
-  for (const c of trimmed) if (c !== fence[0]) return false;
+/**
+ * A closing fence for `opener` (CommonMark): only its character, at least as
+ * many, indented at most 3 columns past the opener. A line indented deeper is
+ * content: a fence inside a payload must not end it.
+ */
+function closesFence(line: string, opener: FenceOpener): boolean {
+  const body = line.trimStart();
+  if (line.length - body.length > opener.indent + 3) return false;
+  const trimmed = body.trimEnd();
+  if (trimmed.length < opener.fence.length) return false;
+  for (const c of trimmed) if (c !== opener.fence[0]) return false;
   return true;
 }
 
-/** Lines of `text` without a fence that opens its first and closes its last line. */
+const COMMAND_FENCES = ['```', '~~~'] as const;
+
+/**
+ * Lines of `command` without a fence that opens its first and closes its last
+ * line. A command keeps its own, older rule: the first line STARTS with
+ * ```` ``` ```` or `~~~` and the last line is exactly that marker. A command
+ * is code, so a fence line inside it (heredoc, quoted string) is content.
+ */
 function stripWrappingFence(text: string): string[] {
   const lines = trimBlankLines(text.split('\n'));
   const last = lines.length - 1;
-  const opener = parseOpener(lines[0] ?? '');
-  return last >= 1 && opener && closesFence(lines[last], opener.fence)
+  const first = (lines[0] ?? '').trimStart();
+  const marker = COMMAND_FENCES.find((m) => first.startsWith(m));
+  return last >= 1 && marker && lines[last].trim() === marker
     ? lines.slice(1, last)
     : lines;
 }
@@ -203,18 +217,25 @@ function splitCodeBlocks(text: string): Segment[] {
   const lines = text.split('\n');
   const segments: Segment[] = [];
   let prose: string[] = [];
-  // The shortest fence of each character found to have no closer after some
-  // line: a later opener as long has none either. Each failed search lowers
-  // it, so the scan stays linear in the text for any fence length.
-  const noCloserFrom: Record<string, number> = { '`': Infinity, '~': Infinity };
+  // Openers already found to have no closer below them. A later opener of
+  // the same character, at least as long and indented no deeper, has none
+  // either (its closers are a subset), so it is prose without a search.
+  const unclosed: FenceOpener[] = [];
+  const knownUnclosed = (o: FenceOpener) =>
+    unclosed.some(
+      (u) =>
+        u.fence[0] === o.fence[0] &&
+        u.fence.length <= o.fence.length &&
+        u.indent >= o.indent,
+    );
   for (let i = 0; i < lines.length; i++) {
     const opener = parseOpener(lines[i]);
     let close = -1;
-    if (opener && opener.fence.length < noCloserFrom[opener.fence[0]]) {
+    if (opener && !knownUnclosed(opener)) {
       for (let j = i + 1; j < lines.length && close === -1; j++) {
-        if (closesFence(lines[j], opener.fence)) close = j;
+        if (closesFence(lines[j], opener)) close = j;
       }
-      if (close === -1) noCloserFrom[opener.fence[0]] = opener.fence.length;
+      if (close === -1) unclosed.push(opener);
     }
     if (!opener || close === -1) {
       prose.push(lines[i]);
@@ -246,14 +267,25 @@ const SHELL_LANGUAGES = new Set(['bash', 'sh', 'shell', 'zsh', 'ksh']);
 
 /**
  * A shell block is commands: its lines, plain. Any other block (untagged,
- * `text`, `markdown`, `json`, …) is a paste target: fenced, byte-exact. Its
- * content cannot hold a closer of its own fence (pairing would have closed it
- * there), so the authored fence is re-used as is.
+ * `text`, `markdown`, `json`, …) is a paste target: fenced at column 0, its
+ * content as parsed. The fence is longer than any run of its character that
+ * starts a content line: in CommonMark a fence line indented more than 3
+ * columns is content, but a simpler checker that trims lines or toggles on
+ * every fence-like line must not end the block early either.
  */
 function renderCodeBlock(opener: FenceOpener, lines: string[]): string[] {
   const language = opener.info.split(/\s/)[0].toLowerCase();
   if (SHELL_LANGUAGES.has(language)) return trimBlankLines(lines);
-  return [`${opener.fence}${opener.info}`, ...lines, opener.fence];
+  const char = opener.fence[0];
+  let longest = 0;
+  for (const line of lines) {
+    const body = line.trimStart();
+    let run = 0;
+    while (body[run] === char) run++;
+    longest = Math.max(longest, run);
+  }
+  const fence = char.repeat(Math.max(opener.fence.length, longest + 1));
+  return [`${fence}${opener.info}`, ...lines, fence];
 }
 
 const NUMBERED_ITEM = /^\d+[.)]\s/;

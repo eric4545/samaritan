@@ -236,11 +236,25 @@ the numbers of the `--env` manual and of `run` (`--from-step 3.1`).
 **A plain line is always a command.** Everything else is marked: headings
 (`#`, `##`), `###` lines, numbered items, or a fence. A code block that is
 not shell, such as a message to post or a query to paste into a search UI, is
-a *paste target* and keeps its fence. It then copies byte-exact from the raw
-file and from a rendered page (where a `[label](url)` would otherwise become
-a link, and a token like `<!here>` would vanish as HTML). Pasted into the shell
-by mistake, its lines do not run as commands. Tools that read the manual can
-take every unmarked line as a command, with no guessing.
+a *paste target* and keeps a fence, so it is visibly not a command. A
+rendered page shows its text literally, so copying it there gives the same
+text as the raw file: a `[label](url)` stays text instead of becoming a link,
+and a token like `<!here>` stays visible instead of vanishing as HTML. Tools
+that read the manual can take every unmarked line as a command, with no
+guessing.
+
+The text is the block as the operation defines it once parsed: `${VAR}`
+resolved (unless `substitute_vars: false`) and the fence's own indentation
+removed. The YAML parser has already normalized line endings (CRLF to LF),
+so a block authored with CRLF does not keep them.
+
+::: warning A fence does not make a mis-paste safe
+Pasted into a shell, a fenced block still runs: with a ```` ``` ```` fence
+the backticks start command substitution around the payload, and with a `~~~`
+fence each payload line runs as a command. Only `#` and `###` lines are
+shell comments. A numbered item (`1. …`) is not a comment either: if it holds
+`;`, `&&`, `|` or `$( … )`, a shell runs those parts.
+:::
 
 ```bash
 samaritan generate manual minimal-manual.yaml --env staging --minimal
@@ -272,7 +286,7 @@ kubectl rollout status deployment/web-server -n web-staging --timeout=300s
 | Description | Its first line outside a code block as `### note <line>`, then its code blocks (rendered as below). Other description prose is left out |
 | `if:` | `### if <condition>`, right under the heading |
 | `instruction` | Prose: a numbered item (`1.`, `1)`) as written, any other paragraph or bullet as one `### note <text>` line. An instruction is never a command (the run never pastes it): put a command in `command:` |
-| Code block in an `instruction` or description | Tagged `bash`, `sh`, `shell`, `zsh` or `ksh`: its lines, plain (commands). Untagged or any other tag (`text`, `markdown`, `json`, …): kept in its fence, byte-exact, dedented to the fence |
+| Code block in an `instruction` or description | Tagged `bash`, `sh`, `shell`, `zsh` or `ksh`: its lines, plain (commands). Untagged or any other tag (`text`, `markdown`, `json`, …): kept in a fence, its text as parsed (variables resolved, the fence's indentation removed). The fence is lengthened past any fence-like line in the payload. Fences pair as in CommonMark: a fence line indented more than 3 columns past the opener is content |
 | `command` | The raw lines. Only a fence around the whole command is removed: a fence line inside it (a heredoc, a quoted string) is content |
 | Variables | Always resolved, in commands, checks and `script:` paths (`substitute_vars: false` keeps them literal) |
 | `script` | One line: `bash <path>`. The path is relative to the operation file |

@@ -21,6 +21,14 @@ async function renderStaging(body: string): Promise<string> {
   return generateMinimalManual(await parseOperation(file), 'staging');
 }
 
+/** CommonMark closing fence for `fence`: indented ≤ 3, only its character, as long. */
+function isCloser(line: string, fence: string, maxIndent = 3): boolean {
+  const body = line.trimStart();
+  if (line.length - body.length > maxIndent) return false;
+  const t = body.trimEnd();
+  return t.length >= fence.length && [...t].every((c) => c === fence[0]);
+}
+
 /**
  * The lines of a minimal manual outside its fences that are not a heading, a
  * `###` line or a numbered item: what a reader would take for a command.
@@ -31,11 +39,7 @@ function plainLinesOutsideFences(md: string): string[] {
   let open: string | undefined;
   for (const line of md.split('\n')) {
     if (open) {
-      const t = line.trim();
-      const marker = open[0];
-      if (t.length >= open.length && [...t].every((c) => c === marker)) {
-        open = undefined;
-      }
+      if (isCloser(line, open)) open = undefined;
       continue;
     }
     const opener = /^(`{3,}|~{3,})/.exec(line);
@@ -46,24 +50,52 @@ function plainLinesOutsideFences(md: string): string[] {
   return plain;
 }
 
-const SHELL_FENCE_INFO =
-  /^(\s*(?:`{3,}|~{3,})\s*)(?:bash|sh|shell|zsh|ksh)\b/gim;
+/** What every command line becomes in `commandsAsSentinel`. */
+const COMMAND_SENTINEL = 'sam-command-line';
+const SCRIPT_SENTINEL = 'sam-script.sh';
+const SHELL_OPENER = /^(\s*)(`{3,}|~{3,})\s*(?:bash|sh|shell|zsh|ksh)\b/i;
+
+/** `text` with the content of every closed shell-tagged block replaced by the sentinel. */
+function shellBlocksAsSentinel(text: string): string {
+  const lines = text.split('\n');
+  for (let i = 0; i < lines.length; i++) {
+    const m = SHELL_OPENER.exec(lines[i]);
+    if (!m || (m[2][0] === '`' && lines[i].slice(m[0].length).includes('`'))) {
+      continue;
+    }
+    const indent = m[1].length;
+    let close = i + 1;
+    while (close < lines.length && !isCloser(lines[close], m[2], indent + 3)) {
+      close++;
+    }
+    if (close === lines.length) continue; // unclosed: prose
+    for (let k = i + 1; k < close; k++) lines[k] = `${m[1]}${COMMAND_SENTINEL}`;
+    i = close;
+  }
+  return lines.join('\n');
+}
 
 /**
- * The operation with every command taken out: `command` / `script` dropped
- * everywhere (steps, sub-steps, variants, rollbacks), and shell-tagged code
- * blocks in instructions and descriptions retagged as `text`.
+ * The operation with every command replaced by a sentinel line: `command`
+ * and the content of shell-tagged blocks in instructions and descriptions
+ * become `sam-command-line`, `script` becomes `sam-script.sh`, everywhere
+ * (steps, sub-steps, variants, rollbacks). The shell blocks keep their tag,
+ * so they still go through the generator's shell path.
  */
-function withoutCommands<T>(value: T): T {
-  if (Array.isArray(value)) return value.map(withoutCommands) as T;
+function commandsAsSentinel<T>(value: T): T {
+  if (Array.isArray(value)) return value.map(commandsAsSentinel) as T;
   if (!value || typeof value !== 'object') return value;
   const out: Record<string, unknown> = {};
   for (const [key, v] of Object.entries(value)) {
-    if (key === 'command' || key === 'script') continue;
-    out[key] =
-      (key === 'instruction' || key === 'description') && typeof v === 'string'
-        ? v.replace(SHELL_FENCE_INFO, '$1text')
-        : withoutCommands(v);
+    if (key === 'command' && typeof v === 'string') out[key] = COMMAND_SENTINEL;
+    else if (key === 'script' && typeof v === 'string')
+      out[key] = SCRIPT_SENTINEL;
+    else if (
+      (key === 'instruction' || key === 'description') &&
+      typeof v === 'string'
+    ) {
+      out[key] = shellBlocksAsSentinel(v);
+    } else out[key] = commandsAsSentinel(v);
   }
   return out as T;
 }
@@ -649,9 +681,10 @@ steps:
       assert.ok(md.includes('```\nDeploying ${HOST}\n```\n'), md);
     });
 
-    it('invariant over examples/: with commands removed, no plain line is left outside a fence', async () => {
+    it('invariant over examples/: every plain line outside a fence is a command', async () => {
       const files = readdirSync('examples').filter((f) => f.endsWith('.yaml'));
       let checked = 0;
+      let commandLines = 0;
       for (const file of files) {
         let op: Operation;
         try {
@@ -662,14 +695,70 @@ steps:
         for (const env of op.environments ?? []) {
           // Every manual's fences are balanced.
           plainLinesOutsideFences(generateMinimalManual(op, env.name));
-          const leftover = plainLinesOutsideFences(
-            generateMinimalManual(withoutCommands(op), env.name),
+          const plain = plainLinesOutsideFences(
+            generateMinimalManual(commandsAsSentinel(op), env.name),
           );
-          assert.deepStrictEqual(leftover, [], `${file} [${env.name}]`);
+          const notCommands = plain.filter(
+            (l) =>
+              l.trim() !== COMMAND_SENTINEL && l !== `bash ${SCRIPT_SENTINEL}`,
+          );
+          assert.deepStrictEqual(notCommands, [], `${file} [${env.name}]`);
+          commandLines += plain.length;
           checked++;
         }
       }
       assert.ok(checked > 20, `only ${checked} manuals checked`);
+      assert.ok(commandLines > 100, `only ${commandLines} command lines seen`);
+    });
+
+    it('a shell block inside a text block stays payload (a 4-space-indented fence line does not close it)', async () => {
+      const md = await renderStaging(`
+steps:
+  - name: post
+    instruction: |
+      \`\`\`text
+      Reply with this snippet:
+          \`\`\`
+      \`\`\`bash
+      printf 'payload-line\\n'
+      \`\`\`
+      \`\`\`
+`);
+      assert.strictEqual(
+        md,
+        [
+          '# 1. post',
+          '````text',
+          'Reply with this snippet:',
+          '    ```',
+          '```bash',
+          "printf 'payload-line\\n'",
+          '````',
+          '### note ```',
+          '',
+        ].join('\n'),
+      );
+      assert.deepStrictEqual(plainLinesOutsideFences(md), []);
+    });
+
+    it('the emitted fence outruns every fence-like line in the payload, so a line-toggling checker cannot end it early', async () => {
+      const md = await renderStaging(`
+steps:
+  - name: deep
+    instruction: |
+      1. Post this:
+        \`\`\`
+        quoted:
+             \`\`\`
+        \`\`\`
+`);
+      // "     ```" is content in CommonMark (more than 3 columns past the
+      // opener), but a checker that trims lines would take it for a closer.
+      assert.strictEqual(
+        md,
+        '# 1. deep\n1. Post this:\n````\nquoted:\n     ```\n````\n',
+      );
+      assert.deepStrictEqual(plainLinesOutsideFences(md), []);
     });
   });
 
@@ -715,6 +804,34 @@ steps:
       \`\`\`
 `);
       assert.ok(md.includes('# 1. Wrapped\necho wrapped\n'));
+    });
+
+    it('`command:` keeps its wrapping-fence rule: exact ``` or ~~~ closer only', async () => {
+      const md = await renderStaging(`
+steps:
+  - name: longer closer
+    command: |
+      \`\`\`bash
+      echo a
+      \`\`\`\`
+  - name: backtick in info
+    command: |
+      \`\`\`bash\`x
+      echo b
+      \`\`\`
+  - name: four backtick wrap
+    command: |
+      \`\`\`\`bash
+      echo c
+      \`\`\`\`
+`);
+      // Pinned to the behaviour before paste targets were fenced.
+      assert.ok(md.includes('# 1. longer closer\n```bash\necho a\n````\n'), md);
+      assert.ok(md.includes('# 2. backtick in info\necho b\n'), md);
+      assert.ok(
+        md.includes('# 3. four backtick wrap\n````bash\necho c\n````\n'),
+        md,
+      );
     });
 
     it('rollback entries keep their expect and confirm (step and plan)', async () => {

@@ -13,8 +13,9 @@ description: |
 
   A plain line is always a command. Instruction prose becomes a `### note`
   line (a numbered item stays as written), and a code block that is not
-  shell, such as the message the last step posts, keeps its fence so it
-  copies exactly and never runs if pasted into the shell by mistake.
+  shell, such as the message the last step posts, keeps a fence, so it is
+  visibly not a command and a rendered page shows its text literally. A
+  fence does not stop a shell from running the block if it is pasted there.
 
 environments:
   - name: staging
