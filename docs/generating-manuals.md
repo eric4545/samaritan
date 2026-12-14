@@ -230,7 +230,16 @@ The `--env` format renders `## Step N: <name>` headings, `**Command**`/`**Verify
 ## Minimal Markdown (`--minimal`)
 
 A plain cheat sheet for one environment, to read raw or paste from a terminal:
-no code fences, tables, front matter, labels or step numbers.
+no tables, front matter, labels or step numbers.
+
+**A plain line is always a command.** Everything else is marked: headings
+(`#`, `##`), `###` lines, numbered items, or a fence. A code block that is
+not shell, such as a message to post or a query to paste into a search UI, is
+a *paste target* and keeps its fence. It then copies byte-exact from the raw
+file and from a rendered page (where a `[label](url)` would otherwise become
+a link, and a token like `<!here>` would vanish as HTML). Pasted into the shell
+by mistake, its lines do not run as commands. Tools that read the manual can
+take every unmarked line as a command, with no guessing.
 
 ```bash
 samaritan generate manual minimal-manual.yaml --env staging --minimal
@@ -258,9 +267,10 @@ kubectl rollout status deployment/web-server -n web-staging --timeout=300s
 | Part of a step | Renders as |
 |---|---|
 | Heading | `#` + the first line of the description outside a code block, or the name. Sub-steps use `##` |
-| Code block in the description | Its lines, raw, under the heading. Other description prose is left out |
+| Description | Only its code blocks (rendered as below), under the heading. Other description prose is left out |
 | `if:` | `### if <condition>`, right under the heading |
-| `instruction` | The raw lines, with matched ```` ``` ```` / `~~~` fence pairs removed |
+| `instruction` | Prose: a numbered item (`1.`, `1)`) as written, any other paragraph or bullet as one `### note <text>` line. An instruction is never a command (the run never pastes it): put a command in `command:` |
+| Code block in an `instruction` or description | Tagged `bash`, `sh`, `shell`, `zsh` or `ksh`: its lines, plain (commands). Untagged or any other tag (`text`, `markdown`, `json`, …): kept in its fence, byte-exact, dedented to the fence |
 | `command` | The raw lines. Only a fence around the whole command is removed: a fence line inside it (a heredoc, a quoted string) is content |
 | Variables | Always resolved, in commands, checks and `script:` paths (`substitute_vars: false` keeps them literal) |
 | `script` | One line: `bash <path>`. The path is relative to the operation file |
@@ -278,9 +288,36 @@ environment the file does not declare is refused. Without `-o` it writes
 is a Markdown layout only, so `-f confluence|adf|html`, `--gantt` and `--run`
 are refused.
 
+In production the example's last step posts a message. Its instruction
+
+````yaml
+instruction: |
+  1. Post this message in the release channel:
+
+  ```
+  <!here> web-server restarted in ${NAMESPACE}
+  [Change] [OPS-0000](https://tickets.example.com/browse/OPS-0000)
+  ```
+
+  2. Reply in the same thread once the error rate is back to normal.
+````
+
+renders as
+
+````markdown
+# Announce in the production channel
+1. Post this message in the release channel:
+```
+<!here> web-server restarted in web-production
+[Change] [OPS-0000](https://tickets.example.com/browse/OPS-0000)
+```
+2. Reply in the same thread once the error rate is back to normal.
+````
+
 Rendered by a Markdown viewer (GitHub, VitePress), consecutive command lines
 join into one paragraph, and a `#` comment inside a command becomes a heading.
-Use `--env` without `--minimal` when the manual will be read rendered.
+Paste targets stay intact either way. Use `--env` without `--minimal` when the
+manual will be read rendered.
 
 ## Complete example
 

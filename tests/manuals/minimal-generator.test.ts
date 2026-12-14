@@ -1,9 +1,10 @@
 import assert from 'node:assert';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, before, describe, it } from 'node:test';
 import { generateMinimalManual } from '../../src/manuals/minimal-generator';
+import type { Operation } from '../../src/models/operation';
 import { parseOperation } from '../../src/operations/parser';
 
 const dir = mkdtempSync(join(tmpdir(), 'sam-minimal-'));
@@ -17,6 +18,53 @@ async function renderStaging(body: string): Promise<string> {
   const file = join(dir, `op-${Math.random().toString(36).slice(2)}.yaml`);
   writeFileSync(file, `name: t\nversion: 1.0.0\n${ENVIRONMENTS}\n${body}`);
   return generateMinimalManual(await parseOperation(file), 'staging');
+}
+
+/**
+ * The lines of a minimal manual outside its fences that are not a heading, a
+ * `###` line or a numbered item: what a reader would take for a command.
+ * Fails on a fence that is never closed.
+ */
+function plainLinesOutsideFences(md: string): string[] {
+  const plain: string[] = [];
+  let open: string | undefined;
+  for (const line of md.split('\n')) {
+    if (open) {
+      const t = line.trim();
+      const marker = open[0];
+      if (t.length >= open.length && [...t].every((c) => c === marker)) {
+        open = undefined;
+      }
+      continue;
+    }
+    const opener = /^(`{3,}|~{3,})/.exec(line);
+    if (opener) open = opener[1];
+    else if (!/^(\s*$|#{1,3} |\d+[.)] )/.test(line)) plain.push(line);
+  }
+  assert.strictEqual(open, undefined, `unclosed fence in:\n${md}`);
+  return plain;
+}
+
+const SHELL_FENCE_INFO =
+  /^(\s*(?:`{3,}|~{3,})\s*)(?:bash|sh|shell|zsh|ksh)\b/gim;
+
+/**
+ * The operation with every command taken out: `command` / `script` dropped
+ * everywhere (steps, sub-steps, variants, rollbacks), and shell-tagged code
+ * blocks in instructions and descriptions retagged as `text`.
+ */
+function withoutCommands<T>(value: T): T {
+  if (Array.isArray(value)) return value.map(withoutCommands) as T;
+  if (!value || typeof value !== 'object') return value;
+  const out: Record<string, unknown> = {};
+  for (const [key, v] of Object.entries(value)) {
+    if (key === 'command' || key === 'script') continue;
+    out[key] =
+      (key === 'instruction' || key === 'description') && typeof v === 'string'
+        ? v.replace(SHELL_FENCE_INFO, '$1text')
+        : withoutCommands(v);
+  }
+  return out as T;
 }
 
 describe('generate manual --minimal (generateMinimalManual)', () => {
@@ -48,7 +96,7 @@ describe('generate manual --minimal (generateMinimalManual)', () => {
     );
   });
 
-  it('has no code fences, tables, front matter, labels or step numbers', async () => {
+  it('a shell-only runbook has no code fences, tables, front matter, labels or step numbers', async () => {
     const op = await parseOperation('examples/deployment.yaml');
     const md = generateMinimalManual(op, 'production');
     for (const banned of [
@@ -71,10 +119,19 @@ describe('generate manual --minimal (generateMinimalManual)', () => {
       'production-only step hidden in staging',
     );
     assert.ok(
-      generateMinimalManual(op, 'production').includes(
-        '# Announce in the production channel\nPost "web-server restarted" in the release channel.',
+      generateMinimalManual(op, 'production').endsWith(
+        [
+          '# Announce in the production channel',
+          '1. Post this message in the release channel:',
+          '```',
+          '<!here> web-server restarted in web-production',
+          '[Change] [OPS-0000](https://tickets.example.com/browse/OPS-0000)',
+          '```',
+          '2. Reply in the same thread once the error rate is back to normal.',
+          '',
+        ].join('\n'),
       ),
-      'production-only step and its instruction shown in production',
+      'production-only step shown in production, its message fenced',
     );
   });
 
@@ -223,7 +280,7 @@ steps:
 `);
     });
 
-    it('never writes a fence marker anywhere', async () => {
+    it('a shell-tagged block is commands: no fence marker is written', async () => {
       assert.ok(!md.includes('```'), md);
       assert.ok(!md.includes('~~~'), md);
     });
@@ -245,19 +302,283 @@ steps:
       assert.ok(!md.includes('Look for Running.'), 'later prose is dropped');
     });
 
-    it('instruction code blocks lose their fences, keep their lines (step and rollback)', async () => {
+    it('instruction shell blocks stay plain lines; the prose around them is a `### note` (step and rollback)', async () => {
       assert.ok(
         md.includes(
-          'Run this on the bastion:\nkubectl rollout restart deployment/web-server -n web-staging\nThen wait 2 minutes.',
+          '### note Run this on the bastion:\nkubectl rollout restart deployment/web-server -n web-staging\n### note Then wait 2 minutes.\n',
         ),
         md,
       );
       assert.ok(
         md.includes(
-          '### rollback\nUndo:\nkubectl rollout undo deployment/web-server -n web-staging',
+          '### rollback\n### note Undo:\nkubectl rollout undo deployment/web-server -n web-staging\n',
         ),
         md,
       );
+    });
+  });
+
+  describe('paste targets are fenced; plain lines are commands only', () => {
+    it('a message payload renders inside a fence, byte-exact, `<!here>` kept', async () => {
+      const md = await renderStaging(`
+steps:
+  - name: announce
+    instruction: |
+      1. Post this message in the release channel:
+
+      \`\`\`
+      <!here>
+      [Change] Restart web-server — OPS-0000 \${ENV_NAME}
+         indented line, trailing spaces kept   
+
+      last line
+      \`\`\`
+
+      2. Reply in the same thread once it is done.
+    sub_steps:
+      - name: whoami
+        description: Verify the session before the first command.
+        command: echo "$USER@$(hostname)"
+        expect: { contains: ops }
+`);
+      assert.strictEqual(
+        md,
+        [
+          '# announce',
+          '1. Post this message in the release channel:',
+          '```',
+          '<!here>',
+          '[Change] Restart web-server — OPS-0000 staging',
+          '   indented line, trailing spaces kept   ',
+          '',
+          'last line',
+          '```',
+          '2. Reply in the same thread once it is done.',
+          '',
+          '## Verify the session before the first command.',
+          'echo "$USER@$(hostname)"',
+          '### expect contains: ops',
+          '',
+        ].join('\n'),
+      );
+    });
+
+    it('a payload with a [label](url) link stays literal inside the fence', async () => {
+      const md = await renderStaging(`
+steps:
+  - name: ask
+    instruction: |
+      Ask the app team:
+      \`\`\`markdown
+      Please confirm [OPS-0000](https://tickets.example.com/browse/OPS-0000) on \${HOST}.
+      \`\`\`
+`);
+      assert.ok(
+        md.includes(
+          '### note Ask the app team:\n```markdown\nPlease confirm [OPS-0000](https://tickets.example.com/browse/OPS-0000) on staging.example.com.\n```\n',
+        ),
+        md,
+      );
+    });
+
+    it('an embedded search query keeps its info string; a description block that is not shell is fenced too', async () => {
+      const md = await renderStaging(`
+steps:
+  - name: search
+    instruction: |
+      Paste this query in the log search UI:
+      ~~~text
+      service:web-server status:error | stats count by host
+      ~~~
+  - name: ask
+    description: |
+      Ask the app team to confirm.
+      \`\`\`
+      Hi team, is \${NS} healthy?
+      \`\`\`
+    command: echo asked
+`);
+      assert.ok(
+        md.includes(
+          '# search\n### note Paste this query in the log search UI:\n~~~text\nservice:web-server status:error | stats count by host\n~~~\n',
+        ),
+        md,
+      );
+      assert.ok(
+        md.includes(
+          '# Ask the app team to confirm.\n```\nHi team, is web-staging healthy?\n```\necho asked\n',
+        ),
+        md,
+      );
+    });
+
+    it('shell commands are never pulled into a fence (bash, sh, shell, zsh, ksh; `command:` as written)', async () => {
+      const md = await renderStaging(`
+steps:
+  - name: tagged
+    instruction: |
+      \`\`\`bash
+      echo one
+      \`\`\`
+      \`\`\`sh
+      echo two
+      \`\`\`
+      \`\`\`Shell
+      echo three
+      \`\`\`
+      \`\`\`zsh title="x"
+      echo four
+      \`\`\`
+      ~~~ksh
+      echo five
+      ~~~
+  - name: command field
+    command: |
+      cat <<'EOF2' > notes.md
+      \`\`\`text
+      not a payload
+      \`\`\`
+      EOF2
+`);
+      assert.ok(
+        md.includes(
+          '# tagged\necho one\necho two\necho three\necho four\necho five\n',
+        ),
+        md,
+      );
+      assert.ok(
+        md.includes(
+          "# command field\ncat <<'EOF2' > notes.md\n```text\nnot a payload\n```\nEOF2\n",
+        ),
+        md,
+      );
+    });
+
+    it('a payload holding a fence keeps its longer fence; an indented fence is dedented', async () => {
+      const md = await renderStaging(`
+steps:
+  - name: nested
+    instruction: |
+      1. Post this:
+         \`\`\`\`
+         Run:
+         \`\`\`bash
+         echo hi
+         \`\`\`
+         \`\`\`\`
+`);
+      assert.ok(
+        md.includes(
+          '# nested\n1. Post this:\n````\nRun:\n```bash\necho hi\n```\n````\n',
+        ),
+        md,
+      );
+    });
+
+    it('a tilde fence is kept as authored: backticks inside it are content', async () => {
+      const md = await renderStaging(`
+steps:
+  - name: tilde
+    instruction: |
+      ~~~
+      a \`\`\`\` b
+      ~~~
+`);
+      assert.ok(md.includes('# tilde\n~~~\na ```` b\n~~~\n'), md);
+    });
+
+    it('prose: wrapped lines join, each bullet is its own note, numbered items stay, blank lines drop', async () => {
+      const md = await renderStaging(`
+steps:
+  - name: prose
+    instruction: |
+      Take a snapshot named for the run start, so re-runs
+      keep a stable name.
+
+      - Create a test record
+      * Delete it again
+      1) Check the dashboard
+         for errors.
+`);
+      assert.ok(
+        md.includes(
+          [
+            '# prose',
+            '### note Take a snapshot named for the run start, so re-runs keep a stable name.',
+            '### note - Create a test record',
+            '### note * Delete it again',
+            '1) Check the dashboard for errors.',
+            '',
+          ].join('\n'),
+        ),
+        md,
+      );
+    });
+
+    it('an instruction with no fence is prose, even when it looks like a command', async () => {
+      const md = await renderStaging(`
+steps:
+  - name: Deploy
+    command: echo deploy
+    rollback:
+      - instruction: kubectl rollout undo deployment/web-server -n \${NS}
+`);
+      assert.ok(
+        md.includes(
+          '### rollback\n### note kubectl rollout undo deployment/web-server -n web-staging\n',
+        ),
+        md,
+      );
+    });
+
+    it('an unclosed fence opener is prose, not a fence', async () => {
+      const md = await renderStaging(`
+steps:
+  - name: unclosed
+    instruction: |
+      \`\`\`
+      echo never-closed
+`);
+      assert.ok(
+        md.includes('# unclosed\n### note ``` echo never-closed\n'),
+        md,
+      );
+    });
+
+    it('substitute_vars: false keeps the payload literal', async () => {
+      const md = await renderStaging(`
+steps:
+  - name: literal
+    options: { substitute_vars: false }
+    instruction: |
+      \`\`\`
+      Deploying \${HOST}
+      \`\`\`
+`);
+      assert.ok(md.includes('```\nDeploying ${HOST}\n```\n'), md);
+    });
+
+    it('invariant over examples/: with commands removed, no plain line is left outside a fence', async () => {
+      const files = readdirSync('examples').filter((f) => f.endsWith('.yaml'));
+      let checked = 0;
+      for (const file of files) {
+        let op: Operation;
+        try {
+          op = await parseOperation(join('examples', file));
+        } catch {
+          continue; // a fragment or a deliberately invalid sample
+        }
+        for (const env of op.environments ?? []) {
+          // Every manual's fences are balanced.
+          plainLinesOutsideFences(generateMinimalManual(op, env.name));
+          const leftover = plainLinesOutsideFences(
+            generateMinimalManual(withoutCommands(op), env.name),
+          );
+          assert.deepStrictEqual(leftover, [], `${file} [${env.name}]`);
+          checked++;
+        }
+      }
+      assert.ok(checked > 20, `only ${checked} manuals checked`);
     });
   });
 

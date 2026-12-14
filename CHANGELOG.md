@@ -310,6 +310,19 @@ All notable changes to this project are documented here. This project follows
 
 ### Changed
 
+- **`--minimal` manuals: a plain line is always a command.** A code block in
+  an instruction or description that is not shell (untagged, `text`,
+  `markdown`, …), such as a message to post or a query to paste into a UI,
+  now keeps its fence instead of turning into plain lines. It copies
+  byte-exact from the raw file and from a rendered page, where a
+  `[label](url)` used to become a link and `<!here>` vanished as HTML, and a
+  payload pasted into the shell by mistake no longer runs as commands.
+  `bash`/`sh`/`shell`/`zsh`/`ksh` blocks stay plain command lines. Instruction
+  prose is a numbered item as written, or a `### note` line; an instruction
+  that only holds a command now renders as a note too (move it to
+  `command:`). Tools reading a minimal manual can take every unmarked line
+  as a command.
+
 - **`validate` errors on every `needs` that can never be met**: a name that
   matches no step (was a warning), a dependency `when:` leaves out of an
   environment the dependent step runs in (reported per environment), and a

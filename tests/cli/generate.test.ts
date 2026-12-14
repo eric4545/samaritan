@@ -465,7 +465,12 @@ describe('Generate Command', () => {
         md,
       );
       assert.ok(md.includes('### expect equals 5'), md);
-      assert.ok(!md.includes('```'), 'no code fences');
+      // The one fence is the message the last step posts: a paste target.
+      assert.strictEqual(md.split('\n').filter((l) => l === '```').length, 2);
+      assert.ok(
+        md.includes('```\n<!here> web-server restarted in web-production\n'),
+        md,
+      );
       assert.ok(!md.startsWith('---'), 'no front matter');
     });
 

@@ -224,13 +224,18 @@ directory or example ships with this repo today.
 - `--minimal` — a third Markdown layout (`src/manuals/minimal-generator.ts`):
   one environment, a one-line `#` heading per step (first description line
   outside a code block, else the name; sub-steps `##`; a description's code
-  block lines follow raw), `### if <cond>`, the raw instruction lines (matched
-  fence pairs removed) and command lines (only a whole-command fence removed),
+  block lines follow raw), `### if <cond>`, instruction prose as numbered
+  items (as written) or `### note <paragraph>` lines (an instruction is never
+  a command), command lines (only a whole-command fence removed),
   variables always resolved, `### approval <approvers>`, one
   `### expect <check>` per check (multi-line value as `\n`, `retry` left out),
   `### confirm <question>`, `### rollback` + each entry's raw commands and its
   own expect/confirm, a final `# rollback` for explicit `rollback.steps`.
-  `script:` is the line `bash <path>` (vars resolved). No tables, front
+  `script:` is the line `bash <path>` (vars resolved). A code block in an
+  instruction or description tagged `bash`/`sh`/`shell`/`zsh`/`ksh` renders as
+  plain command lines; any other (untagged, `text`, `markdown`, …) is a paste
+  target and keeps its fence, byte-exact. Invariant: every unmarked plain line
+  is a command. No tables, front
   matter, step numbers, PIC or evidence. Needs `--env` (must be declared) or
   `--all-envs` unless the file has one environment; refused with `-f` other
   than markdown, `--gantt` or `--run`. Default output

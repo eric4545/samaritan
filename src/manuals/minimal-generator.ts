@@ -19,10 +19,18 @@ type Runnable = Pick<
 
 /**
  * Minimal Markdown manual (`generate manual --minimal`): one environment, a
- * one-line `#` heading per step, the raw command lines (no code fences, no
- * labels), and one `### expect <check>` line per check. Built to be read raw
- * or pasted into a terminal; everything else (front matter, tables, emoji,
- * PIC, evidence, timeline, step numbers) is left out.
+ * one-line `#` heading per step, the raw command lines (no labels), and one
+ * `### expect <check>` line per check. Built to be read raw or pasted into a
+ * terminal; everything else (front matter, tables, emoji, PIC, evidence,
+ * timeline, step numbers) is left out.
+ *
+ * Invariant: a plain line is a command. Commands (`command`, `script`, and a
+ * `bash`/`sh`/`shell`/`zsh`/`ksh` code block in an instruction or
+ * description) are plain lines. Any other code block (a message to post, a
+ * query to paste into a UI) is a paste target and keeps its fence, so it
+ * copies byte-exact from the raw and the rendered view and a mis-paste never
+ * reaches the shell as commands. Instruction prose is a numbered item as
+ * written, or a `### note` line.
  *
  * Variables are always substituted (env + step variables), so commands paste
  * as-is, except where a step sets `options.substitute_vars: false`.
@@ -43,10 +51,8 @@ export function generateMinimalManual(
     // checks follow the step's `substitute_vars`.
     const substitute = s.options?.substitute_vars ?? true;
     const body = (text: string) => resolve(text, vars, substitute);
-    // Prose may wrap code in fences: drop matched fence pairs.
-    if (s.instruction) {
-      lines.push(...trimBlankLines(stripFencePairs(body(s.instruction))));
-    }
+    // Prose, its shell blocks as commands, its other blocks fenced.
+    if (s.instruction) lines.push(...renderInstruction(body(s.instruction)));
     // A command is code: only a fence around the WHOLE command is markup. A
     // fence line inside it (heredoc body, quoted string) is content.
     if (s.command) {
@@ -128,57 +134,153 @@ export function generateMinimalManual(
   return `${blocks.join('\n\n')}\n`;
 }
 
-const FENCE_MARKERS = ['```', '~~~'] as const;
-type FenceMarker = (typeof FENCE_MARKERS)[number];
-
-/** The marker of a Markdown fence line (```lang, ``` or ~~~), if it is one. */
-function fenceMarker(line: string): FenceMarker | undefined {
-  const trimmed = line.trimStart();
-  return FENCE_MARKERS.find((m) => trimmed.startsWith(m));
+/** An opening fence: 3+ backticks or tildes, then an optional info string. */
+interface FenceOpener {
+  /** The marker run as written: ```` ``` ````, ```` ```` ````, `~~~`, … */
+  fence: string;
+  /** The info string (`bash`, `text`, …), trimmed; empty when untagged. */
+  info: string;
+  /** Leading whitespace before the fence, removed from its content lines. */
+  indent: number;
 }
 
-/** A bare closing fence: the marker alone on its line. */
-function closesFence(line: string, marker: FenceMarker): boolean {
-  return line.trim() === marker;
+function parseOpener(line: string): FenceOpener | undefined {
+  const rest = line.trimStart();
+  const char = rest[0];
+  if (char !== '`' && char !== '~') return undefined;
+  let length = 0;
+  while (rest[length] === char) length++;
+  if (length < 3) return undefined;
+  const info = rest.slice(length).trim();
+  // CommonMark: a backtick fence's info string has no backtick.
+  if (char === '`' && info.includes('`')) return undefined;
+  return {
+    fence: rest.slice(0, length),
+    info,
+    indent: line.length - rest.length,
+  };
+}
+
+/** A closing fence for `fence`: only its character, at least as many, on the line. */
+function closesFence(line: string, fence: string): boolean {
+  const trimmed = line.trim();
+  if (trimmed.length < fence.length) return false;
+  for (const c of trimmed) if (c !== fence[0]) return false;
+  return true;
 }
 
 /** Lines of `text` without a fence that opens its first and closes its last line. */
 function stripWrappingFence(text: string): string[] {
   const lines = trimBlankLines(text.split('\n'));
   const last = lines.length - 1;
-  const marker = fenceMarker(lines[0] ?? '');
-  return last >= 1 && marker && closesFence(lines[last], marker)
+  const opener = parseOpener(lines[0] ?? '');
+  return last >= 1 && opener && closesFence(lines[last], opener.fence)
     ? lines.slice(1, last)
     : lines;
 }
 
+/** Prose lines, or one code block whose fence was matched by a closer. */
+type Segment =
+  | { kind: 'prose'; lines: string[] }
+  | { kind: 'code'; opener: FenceOpener; lines: string[] };
+
 /**
- * Lines of `text` with every MATCHED fence pair removed (an opener followed
- * by a bare closer of the same marker); the code between them is kept. An
- * opener without a closer is content and stays.
+ * Split prose into its text and its MATCHED code blocks. An opener with no
+ * closer below it is prose, and so are the lines after it.
  */
-function stripFencePairs(text: string): string[] {
+function splitCodeBlocks(text: string): Segment[] {
   const lines = text.split('\n');
-  // nextClose[marker][i]: the first bare `marker` line after line i, or -1.
-  // Built in one backward pass so the pairing below stays linear.
-  const nextClose = { '```': [] as number[], '~~~': [] as number[] };
-  for (const marker of FENCE_MARKERS) {
-    let found = -1;
-    for (let i = lines.length - 1; i >= 0; i--) {
-      nextClose[marker][i] = found;
-      if (closesFence(lines[i], marker)) found = i;
-    }
-  }
-  const drop = new Set<number>();
+  const segments: Segment[] = [];
+  let prose: string[] = [];
+  // The shortest fence of each character found to have no closer after some
+  // line: a later opener as long has none either. Each failed search lowers
+  // it, so the scan stays linear in the text for any fence length.
+  const noCloserFrom: Record<string, number> = { '`': Infinity, '~': Infinity };
   for (let i = 0; i < lines.length; i++) {
-    const marker = fenceMarker(lines[i]);
-    const close = marker ? nextClose[marker][i] : -1;
-    if (close === -1) continue;
-    drop.add(i);
-    drop.add(close);
+    const opener = parseOpener(lines[i]);
+    let close = -1;
+    if (opener && opener.fence.length < noCloserFrom[opener.fence[0]]) {
+      for (let j = i + 1; j < lines.length && close === -1; j++) {
+        if (closesFence(lines[j], opener.fence)) close = j;
+      }
+      if (close === -1) noCloserFrom[opener.fence[0]] = opener.fence.length;
+    }
+    if (!opener || close === -1) {
+      prose.push(lines[i]);
+      continue;
+    }
+    if (prose.length > 0) segments.push({ kind: 'prose', lines: prose });
+    prose = [];
+    const content = lines.slice(i + 1, close);
+    segments.push({
+      kind: 'code',
+      opener,
+      lines: content.map((l) => dedent(l, opener.indent)),
+    });
     i = close;
   }
-  return lines.filter((_, i) => !drop.has(i));
+  if (prose.length > 0) segments.push({ kind: 'prose', lines: prose });
+  return segments;
+}
+
+/** `line` without up to `count` leading whitespace characters. */
+function dedent(line: string, count: number): string {
+  let n = 0;
+  while (n < count && (line[n] === ' ' || line[n] === '\t')) n++;
+  return line.slice(n);
+}
+
+/** Info strings that mark a code block as shell commands. */
+const SHELL_LANGUAGES = new Set(['bash', 'sh', 'shell', 'zsh', 'ksh']);
+
+/**
+ * A shell block is commands: its lines, plain. Any other block (untagged,
+ * `text`, `markdown`, `json`, …) is a paste target: fenced, byte-exact. Its
+ * content cannot hold a closer of its own fence (pairing would have closed it
+ * there), so the authored fence is re-used as is.
+ */
+function renderCodeBlock(opener: FenceOpener, lines: string[]): string[] {
+  const language = opener.info.split(/\s/)[0].toLowerCase();
+  if (SHELL_LANGUAGES.has(language)) return trimBlankLines(lines);
+  return [`${opener.fence}${opener.info}`, ...lines, opener.fence];
+}
+
+const NUMBERED_ITEM = /^\d+[.)]\s/;
+const LIST_ITEM = /^(?:\d+[.)]|[-*+])\s/;
+
+/**
+ * Prose as marked lines: a numbered item stays as written, anything else is
+ * `### note <text>`. A paragraph's wrapped lines join into one; each list
+ * item starts its own line; blank lines drop.
+ */
+function renderProse(lines: string[]): string[] {
+  const out: string[] = [];
+  let entry: string[] = [];
+  const flush = () => {
+    if (entry.length === 0) return;
+    const text = entry.join(' ');
+    out.push(NUMBERED_ITEM.test(text) ? text : `### note ${text}`);
+    entry = [];
+  };
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (!line || LIST_ITEM.test(line)) flush();
+    if (line) entry.push(line);
+  }
+  flush();
+  return out;
+}
+
+/**
+ * An instruction is prose (the run never pastes it): its text becomes marked
+ * lines, its shell blocks plain commands, its other blocks fenced.
+ */
+function renderInstruction(text: string): string[] {
+  return splitCodeBlocks(text).flatMap((seg) =>
+    seg.kind === 'code'
+      ? renderCodeBlock(seg.opener, seg.lines)
+      : renderProse(seg.lines),
+  );
 }
 
 function trimBlankLines(lines: string[]): string[] {
@@ -191,23 +293,20 @@ function trimBlankLines(lines: string[]): string[] {
 
 /**
  * Split a description into its heading (the first non-empty line outside any
- * code block) and the lines of its code blocks. Other prose is dropped: the
- * heading stays one line.
+ * code block) and its code blocks, rendered as in an instruction. Other prose
+ * is dropped: the heading stays one line.
  */
 function splitDescription(text: string): { heading: string; code: string[] } {
-  let inFence = false;
   let heading = '';
   const code: string[] = [];
-  for (const line of text.split('\n')) {
-    if (fenceMarker(line)) {
-      inFence = !inFence;
-    } else if (inFence) {
-      code.push(line);
-    } else if (!heading && line.trim()) {
-      heading = line.trim();
+  for (const seg of splitCodeBlocks(text)) {
+    if (seg.kind === 'code') {
+      code.push(...renderCodeBlock(seg.opener, seg.lines));
+    } else if (!heading) {
+      heading = seg.lines.find((l) => l.trim())?.trim() ?? '';
     }
   }
-  return { heading, code: trimBlankLines(code) };
+  return { heading, code };
 }
 
 /** A check value keeps every line: newlines become a literal `\n`. */

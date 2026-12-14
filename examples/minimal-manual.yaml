@@ -10,6 +10,11 @@ description: |
   the raw command with variables resolved, and one `### expect` line per
   check. Sub-steps use `##`. Rollbacks follow `### rollback`.
 
+  A plain line is always a command. Instruction prose becomes a `### note`
+  line (a numbered item stays as written), and a code block that is not
+  shell, such as the message the last step posts, keeps its fence so it
+  copies exactly and never runs if pasted into the shell by mistake.
+
 environments:
   - name: staging
     description: Staging cluster
@@ -47,4 +52,12 @@ steps:
 
   - name: Announce in the production channel
     when: [production]
-    instruction: Post "web-server restarted" in the release channel.
+    instruction: |
+      1. Post this message in the release channel:
+
+      ```
+      <!here> web-server restarted in ${NAMESPACE}
+      [Change] [OPS-0000](https://tickets.example.com/browse/OPS-0000)
+      ```
+
+      2. Reply in the same thread once the error rate is back to normal.
