@@ -465,6 +465,10 @@ describe('sidecar e2e (real tmux)', () => {
         // The rollback entry sets no `session:`; it inherits `app` from its
         // step. Before, the sidecar rollback bar offered no [p] at all.
         d.key('r');
+        await d.waitFor("Run this step's rollback? [y/N]", {
+          timeoutMs: 15_000,
+        });
+        d.key('y');
         // Walked as a step: the step bar's keys, numbered like a step.
         await d.waitFor('[↩ Rollback 1 · 1/1] MANUAL: Undo in app pane', {
           timeoutMs: 15_000,
@@ -1169,7 +1173,7 @@ describe('sidecar e2e (real tmux)', () => {
         );
         await d.waitFor(/↵ done .*\? more/);
         // Abort while the prerequisite is up.
-        d.key('q');
+        await d.quit();
         const aborted = await d.waitFor(RESUME_HINT, { timeoutMs: 15_000 });
         const sessionId = (aborted.match(RESUME_HINT) as RegExpMatchArray)[1];
 
@@ -1270,7 +1274,7 @@ describe('sidecar e2e (real tmux)', () => {
         d.enter(); // back to the step bar
         await d.waitFor('Back to the step', { timeoutMs: 15_000 });
         await sleep(ENTER_DEBOUNCE_MS + 100);
-        d.key('q');
+        await d.quit();
         await d.waitFor(RESUME_HINT, { timeoutMs: 15_000 });
 
         const report = readReport(ws.dir);
@@ -1521,6 +1525,221 @@ describe('sidecar e2e (real tmux)', () => {
           !/> z/.test(d.capture()),
           'the stop key must not leak into the next prompt',
         );
+      } finally {
+        d.kill();
+        ws.cleanup();
+      }
+    },
+  );
+
+  it(
+    'q after "stop waiting" only asks: n / Enter / any key keep the run, y aborts (resumable), Ctrl+C at the wait still saves',
+    { skip, timeout: 150_000 },
+    async () => {
+      // Operator feedback on a sidecar run: a key pressed to stop waiting,
+      // then `q`, ended the run with no prompt. A single `q` now asks first.
+      const ws = workspace('e2e-slow-run.yaml');
+      const d = TmuxDriver.create({ split: true });
+      const count = (s: string, re: RegExp): number =>
+        (s.match(re) ?? []).length;
+      const ASKED = /Abort this run\? \[y\/N\]/g;
+      const DECLINED = /Not aborted — back at the step/g;
+      const events = (): Array<Record<string, any>> => {
+        const path = findFile(ws.dir, 'events.jsonl') as string;
+        return readFileSync(path, 'utf8')
+          .trim()
+          .split('\n')
+          .map((l) => JSON.parse(l));
+      };
+      try {
+        const work = d.work as string;
+        d.type(launch(ws.dir, `run ${ws.op} --env staging --attach ${work}`));
+        await d.waitFor('Slow rollout', { timeoutMs: 40_000 });
+        d.key('p');
+        await d.waitFor('[y] to run it', { timeoutMs: 15_000 });
+        d.key('y');
+        await d.waitFor('Running… verify follows', { timeoutMs: 15_000 });
+        d.key(' '); // stop waiting while the command still runs
+        await d.waitFor('Stopped waiting', { timeoutMs: 15_000 });
+
+        // q then n, q then Enter, q then any other key: back at the bar.
+        for (const [k, answer] of [
+          [1, 'n'],
+          [2, 'Enter'],
+          [3, 'x'],
+        ] as const) {
+          d.key('q');
+          await d.waitFor((s) => count(s, ASKED) === k);
+          if (answer === 'Enter') d.enter();
+          else d.key(answer);
+          await d.waitFor((s) => count(s, DECLINED) === k);
+        }
+        assert.ok(!d.capture().includes('aborted by operator'));
+        assert.ok(
+          !events().some((e) => e.type === 'session_end'),
+          'the run is still going',
+        );
+
+        // Run state unchanged: the same step, and its command verifies.
+        await d.waitFor(/^SLOW_DONE$/m, { pane: work, timeoutMs: 20_000 });
+        d.key('v');
+        await d.waitFor('✅ contains: SLOW_DONE', { timeoutMs: 15_000 });
+        assert.strictEqual(
+          events().filter((e) => e.type === 'step_start').length,
+          1,
+        );
+
+        // q then y: aborted, recorded, resumable.
+        await d.quit();
+        const aborted = await d.waitFor(RESUME_HINT, { timeoutMs: 15_000 });
+        const id = RESUME_HINT.exec(aborted)?.[1] as string;
+        assert.ok(aborted.includes('Execution aborted by operator'));
+        assert.strictEqual(
+          events().find((e) => e.type === 'session_end')?.status,
+          'cancelled',
+        );
+        assert.match(
+          readReport(ws.dir),
+          /^- Aborted at Step 1: Slow rollout$/m,
+        );
+
+        // Ctrl+C at the wait is unchanged: saves and aborts, no question.
+        d.type('clear');
+        d.type(launch(ws.dir, `resume ${id}`));
+        await d.waitFor(/Resuming at Step [\s\S]*\? more/, {
+          timeoutMs: 40_000,
+        });
+        d.key('p');
+        await d.waitFor('[y] to run it', { timeoutMs: 15_000 });
+        d.key('y');
+        await d.waitFor('Running… verify follows', { timeoutMs: 15_000 });
+        tmux(['send-keys', '-t', d.main, 'C-c']);
+        await d.waitFor(RESUME_HINT, { timeoutMs: 15_000 });
+        assert.ok(!d.capture().includes('Abort this run?'));
+      } finally {
+        d.kill();
+        ws.cleanup();
+      }
+    },
+  );
+
+  it(
+    'a stray key while the command still runs: [!] / ↵ / s ask first, [r] asks before its rollback, nothing reaches the program',
+    { skip, timeout: 120_000 },
+    async () => {
+      // A program waiting for input after "any key: stop waiting": a stray
+      // `!` pasted the command into it and pressed Enter, so the program
+      // took the command text as its answer.
+      const ws = workspace('e2e-busy-pane.yaml');
+      const d = TmuxDriver.create({ split: true });
+      const count = (s: string, re: RegExp): number =>
+        (s.match(re) ?? []).length;
+      const events = (): Array<Record<string, any>> =>
+        readFileSync(findFile(ws.dir, 'events.jsonl') as string, 'utf8')
+          .trim()
+          .split('\n')
+          .map((l) => JSON.parse(l));
+      try {
+        const work = d.work as string;
+        d.type(launch(ws.dir, `run ${ws.op} --env staging --attach ${work}`));
+        await d.waitFor('Ask for the release tag', { timeoutMs: 40_000 });
+        d.key('!');
+        await d.waitFor('Release tag:', { pane: work, timeoutMs: 15_000 });
+        await d.waitFor('Running…', { timeoutMs: 15_000 });
+        d.key(' '); // stop waiting: the program still waits for input
+        await d.waitFor('Stopped waiting', { timeoutMs: 15_000 });
+
+        // [!] again: asks; any other key = nothing pasted.
+        d.key('!');
+        await d.waitFor('Paste anyway? [y/N]', { timeoutMs: 15_000 });
+        d.key(' ');
+        await d.waitFor('Nothing pasted', { timeoutMs: 15_000 });
+        // ↵ and s ask too; n / any key = back at the step.
+        await sleep(ENTER_DEBOUNCE_MS + 100);
+        d.enter();
+        await d.waitFor('Mark done anyway? [y/N]', { timeoutMs: 15_000 });
+        d.key('n');
+        await d.waitFor(
+          (s) => count(s, /Back to the step\. Wait for it/g) === 1,
+        );
+        d.key('s');
+        await d.waitFor('Skip anyway? [y/N]', { timeoutMs: 15_000 });
+        d.key('x');
+        await d.waitFor(
+          (s) => count(s, /Back to the step\. Wait for it/g) === 2,
+        );
+        // [r] previews the step's rollback and asks.
+        d.key('r');
+        await d.waitFor("Run this step's rollback? [y/N]", {
+          timeoutMs: 15_000,
+        });
+        assert.ok(d.capture().includes('$ echo UNDO_TAG'));
+        d.key('n');
+        await d.waitFor('Rollback not started', { timeoutMs: 15_000 });
+
+        // The program got nothing; the run state did not move.
+        assert.strictEqual(
+          count(d.capture(work), /read -p/g),
+          1,
+          'the command was not pasted into the running program',
+        );
+        const types = events().map((e) => e.type);
+        for (const t of ['step_complete', 'step_skip', 'rollback_start'])
+          assert.ok(!types.includes(t), `no ${t}`);
+        assert.ok(!d.capture(work).includes('UNDO_TAG\n'));
+
+        // Answer the program: the pane is back at its prompt, nothing asks.
+        d.type('v1.2.3', work);
+        await d.waitFor(/^TAG=v1\.2\.3$/m, { pane: work, timeoutMs: 15_000 });
+        await sleep(ENTER_DEBOUNCE_MS + 100);
+        d.enter();
+        await d.waitFor('Close out', { timeoutMs: 15_000 });
+        d.key('!');
+        await d.waitFor(/^BYE_DONE$/m, { pane: work, timeoutMs: 15_000 });
+        assert.strictEqual(count(d.capture(), /Mark done anyway\?/g), 1);
+        assert.strictEqual(count(d.capture(), /Paste anyway\?/g), 1);
+      } finally {
+        d.kill();
+        ws.cleanup();
+      }
+    },
+  );
+
+  it(
+    'failed verify: o then a bare Enter does not override; a reason does',
+    { skip, timeout: 90_000 },
+    async () => {
+      const ws = workspace('e2e-override.yaml');
+      const d = TmuxDriver.create({ split: true });
+      const overrides = (): Array<Record<string, any>> =>
+        readFileSync(findFile(ws.dir, 'events.jsonl') as string, 'utf8')
+          .trim()
+          .split('\n')
+          .map((l) => JSON.parse(l))
+          .filter((e) => e.action === 'override');
+      try {
+        const work = d.work as string;
+        d.type(launch(ws.dir, `run ${ws.op} --env staging --attach ${work}`));
+        await d.waitFor('Check web-server health', { timeoutMs: 40_000 });
+        d.key('!');
+        await d.waitFor('o=override with reason', { timeoutMs: 20_000 });
+        d.key('o');
+        await d.waitFor('Reason for override (Enter = cancel):');
+        d.enter(); // a stray Enter: no reason, no override
+        await d.waitFor('No reason given — not overridden.');
+        assert.strictEqual(overrides().length, 0);
+        await d.waitFor(/o=override with reason[\s\S]*o=override with reason/);
+        d.key('o');
+        await d.waitFor(
+          /Reason for override[\s\S]*Reason for override \(Enter = cancel\): $/m,
+        );
+        d.type('degraded is expected during the drill');
+        await d.waitFor('Override accepted.');
+        const [ov] = overrides();
+        assert.strictEqual(ov?.reason, 'degraded is expected during the drill');
+        await d.quit();
+        await d.waitFor(RESUME_HINT, { timeoutMs: 15_000 });
+        assert.match(readReport(ws.dir), /OVERRIDDEN/);
       } finally {
         d.kill();
         ws.cleanup();
@@ -2130,7 +2349,7 @@ describe('sidecar e2e (real tmux)', () => {
         await d.waitFor('Description (optional');
         d.enter();
         await evidenceRecorded(d, 1);
-        d.key('q');
+        await d.quit();
         const aborted = await d.waitFor(RESUME_HINT);
         const sessionId = aborted.match(RESUME_HINT)?.[1] as string;
         const [stored] = readdirSync(runEvidenceDir(ws.dir));
@@ -2159,7 +2378,7 @@ describe('sidecar e2e (real tmux)', () => {
         await sleep(ENTER_DEBOUNCE_MS + 100);
         d.enter();
         await d.waitFor('This step requires evidence (screenshot)');
-        d.key('q');
+        await d.quit();
         await d.waitFor(RESUME_HINT); // screen was cleared: this run's hint
         assert.ok(
           !readReport(ws.dir).includes('**Evidence**'),
@@ -2255,7 +2474,7 @@ describe('sidecar e2e (real tmux)', () => {
 
         // Abort on step 2, resume: the confirmation is in the log, not asked again.
         await d.waitFor('Close out');
-        d.key('q');
+        await d.quit();
         const aborted = await d.waitFor(RESUME_HINT, { timeoutMs: 20_000 });
         const id = RESUME_HINT.exec(aborted)?.[1] as string;
         d.type('clear');

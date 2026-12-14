@@ -286,10 +286,11 @@ describe('a rollback entry is walked as a step', () => {
   it('labels, nested when, script, evidence gate and an approval that stops the run', async () => {
     const out = await runSequenced(
       ['run', op, '--env', 'staging', '--mode', 'manual'],
-      // Step 1: r. Entry 1.2: ↵. Entry 2 (evidence required): ↵ refused,
+      // Step 1: r + y. Entry 1.2: ↵. Entry 2 (evidence required): ↵ refused,
       // e + text + description, ↵. Entry 3 (approval): reject + rationale.
       [
         'r',
+        'y',
         '',
         '',
         'e',
@@ -374,11 +375,13 @@ describe('a rollback entry is walked as a step', () => {
   it('r and g are refused on an entry; q aborts only the rollback', async () => {
     const out = await runSequenced(
       ['run', op, '--env', 'staging', '--mode', 'manual'],
-      // Step 1: r. Entry 1.2: r (refused), q (abort rollback). Step 2: ↵.
-      ['r', 'r', 'q', ''],
+      // Step 1: r + y. Entry 1.2: r (refused), q + y (abort rollback). Step 2: ↵.
+      ['r', 'y', 'r', 'q', 'y', ''],
       home,
     );
     assert.match(out, /a rollback has no rollback of its own/);
+    // A single-letter abort asks first, naming what it ends.
+    assert.match(out, /Abort this rollback\? \[y\/N\]/);
     assert.match(out, /Rollback aborted by operator/);
     const { events } = runArtifacts(dir);
     const complete = events.find((e) => e.type === 'rollback_complete');
