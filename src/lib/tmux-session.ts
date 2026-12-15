@@ -1025,16 +1025,6 @@ function listWindowPanes(tmuxName: string): Map<string, string> {
     : new Map();
 }
 
-/** Run tmux and return the trimmed stdout, throwing with stderr on failure. */
-function tmuxOrThrow(args: string[]): string {
-  const r = spawnSync('tmux', args, { stdio: 'pipe' });
-  if (r.status !== 0) {
-    const reason = r.error?.message ?? r.stderr?.toString().trim();
-    throw new Error(`tmux ${args[0]} failed: ${reason || 'unknown error'}`);
-  }
-  return (r.stdout?.toString() ?? '').trim();
-}
-
 export interface BootstrapResult {
   tmux: TmuxSession;
   /** True when an existing tmux session with that name was adopted. */
