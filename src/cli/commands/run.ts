@@ -86,7 +86,9 @@ import {
 import {
   type InterruptedStepRecap,
   interruptedStepRecap,
+  pendingReturns,
   type RecordedStep,
+  type ReturnFrame,
   type RunbookMismatch,
   recapLines,
   recapNote,
@@ -123,6 +125,7 @@ import {
 } from '../../lib/step-actions';
 import {
   buildStepDepGraph,
+  prerequisitesToRun,
   type StepDepGraph,
   unmetNeeds,
 } from '../../lib/step-deps';
@@ -230,6 +233,8 @@ interface StepTrack {
   persist: () => void;
   /** Set for a rollback walk. */
   context?: RollbackContext;
+  /** `resume`: the return stack the run stopped with (`pendingReturns`). */
+  returns?: ReturnFrame[];
 }
 
 /** What ended a walk of the step loop. */
@@ -471,21 +476,29 @@ function flattenAndMarkForEnv(
 
 /**
  * Step dependency graph (from `needs`) over a flat walked list: the run's
- * steps or a rollback's entries. v1 honors `needs` on TOP-LEVEL entries only
- * (matching validate), so a sub-step's outgoing needs are cleared. `needs`
- * names a step as the author wrote it (`Deploy ${APP}`), so the graph matches
- * on the authored name, not the resolved one.
+ * steps or a rollback's entries. The forward flow honors `needs` on
+ * TOP-LEVEL steps only (matching validate), so a sub-step's outgoing needs
+ * are cleared. A rollback list is scoped like validate scopes it: an entry
+ * needs a sibling (same parent label), so the entries of a step's rollback
+ * folded into the global rollback still find each other. `needs` names a
+ * step as the author wrote it (`Deploy ${APP}`), so the graph matches on the
+ * authored name, not the resolved one.
  */
-function depGraphOf(flat: FlatStep[]): StepDepGraph {
+function depGraphOf(
+  flat: FlatStep[],
+  scope: 'forward' | 'rollback' = 'forward',
+): StepDepGraph {
+  const parentOf = (label: string) => label.replace(/\.?[^.]+$/, '');
   return buildStepDepGraph(
     flat.map((f) => {
       const authored = f.authoredName
         ? { ...f.step, name: f.authoredName }
         : f.step;
-      return /^\d+$/.test(f.label)
+      return scope === 'rollback' || /^\d+$/.test(f.label)
         ? authored
         : { ...authored, needs: undefined };
     }),
+    scope === 'rollback' ? { scopeOf: (k) => parentOf(flat[k].label) } : {},
   );
 }
 
@@ -1071,7 +1084,22 @@ class OperationRunner {
     // stays skipped, so `needs` still gates on it); env-filtered steps are
     // excluded from the counts, as in an uninterrupted run.
     const recap = interruptedStepRecap(priorEvents, startIndex);
-    executor.resumeFromIndex(startIndex, recordedStatusOf(priorEvents));
+    // Stopped while a prerequisite (or a [b] re-run) ran out of order: pick
+    // it up again and still come back to the step that was waiting for it.
+    // `--from-step` is an explicit restart point: nothing to come back to.
+    const returns =
+      options.fromStep === undefined
+        ? pendingReturns(priorEvents, startIndex)
+        : [];
+    executor.resumeFromIndex(startIndex, recordedStatusOf(priorEvents), {
+      recordedUpTo: Math.max(startIndex, ...returns.map((f) => f.to)),
+      pending: returns.map((f) => f.revisiting),
+    });
+    const waitingFor = returns.at(-1);
+    if (waitingFor && waitingFor.revisiting === startIndex)
+      console.log(
+        `   Then back to ${stepRef(toPositioned(flatSteps), waitingFor.to)}${waitingFor.needs ? ' (it needs this step)' : ''}.\n`,
+      );
 
     await this.runInteractiveStepLoop(
       executor,
@@ -1086,7 +1114,7 @@ class OperationRunner {
       resumeFocusPic,
       options.skipOthers !== false,
       session.environment,
-      recap ? { recap } : undefined,
+      recap || returns.length > 0 ? { recap, returns } : undefined,
     );
     executor.finalizeOperation();
     // Capture backend first (never kills the operator's pane), then spawn-own.
@@ -1197,7 +1225,7 @@ class OperationRunner {
     skipOthers: boolean,
     targetEnv: string,
     /** `resume` only: the step the run stopped on, and what was done on it. */
-    resumed?: { recap: InterruptedStepRecap },
+    resumed?: { recap?: InterruptedStepRecap; returns?: ReturnFrame[] },
   ): Promise<string> {
     const rl = createReadlineInterface({
       input: process.stdin,
@@ -2147,7 +2175,7 @@ class OperationRunner {
         executor: rbExecutor,
         flat,
         site,
-        depGraph: depGraphOf(flat),
+        depGraph: depGraphOf(flat, 'rollback'),
         persist: () => {},
         context,
       });
@@ -3224,14 +3252,28 @@ class OperationRunner {
           logSkip(k);
       }
 
-      // Steps whose unmet-needs gate we've already bounced off once — prevents an
-      // infinite go-back loop under piped/EOF stdin (empty answer = go back).
-      const gatedBackOnce = new Set<number>();
-
-      // Set by [b] → "re-run only": the step to come back to once the revisited
-      // step is done. The steps in between keep their status (#117).
-      let returnTo: number | undefined;
-      let revisiting = -1;
+      // Where to come back to once the step being run out of order is done:
+      // [b] → "re-run only" (#117) and a `needs` prerequisite run before the
+      // step that needs it. The steps in between keep their status. A stack
+      // (innermost last), recorded on every navigation event so `resume`
+      // comes back too (`pendingReturns`).
+      const returns: ReturnFrame[] = [...(track.returns ?? [])];
+      const returnStack = (): ReturnFrame[] => returns.map((f) => ({ ...f }));
+      // A step that needs others → the prerequisites already run for it in
+      // this detour (each is offered once, so a skipped one cannot bounce
+      // the loop back forever).
+      const prerequisitesRun = new Map<number, number[]>();
+      // A prerequisite being run → the step that needs it (report note).
+      const prerequisiteOf = new Map<number, number>();
+      // Resumed in the middle of a detour: the step waiting for its needs
+      // still says which ran first (the prerequisite's own note is in the
+      // record already).
+      for (const f of returns)
+        if (f.needs)
+          prerequisitesRun.set(f.to, [
+            ...(prerequisitesRun.get(f.to) ?? []),
+            f.revisiting,
+          ]);
 
       stepLoop: for (let i = startIndex; i < steps.length; i++) {
         // An approval rejected here, or in a rollback walked from here,
@@ -3243,28 +3285,46 @@ class OperationRunner {
         // A paste armed for [y] never carries over to another step (or back
         // to this one via [b]).
         armedEnter = undefined;
-        // Wait until the loop has moved PAST the revisited step (done, skipped
-        // or rolled back), then go straight back.
-        if (returnTo !== undefined && i > revisiting) {
-          if (i < returnTo) {
-            const back = returnTo;
-            returnTo = undefined;
-            executor.returnToStep(back);
-            persistProgress();
+        // Wait until the loop has moved PAST the step run out of order (done,
+        // skipped or rolled back), then go straight back. A return already
+        // behind the loop (a [j] past it) is dropped.
+        while (
+          returns.length > 0 &&
+          i > (returns.at(-1) as ReturnFrame).revisiting
+        ) {
+          const frame = returns.pop() as ReturnFrame;
+          // Jumped past it: nothing to come back to.
+          if (i > frame.to) continue;
+          const back = frame.to;
+          if (i === back) {
+            // The step run out of order sat right before this one: the loop
+            // is back already. Recorded, so `resume` has no return pending.
             logger.emit({
               type: 'user_input',
               action: 'rerun_return',
               ...track.site(back).tag,
               actor: state.context.operator,
               notes: `back at ${ref(back)}`,
+              return_stack: returnStack(),
             });
-            console.log(
-              `\n    ↪  Back at ${ref(back)}. The steps in between keep their status.`,
-            );
-            i = back - 1;
+            console.log(`\n    ↪  Back at ${ref(back)}.`);
             continue;
           }
-          returnTo = undefined;
+          executor.returnToStep(back);
+          persistProgress();
+          logger.emit({
+            type: 'user_input',
+            action: 'rerun_return',
+            ...track.site(back).tag,
+            actor: state.context.operator,
+            notes: `back at ${ref(back)}`,
+            return_stack: returnStack(),
+          });
+          console.log(
+            `\n    ↪  Back at ${ref(back)}. The steps in between keep their status.`,
+          );
+          i = back - 1;
+          continue stepLoop;
         }
         const { step } = steps[i];
         const site = track.site(i);
@@ -3311,58 +3371,117 @@ class OperationRunner {
           continue;
         }
 
-        // Forward gating: if this step's `needs` aren't all completed (e.g. a
-        // dependency was skipped by [j] jump or --from-step), warn and offer to
-        // go back. Skipped ≠ completed. Operator agency: [y] proceeds anyway.
+        // `needs`: a prerequisite this run has not completed (skipped by [j]
+        // or --from-step, never reached, skipped by hand) is run first, then
+        // the loop comes back here. Run-once: a completed prerequisite is
+        // never run again, so a value it recorded stays the one it recorded.
+        // Skipped ≠ completed. The operator may start anyway ([y]).
+        let needsNote: { action: string; notes: string } | undefined;
         const missing = unmetNeeds(depGraph, i, stepIsCompleted);
         if (missing.length > 0) {
-          const firstUnmet = missing[0];
+          const alreadyRun = prerequisitesRun.get(i);
+          const runnable = prerequisitesToRun(
+            depGraph,
+            i,
+            stepIsCompleted,
+          ).filter((k) => !flatSteps[k].filteredByEnv);
+          const next = runnable.find((k) => !alreadyRun?.includes(k));
           const missingLabels = missing
-            .map((k) => `${steps[k].step.name} (${steps[k].status})`)
+            .map((k) => `${ref(k)} (${steps[k].status})`)
             .join(', ');
-          console.log(`\n${DIVIDER}`);
-          console.log(`${stepNum} ${typeLabel}: ${step.name}`);
-          console.log(`    ⚠️  This step needs: ${missingLabels}`);
-          const proceed = (
-            await question(
-              `    Start anyway? [y=proceed / Enter=go back to "${steps[firstUnmet].step.name}"]: `,
-            )
-          )
-            .trim()
-            .toLowerCase();
-          if (proceed === 'y' || proceed === 'yes') {
-            logger.emit({
-              type: 'user_input',
-              action: 'needs_override',
-              ...site.tag,
-              actor: state.context.operator,
-              notes: `unmet needs: ${missingLabels}`,
-            });
-          } else if (gatedBackOnce.has(i)) {
-            // Already went back from this gate once and returned unsatisfied —
-            // proceed to avoid an infinite bounce (piped/EOF stdin).
-            logger.emit({
-              type: 'user_input',
-              action: 'needs_override',
-              ...site.tag,
-              actor: state.context.operator,
-              notes: `unmet needs (auto-proceed after go-back): ${missingLabels}`,
-            });
-          } else {
-            gatedBackOnce.add(i);
-            logger.emit({
-              type: 'user_input',
-              action: 'back',
-              ...site.tag,
-              actor: state.context.operator,
-              notes: `go back to unmet dependency: ${steps[firstUnmet].step.name}`,
-            });
-            executor.goToStep(firstUnmet);
+          const goToPrerequisite = (target: number): void => {
+            prerequisitesRun.set(i, [...(alreadyRun ?? []), target]);
+            prerequisiteOf.set(target, i);
+            returns.push({ to: i, revisiting: target, needs: true });
+            executor.revisitStep(target);
             persistProgress();
-            i = firstUnmet - 1;
+            logger.emit({
+              type: 'user_input',
+              action: 'needs_goto',
+              ...site.tag,
+              target,
+              actor: state.context.operator,
+              notes: `running ${ref(target)} first (needed by ${ref(i)})`,
+              return_stack: returnStack(),
+            });
+            console.log(
+              `    ⛓  Running ${ref(target)} first. ${ref(i)} comes next.`,
+            );
+          };
+          if (next !== undefined && alreadyRun) {
+            // Back from one prerequisite with another still to run: the
+            // operator already chose to run them first.
+            console.log(`\n${DIVIDER}`);
+            console.log(`${stepNum} ${typeLabel}: ${step.name}`);
+            console.log(`    ⛓  Still needs: ${missingLabels}`);
+            goToPrerequisite(next);
+            i = next - 1;
             continue;
           }
+          console.log(`\n${DIVIDER}`);
+          console.log(`${stepNum} ${typeLabel}: ${step.name}`);
+          console.log(`    ⛓  This step needs: ${missingLabels}`);
+          const unreachable = missing.filter((k) => flatSteps[k].filteredByEnv);
+          if (unreachable.length > 0)
+            console.log(
+              `    ⚠️  Not in this environment (when:): ${unreachable.map(ref).join(', ')}`,
+            );
+          const offer = next ?? runnable[0];
+          let answer = '';
+          if (rlClosed) {
+            // stdin is gone: run what can run (once each), then go on.
+            answer = next !== undefined ? '' : 'y';
+          } else {
+            for (;;) {
+              answer = (
+                await question(
+                  offer !== undefined
+                    ? `    Start anyway? [y=start without it / Enter=run ${ref(offer)} first, then come back]: `
+                    : '    Start anyway? [y=start without it / q=quit]: ',
+                )
+              )
+                .trim()
+                .toLowerCase();
+              if (
+                offer !== undefined ||
+                answer === 'y' ||
+                answer === 'yes' ||
+                isQuitHere(answer)
+              )
+                break;
+              if (rlClosed) {
+                answer = 'y';
+                break;
+              }
+            }
+          }
+          if (isQuitHere(answer)) {
+            abortWalk(i);
+            break;
+          }
+          if (offer !== undefined && answer !== 'y' && answer !== 'yes') {
+            goToPrerequisite(offer);
+            i = offer - 1;
+            continue;
+          }
+          needsNote = {
+            action: 'needs_override',
+            notes: `⚠️ Started without its needs: ${missingLabels}`,
+          };
+        } else if (prerequisitesRun.has(i)) {
+          needsNote = {
+            action: 'needs_satisfied',
+            notes: `⛓ Its needs ran first: ${(prerequisitesRun.get(i) ?? []).map(ref).join(', ')}`,
+          };
         }
+        prerequisitesRun.delete(i);
+        const neededBy = prerequisiteOf.get(i);
+        prerequisiteOf.delete(i);
+        if (neededBy !== undefined && !needsNote)
+          needsNote = {
+            action: 'needs_prerequisite',
+            notes: `⛓ Run first: ${ref(neededBy)} needs it`,
+          };
 
         const resolvedCommand = tryResolve(step.command, step.variables);
         // A script-only step has no inline command; its runnable action is
@@ -3427,13 +3546,25 @@ class OperationRunner {
               }
             : {}),
         });
+        // What `needs` did on the way here, as a note on this step's record.
+        if (needsNote)
+          logger.emit({
+            type: 'user_input',
+            action: needsNote.action,
+            ...site.tag,
+            actor: state.context.operator,
+            notes: needsNote.notes,
+          });
 
         console.log(`\n${DIVIDER}`);
         console.log(`${stepNum} ${typeLabel}: ${step.name}`);
         if (position.parent) console.log(`    Section  : ${position.parent}`);
+        const returnFrame = returns.at(-1);
         console.log(
-          returnTo !== undefined && i === revisiting
-            ? `    Next     : back to ${ref(returnTo)} (re-running this step only)`
+          returnFrame && i === returnFrame.revisiting
+            ? returnFrame.needs
+              ? `    Next     : back to ${ref(returnFrame.to)} (it needs this step)`
+              : `    Next     : back to ${ref(returnFrame.to)} (re-running this step only)`
             : position.next
               ? `    Next     : ${position.next} (${position.remaining} remaining)`
               : '    Next     : — last step',
@@ -3469,7 +3600,7 @@ class OperationRunner {
         // already have run), once, and record it on the step for report.md.
         if (
           !inRollback &&
-          resumed &&
+          resumed?.recap &&
           resumed.recap.index === i &&
           !resumedRecapShown
         ) {
@@ -3927,7 +4058,7 @@ class OperationRunner {
           // step, with the recap above it. Once per resume.
           if (
             !inRollback &&
-            resumed?.recap.index === i &&
+            resumed?.recap?.index === i &&
             !resumedVerifyDone &&
             (resumed.recap.enterSentAt || resumed.recap.pastedAt) &&
             step.expect
@@ -4284,12 +4415,11 @@ class OperationRunner {
               for (let k = i; k < navTarget; k++) logSkip(k);
             } else if (navRerunOnly) {
               executor.revisitStep(navTarget);
-              revisiting = navTarget;
-              // Keep the furthest point if a re-run nests another re-run.
-              returnTo = Math.max(returnTo ?? i, i);
+              // Back here once it is done; an outer return stays below it.
+              returns.push({ to: i, revisiting: navTarget });
             } else {
               executor.goToStep(navTarget);
-              returnTo = undefined;
+              returns.length = 0;
             }
             persistProgress();
             logger.emit({
@@ -4300,14 +4430,15 @@ class OperationRunner {
               notes: navIsJump
                 ? `jumped to ${ref(navTarget)}`
                 : navRerunOnly
-                  ? `re-running ${ref(navTarget)} only, then back to ${ref(returnTo ?? i)}`
+                  ? `re-running ${ref(navTarget)} only, then back to ${ref(i)}`
                   : `re-running from ${ref(navTarget)}`,
+              return_stack: returnStack(),
             });
             console.log(
               navIsJump
                 ? `    ⏭  Jumping to ${ref(navTarget)} — steps in between marked skipped.`
                 : navRerunOnly
-                  ? `    ↩  Re-running ${ref(navTarget)} only. ${ref(returnTo ?? i)} comes next.`
+                  ? `    ↩  Re-running ${ref(navTarget)} only. ${ref(i)} comes next.`
                   : `    ↩  Going back to ${ref(navTarget)} — re-running from there.`,
             );
             i = navTarget - 1;
@@ -4468,6 +4599,7 @@ class OperationRunner {
         site: forwardSite,
         depGraph,
         persist: persistProgress,
+        returns: resumed?.returns,
       });
 
       // Finishing the last step must not close the door on rollback: offer

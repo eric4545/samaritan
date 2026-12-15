@@ -1,0 +1,19 @@
+name: Needs in a fragment
+version: 1.0.0
+description: A fragment used twice resolves its needs inside each copy
+
+environments:
+  - name: staging
+    description: Staging
+
+steps:
+  - uses: ./needs-fragment/restart-service.yaml
+    with:
+      SERVICE: web-server
+  - uses: ./needs-fragment/restart-service.yaml
+    with:
+      SERVICE: api-gateway
+  - name: Report
+    type: manual
+    needs: [Restart web-server, Restart api-gateway]
+    command: echo done

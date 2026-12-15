@@ -1,0 +1,64 @@
+name: Restart With A Shared Derivation
+version: 1.0.0
+description: |
+  One derivation step, several independently re-runnable steps that use the
+  shell variable it sets, and no duplicated command text.
+
+  `needs: [<step>]` means: before this step starts, every step it names must
+  have completed in this run. When one has not (skipped by `[j]` or
+  `--from-step`, skipped by hand, never reached), the run says so and, on
+  Enter, walks that step first, then comes back. `y` starts the step without
+  it. A prerequisite that already completed is never run again: a value it
+  recorded stays the one it recorded.
+
+  - The derivation runs in the same pane as the steps that use it, so the
+    variable it sets reaches them through the shell, as in a straight run.
+  - A run aborted while it walks a prerequisite resumes there
+    (`samaritan resume <id>`) and still comes back to the step that needs it.
+  - A rollback list is its own scope: its entries `needs` entries of the same
+    list, never a forward step. The rollback below imports the derivation
+    itself with `uses:`, because it may run after a forward flow that failed
+    before deriving anything.
+
+  `validate` errors on a `needs` entry that names no step, a cycle, a later
+  step, a dependency `when:` leaves out of an environment the dependent step
+  runs in, and a rollback entry that needs a forward step.
+
+  `samaritan lint` (`flow/duplicate-command`) reports the opposite: the
+  derivation copied into a later step of the same session, with nothing in
+  between that changes what it reads. Its message names the step to list in
+  `needs:`.
+
+environments:
+  - name: staging
+    description: Staging environment
+  - name: production
+    description: Production environment
+
+steps:
+  - uses: ./templates/derive-active-color.yaml
+
+  - name: Announce the restart
+    type: manual
+    instruction: Post in the ops channel that the web service restarts now.
+
+  - name: Restart the active deployment
+    type: manual
+    needs: [Derive the active color]
+    command: kubectl rollout restart deployment/"web-${ACTIVE_COLOR:?}" -n web
+    expect:
+      contains: restarted
+    rollback:
+      - uses: ./templates/derive-active-color.yaml
+      - name: Undo the restart
+        needs: [Derive the active color]
+        command: kubectl rollout undo deployment/"web-${ACTIVE_COLOR:?}" -n web
+        expect:
+          contains: rolled back
+
+  - name: Verify the rollout
+    type: manual
+    needs: [Derive the active color]
+    command: kubectl rollout status deployment/"web-${ACTIVE_COLOR:?}" -n web --timeout=120s
+    expect:
+      contains: successfully rolled out

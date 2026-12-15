@@ -460,12 +460,17 @@ describe('Generate Command', () => {
       );
       assert.ok(
         md.startsWith(
-          '# Confirm the pods are running before the restart.\nkubectl get pods -n web-production -l app=web-server\n### expect contains: Running\n',
+          '# 1. Check current pods\n### note Confirm the pods are running before the restart.\nkubectl get pods -n web-production -l app=web-server\n### expect contains: Running\n',
         ),
         md,
       );
       assert.ok(md.includes('### expect equals 5'), md);
-      assert.ok(!md.includes('```'), 'no code fences');
+      // The one fence is the message the last step posts: a paste target.
+      assert.strictEqual(md.split('\n').filter((l) => l === '```').length, 2);
+      assert.ok(
+        md.includes('```\n<!here> web-server restarted in web-production\n'),
+        md,
+      );
       assert.ok(!md.startsWith('---'), 'no front matter');
     });
 
@@ -489,7 +494,7 @@ describe('Generate Command', () => {
       );
       assert.ok(staging.includes('-n web-staging'));
       assert.ok(!staging.includes('Announce'));
-      assert.ok(production.includes('# Announce in the production channel'));
+      assert.ok(production.includes('# 4. Announce in the production channel'));
     });
 
     it('a refusal exits non-zero with its reason on stderr', () => {

@@ -130,7 +130,7 @@ describe('resume: never resume blind', () => {
       ['s', 'q'],
     );
     const resume = runSequenced(['resume', sessionId], ['', 'q']);
-    assert.match(resume.out, /This step needs: Step A \(skipped\)/);
+    assert.match(resume.out, /This step needs: Step 1: Step A \(skipped\)/);
   });
 
   it('says what was done on the step the run stopped on, and records it', () => {

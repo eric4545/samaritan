@@ -6,9 +6,16 @@ description: |
 
     samaritan generate manual minimal-manual.yaml --env staging --minimal
 
-  Each step becomes a one-line `#` heading (its description, or its name),
-  the raw command with variables resolved, and one `### expect` line per
-  check. Sub-steps use `##`. Rollbacks follow `### rollback`.
+  Each step becomes a one-line `# <number>. <name>` heading, its
+  description's first line as a `### note`, the raw command with variables
+  resolved, and one `### expect` line per check. Sub-steps use `##` and a
+  dotted number (`## 3.1.`). Rollbacks follow `### rollback`.
+
+  A plain line is always a command. Instruction prose becomes a `### note`
+  line (a numbered item stays as written), and a code block that is not
+  shell, such as the message the last step posts, keeps a fence, so it is
+  visibly not a command and a rendered page shows its text literally. A
+  fence does not stop a shell from running the block if it is pasted there.
 
 environments:
   - name: staging
@@ -47,4 +54,12 @@ steps:
 
   - name: Announce in the production channel
     when: [production]
-    instruction: Post "web-server restarted" in the release channel.
+    instruction: |
+      1. Post this message in the release channel:
+
+      ```
+      <!here> web-server restarted in ${NAMESPACE}
+      [Change] [OPS-0000](https://tickets.example.com/browse/OPS-0000)
+      ```
+
+      2. Reply in the same thread once the error rate is back to normal.

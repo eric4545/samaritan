@@ -205,13 +205,13 @@ describe('lint config: extends and profiles', () => {
     const none = loadLintConfig(tree().op, RULE_IDS, undefined, [
       'samaritan:strict',
     ]);
-    assert.strictEqual(none.rules['deps/unknown-ref'], 'error');
+    assert.strictEqual(none.rules['expect/redos-prone'], 'error');
     assert.strictEqual(none.rules['style/hardcoded-env'], 'warning');
-    const { op } = tree('lint:\n  rules:\n    deps/unknown-ref: warning\n');
+    const { op } = tree('lint:\n  rules:\n    expect/redos-prone: warning\n');
     const config = loadLintConfig(op, RULE_IDS, undefined, [
       'samaritan:strict',
     ]);
-    assert.strictEqual(config.rules['deps/unknown-ref'], 'warning');
+    assert.strictEqual(config.rules['expect/redos-prone'], 'warning');
   });
 });
 
@@ -279,6 +279,7 @@ describe('lint config: ESLint-style rule entries', () => {
   tools:
     - binaries: [web-ctl]
       shows_content: [logs]
+      inert: [version]
       outcomes:
         - { family: web-app, verb: deploy, tokens: [DEPLOYED] }
       known_options:
@@ -287,6 +288,7 @@ describe('lint config: ESLint-style rule entries', () => {
 `);
     const [tool] = loadLintConfig(op, RULE_IDS).tools;
     assert.deepStrictEqual(tool.showsContent, ['logs']);
+    assert.deepStrictEqual(tool.inert, ['version']);
     assert.deepStrictEqual(tool.outcomes, [
       { family: 'web-app', verb: 'deploy', tokens: ['DEPLOYED'] },
     ]);

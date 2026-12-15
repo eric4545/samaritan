@@ -2,7 +2,15 @@
   "$schema": "https://biomejs.dev/schemas/2.2.4/schema.json",
   "assist": { "actions": { "source": { "organizeImports": "on" } } },
   "files": {
-    "includes": ["**", "!**/dist", "!**/node_modules", "!**/coverage"]
+    "includes": [
+      "**",
+      "!**/dist",
+      "!**/node_modules",
+      "!**/coverage",
+      "!formal/vectors",
+      "!formal/.lake",
+      "!formal/lake-manifest.json"
+    ]
   },
   "javascript": {
     "formatter": {

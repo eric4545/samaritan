@@ -342,19 +342,53 @@ and `Next : … (N remaining)` (env-filtered steps excluded). The executor
 excludes them from its counts too (`excludeSteps`; `skipStep`/`jumpToStep`/
 `goToStep`/`revisitStep`/`resumeFromIndex` never count an excluded step), see
 `feature-surface.md`. Top-level detection for
-the `needs` dep graph is still `/^\d+$/` on the label.
+the forward `needs` dep graph is still `/^\d+$/` on the label; a rollback walk
+uses `depGraphOf(flat, 'rollback')`: every entry keeps its needs and a ref
+resolves among its siblings (same parent label), as validate scopes it.
+
+## `needs` — walk the prerequisite first, then come back
+
+At the top of each step (after the env-filter and `--pic` skips, before
+`step_start`): `unmetNeeds(depGraph, i, stepIsCompleted)` (skipped ≠
+completed). Unmet → `prerequisitesToRun(graph, i, done)` (`step-deps.ts`,
+pure: listed order via `graph.needsListed`, each one's unmet needs first,
+DFS; a satisfied one is not re-run nor looked behind — run-once by run
+state, never re-run on satisfaction) minus env-filtered ones. First time:
+`⛓ This step needs: …` + `Start anyway? [y=start without it / Enter=run
+<ref> first, then come back]`. Enter → `goToPrerequisite(t)`:
+`prerequisitesRun[i] += t`, `prerequisiteOf[t] = i`, push `{to: i,
+revisiting: t, needs: true}`, `revisitStep(t)`, `needs_goto {target,
+return_stack}`. Back on `i` with another still to run → no question (`⛓
+Still needs`). Every one already offered and still unmet (skipped again) →
+asked again; a need `when:` leaves out → only `y` / `q`; closed stdin →
+run what can run once, then `y`. After `step_start` ONE note event, folded
+into the step's (or rollback entry's) notes: `needs_prerequisite` (`⛓ Run
+first: Step 3 … needs it`), `needs_satisfied` (`⛓ Its needs ran first: …`),
+`needs_override` (`⚠️ Started without its needs: …`). Resume seeds
+`prerequisitesRun` from `needs` frames. Tests:
+`tests/cli/needs-prerequisite.test.ts` (fixtures `needs-prerequisite*.yaml`,
+rollback via `examples/needs-prerequisite.yaml`), `tests/cli/run.test.ts`
+"needs forward-gating".
 
 ## `[b]` back / `[j]` jump / `--from-step`
 
 **Re-run only (#117):** `[b]` with steps in between asks `Re-run only …? [y /
 n=rewind]` (`confirmKey`). `y` → `navRerunOnly` → `executor.revisitStep(t)`
-(resets ONLY `t`), sets `revisiting = t` + `returnTo = max(returnTo ?? i, i)`.
-At the loop top, once `i > revisiting` and `i < returnTo`,
-`executor.returnToStep(returnTo)` (index only, no status change) + `rerun_return`
-event + `i = returnTo - 1; continue`. Header `Next :` says `back to step N`. A
-plain rewind clears `returnTo`. Not persisted: abort mid-re-run resumes after
-the re-run step. Why not `[b]` + `[j]`: `jumpToStep` marks the rewound
-(`pending`) steps `skipped` even though they ran. Tests: `run command: [b]
+(resets ONLY `t`) and pushes `{to: i, revisiting: t}` on the walk's return
+stack `returns: ReturnFrame[]` (innermost last; shared with the `needs`
+detour above). At the loop top, while the top frame's `revisiting < i`: pop
+it; `i < to` → `executor.returnToStep(to)` (index only, no status change) +
+`rerun_return` event + `i = to - 1; continue stepLoop`; `i === to` (the step
+run out of order sat right before) → `↪ Back at` + `rerun_return`, no nav;
+`i > to` ([j] past it) → dropped. Header `Next :` says `back to step N`. A
+plain rewind empties the stack. **Persisted through events:** `needs_goto`,
+`rerun`, `rerun_return`, `back`, `jump` carry `return_stack`;
+`pendingReturns(events, startIndex)` (`resume-state.ts`) takes the last one
+(frames with `revisiting >= startIndex` only) and `resume` passes it to
+`resumeFromIndex(start, recorded, {recordedUpTo, pending})` (steps up to the
+return target keep their recorded status, the revisited ones start over) and
+to the walk (`StepTrack.returns`). Why not `[b]` + `[j]`: `jumpToStep` marks
+the rewound (`pending`) steps `skipped` even though they ran. Tests: `run command: [b]
 re-run one earlier step` (`rerun-step.yaml`), executor `revisitStep`.
 
 `executor.goToStep(index)` (rewind) resets the target + every later step to
@@ -694,6 +728,9 @@ either location). `resumeSession` order matters: parse → `prepareFlatOperation
   env-filtered → `skipped`; no record → `completed` (resume `--from-step`,
   older logs). It used to mark EVERY earlier step completed: a skipped step
   then satisfied `needs` (seen in a real repro).
+  A pending return stack (`pendingReturns`: stopped while a `needs`
+  prerequisite or a `[b]` re-run-only step was up) restores the statuses up
+  to its target and comes back there; see "`[b]` back" above.
 - **Step list:** `session_start.steps` = `recordedStepsOf(flatSteps)`
   (`{label, name}`, names resolved). `runbookMismatches(events, now, i)`
   compares, by resolved name, every index with a fold record plus the resume

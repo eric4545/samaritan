@@ -180,6 +180,12 @@ export interface ToolProfile {
   reads?: Verb[];
   /** Mutating invocations that need no read-back (`rm` of a temp file). */
   readBackExempt?: Verb[];
+  /**
+   * Invocations that print or test and change nothing (`echo`, `printf`,
+   * `true`, `export`): `flow/duplicate-command` looks past them when it asks
+   * whether anything between two derivations changed what they read.
+   */
+  inert?: Verb[];
   /** How invocations name the resource they act on, first match wins. */
   resources?: ResourceRule[];
   /**

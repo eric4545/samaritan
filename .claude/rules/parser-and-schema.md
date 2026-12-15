@@ -21,7 +21,10 @@ add it to `StepContent` so both types benefit automatically.
 `variables`, `capture`, `retry`, `rollback`, `section_heading`, `timeline`,
 `ticket`, `manual_override`, `manual_instructions`, `estimated_duration`, `env`,
 `usesGroup` (parser-set: groups steps expanded from one `uses:` block for
-block-aware phase grouping).
+block-aware phase grouping), `usesScope` (parser-set by `stampUsesScope` in
+BOTH `uses:` branches, steps and rollback: one id per enclosing expansion,
+outermost first; `buildStepDepGraph` resolves a `needs` ref inside the
+innermost expansion that holds a match, then outwards, then globally).
 
 ## YAML short forms — expanded BEFORE parsing, never after
 
@@ -94,7 +97,7 @@ one pure helper `buildGlobalRollback(globalSteps, stepsToAggregate, { aggregate 
 (`src/lib/global-rollback.ts`): explicit `rollback.steps` followed by every
 step's own rollback (recursing `sub_steps`) in reverse step order, each named
 `↩ Rollback for "<step>"`. It returns `EffectiveRollbackStep[]` — folded entries
-also carry `sourceAnchor` (`stepRollbackAnchor(step)` from `src/lib/anchor.ts`),
+also carry `sourceAnchor` / `sourceHeading` (from the `rollbackAnchors` table, `src/lib/anchor.ts`),
 the jump-link target the manuals' inline rollback links point at (see
 `.claude/rules/manuals.md`). `EffectiveRollbackStep extends RollbackStep` with an
 OPTIONAL `sourceAnchor`, so it stays assignable to `RollbackStep[]` and the run

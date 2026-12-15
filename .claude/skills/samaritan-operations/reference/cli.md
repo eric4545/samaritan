@@ -63,8 +63,11 @@ directory or example ships with this repo today.
   `flow/duplicate-command` (on: a read/change an earlier step already ran
   with the same `expect`, only reads in between, compared after the step's
   own `${VAR}`s, option order ignored, per env and per rollback list; a
-  change, `sleep`, unknown script or command-less step resets; option
-  `allow`), opt-in `flow/read-without-verify` (warning under strict/all: a
+  change, `sleep`, unknown script or command-less step resets; also a
+  `NAME=$(read)` derived again in the same session and `uses:` copy with
+  only reads / `inert` commands (`echo`, `jq`) or a same-tool change of
+  another resource of the same kind between → message names the step to
+  put in `needs:`; option `allow` = checks repeated on purpose), opt-in `flow/read-without-verify` (warning under strict/all: a
   read-only step with no expect/confirm/capture/required evidence; mutating
   steps left to mutate-without-verify, one finding per step),
   `expect/verb-token` (on: an expect looking for another change's status —
@@ -245,16 +248,27 @@ directory or example ships with this repo today.
 - `--resolve-vars` — substitute `${VAR}` against the selected env's variables at
   generation time.
 - `--minimal` — a third Markdown layout (`src/manuals/minimal-generator.ts`):
-  one environment, a one-line `#` heading per step (first description line
-  outside a code block, else the name; sub-steps `##`; a description's code
-  block lines follow raw), `### if <cond>`, the raw instruction lines (matched
-  fence pairs removed) and command lines (only a whole-command fence removed),
+  one environment, a one-line `# <number>. <name>` heading per step
+  (sub-steps `## 3.1. <name>`; the numbers of the `--env` manual and `run`,
+  so a step `when:` leaves out keeps the others' numbers), `### if <cond>`,
+  the description's first prose line as `### note <line>` then its code
+  blocks, instruction prose as numbered
+  items (as written) or `### note <paragraph>` lines (an instruction is never
+  a command), command lines (only a whole-command fence removed),
   variables always resolved, `### approval <approvers>`, one
   `### expect <check>` per check (multi-line value as `\n`, `retry` left out),
   `### confirm <question>`, `### rollback` + each entry's raw commands and its
   own expect/confirm, a final `# rollback` for explicit `rollback.steps`.
-  `script:` is the line `bash <path>` (vars resolved). No tables, front
-  matter, step numbers, PIC or evidence. Needs `--env` (must be declared) or
+  `script:` is the line `bash <path>` (vars resolved). A code block in an
+  instruction or description tagged `bash`/`sh`/`shell`/`zsh`/`ksh` renders as
+  plain command lines; any other (untagged, `text`, `markdown`, …) is a paste
+  target and keeps a fence (lengthened past any fence-like payload line;
+  pairing as CommonMark: a fence line indented > 3 past the opener is
+  content), text as parsed. Invariant: every unmarked plain line is a
+  command. A fence is NOT shell-safe: pasted into bash, a fenced block runs
+  (backtick command substitution, or line by line); only `#`/`###` lines are
+  comments. No tables, front
+  matter, PIC or evidence. Needs `--env` (must be declared) or
   `--all-envs` unless the file has one environment; refused with `-f` other
   than markdown, `--gantt` or `--run`. Default output
   `manuals/<file>-<env>-minimal.md`.
@@ -344,7 +358,7 @@ Per manual/sidecar step:
 - Sidecar `↵` with a command, no `[p]` this step and NO pane output since step start asks `Mark done anyway? [y / n=go back]` (stray-Enter guard; `y` → `done_without_run` event + ⚠️ report note)
 - Failed verify prompt is single-key; in sidecar with a pane it offers `y=re-run` first: paste the same command again + guarded Enter + wait + re-verify (one key instead of Enter → `[p]` → `[y]`). Enter = back to the step bar (never ends the run); the non-sidecar `automatic` prompt stops the run only on `q`. When the pane is not back at the prompt of this step's `[p]` (`paneLooksBusy`), the prompt reads `⏳ Command may still be running — output not final yet.` with `v=re-verify` first and no `y=re-run`; `[y]`'s quiet fallback prints `⏸ … may still be running` instead of `✔ Finished.`
 - First sidecar bar with `[p]` and a pane prints a one-time `ℹ️  Flow: p … → y … → ↵ …` legend (`sidecarFlowLegend`)
-- `[b]` back — go back to an earlier step and re-run from there (resets it + later steps to pending; audit log keeps the prior attempt); not offered on the first step. With steps in between, it first asks `Re-run only "<picked>", then come back to "<current>"? [y / n=rewind]`: `y` resets only the picked step and returns to the current one after it, leaving the in-between steps' status untouched (events `rerun` / `rerun_return`); `n` = the rewind
+- `[b]` back — go back to an earlier step and re-run from there (resets it + later steps to pending; audit log keeps the prior attempt); not offered on the first step. With steps in between, it first asks `Re-run only "<picked>", then come back to "<current>"? [y / n=rewind]`: `y` resets only the picked step and returns to the current one after it, leaving the in-between steps' status untouched (events `rerun` / `rerun_return`, each with the pending `return_stack`, so a `resume` after an abort during the re-run picks the re-run step up and still comes back); `n` = the rewind
 - `[j]` jump — jump **forward** to a later step; the current step through the target are recorded as **skipped** (⏭) in the report, execution resumes at the target; not offered on the last step. Startup equivalent: `run --from-step <step>`
 - `[r]` rollback — run *this step's* `rollback`, then the run moves on (the step is left not done; the report marks it `↩ rolled back`). The entries are **walked as steps** by the same loop: `[↩ Rollback 1.2 · 3/5]` headings with section labels, `when:` at every level (other environments' entries left out, siblings keep their numbers), `script:` entries, and every gate and key a step has (`type: approval`, `evidence.required` + `[e]`, `confirm:`, `[v]`, `[p]`/`[y]`/`[!]`, `[b]`/`[j]`, `--pic`, `needs:`). An entry has no `[r]`/`[g]`; `q` (or `a`) aborts the rest of the rollback. An entry with no `type:` is `manual`; `type: automatic` gets the `↵ send` bar in a non-sidecar spawned-tmux run — samaritan never sends a rollback command without a key. The report lists each entry with its number, outcome (completed / partial / NOT executed overall, never an assumed success), approval, verify checklist, notes and evidence. When this step has no rollback of its own, offers the **nearest upstream** step's rollback instead (needs chain first, else document order; only completed steps qualify).
 - `[g]` global rollback — only when the operation declares a top-level `rollback:`. Previews + runs the consolidated recovery (explicit `rollback.steps` + every **completed** step's rollback in reverse step order — each step's own entries in authored order — when `aggregate_step_rollbacks: true`; ordered by reverse-topological order when `needs` are present) after a single-key `y`, then aborts the operation. After the last step an **All steps done** screen still offers `r`/`g` before the run exits
@@ -375,7 +389,7 @@ renders `**Confirmation (out of band)**: ✅ CONFIRMED by <op> at <time>` +
 `☑️ confirmed` in the "Steps at a glance" table. Not asked on `approval` steps
 or in non-sidecar `automatic` runs.
 
-**Forward gating (`needs`):** before a step whose `needs` aren't all completed (e.g. a dependency was skipped by `[j]` jump or `--from-step`), the run loop warns (`⚠️ This step needs: …`) and prompts `Start anyway? [y=proceed / Enter=go back]`. `y` proceeds (logging a `needs_override` audit event); Enter rewinds to the first unmet dependency. Skipped ≠ completed.
+**Prerequisites (`needs`):** before a step whose `needs` have not completed in this run (skipped by `[j]`, `--from-step` or `s`), the run prints `⛓ This step needs: Step 1: … (skipped)` and asks `Start anyway? [y=start without it / Enter=run Step 1: … first, then come back]`. Enter walks the prerequisite as a normal step (heading `Next : back to Step 3: … (it needs this step)`), then `↪ Back at Step 3`; several run in listed order, each one's own unmet needs first, asked once (events `needs_goto`, then `rerun_return`). Run-once: a completed prerequisite is never walked again (re-run one on purpose with `[b]`). A prerequisite skipped again → the gate asks again, `y` starts without it (`needs_override`). Report notes on both steps (`needs_prerequisite` / `needs_satisfied` / `needs_override`). Works in rollback walks within one rollback list. Skipped ≠ completed.
 
 ## Run artifacts
 
@@ -397,6 +411,10 @@ saves its attached pane (`--attach`/`[t]`) as the stable pane id (`%3`) in
 **Resume never resumes blind** (`src/lib/resume-state.ts`, from `events.jsonl`):
 - Earlier steps keep the status they ended with (skipped stays skipped, so
   `needs` still gates; rolled back stays pending), not all "completed".
+- Stopped while a `needs` prerequisite (or a `[b]` re-run-only step) was up:
+  `pendingReturns` reads the last `return_stack`; resume starts on that step
+  (`Then back to Step 3: … (it needs this step).`) and comes back. The steps
+  in between keep their recorded status.
 - `session_start` records the flat step list (`steps: [{label, name}]`).
   `resume` refuses (exit 1) when a recorded step, or the step it resumes at,
   is no longer at the same position (a step added/removed/reordered at or

@@ -186,6 +186,29 @@ export const SED: ToolProfile = {
   ],
 };
 
+/**
+ * Shell builtins that print, test or set a shell variable and change nothing
+ * outside the shell: `flow/duplicate-command` looks past them (`echo
+ * "${NAME:?}"` after a derivation). `sleep` is not here: time passing can
+ * change what a read shows.
+ */
+export const SHELL_OUTPUT: ToolProfile = {
+  id: 'shell-output',
+  binaries: [
+    'echo',
+    'printf',
+    'true',
+    'false',
+    ':',
+    'export',
+    'local',
+    'declare',
+    'readonly',
+    'typeset',
+  ],
+  inert: [''],
+};
+
 export const SET: ToolProfile = {
   id: 'set',
   binaries: ['set'],
@@ -288,5 +311,7 @@ export const WGET: ToolProfile = {
 export const JQ: ToolProfile = {
   id: 'jq',
   binaries: ['jq'],
+  // A filter: prints what it was given, changes nothing.
+  inert: [''],
   output: { default: 'json', textOptions: ['-r', '--raw-output', '-j'] },
 };

@@ -363,7 +363,7 @@
                 "type": "boolean"
               },
               "needs": {
-                "description": "Steps this one depends on, by name or `id` (top-level steps only). A run warns before starting a step whose needs are not completed, and the global rollback undoes in reverse dependency order.",
+                "description": "Earlier steps this one depends on, by name or `id` (top-level steps; in a `uses:` file, that file's steps first). Before the step starts, a run walks each need that has not completed in this run first (asked once; `y` starts without it), then comes back; a completed need is never run again. `validate` errors on a name that matches no step, a later step, a cycle, or a step `when:` leaves out of an environment this step runs in. The global rollback undoes in reverse dependency order.",
                 "type": "array",
                 "items": {
                   "type": "string"
@@ -888,7 +888,7 @@
           "type": "boolean"
         },
         "needs": {
-          "description": "Accepted for parity with a step; not used for rollback steps.",
+          "description": "Entries of the same rollback list this entry depends on, by name or `id`. Walked first when they have not completed in this rollback, as for a step. Never a forward step: a rollback may run before the forward flow reached it, so import a shared derivation with `uses:` instead.",
           "type": "array",
           "items": { "type": "string" }
         },

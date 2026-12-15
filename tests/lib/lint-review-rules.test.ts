@@ -323,6 +323,165 @@ describe('flow/duplicate-command', () => {
     ]);
   });
 
+  describe('a derivation repeated (NAME=$(read))', () => {
+    const DERIVE =
+      'ACTIVE_COLOR=$(kubectl get service web -n web -o jsonpath=\'{.spec.selector.color}\') && echo "${ACTIVE_COLOR:?}"';
+    const derive = (name: string, more: Record<string, unknown> = {}) =>
+      s(name, DERIVE, more);
+
+    it('fires and points at needs: on the earlier step', () => {
+      const [message] = of(
+        rule,
+        lint([
+          derive('Find the active color', { id: 'derive' }),
+          s('Pods', 'kubectl get pods -n web'),
+          derive('Switch traffic'),
+        ]),
+      );
+      assert.match(
+        message,
+        /step "Switch traffic": `ACTIVE_COLOR=\$\(kubectl get …\)` derives `ACTIVE_COLOR` again, as step "Find the active color" did/,
+      );
+      assert.match(message, /give this step `needs: \[derive\]`/);
+      assert.match(message, /`allow` option if the repeat is on purpose/);
+    });
+
+    it('names the step by its name when it has no id', () => {
+      const [message] = of(rule, lint([derive('Find'), derive('Again')]));
+      assert.match(message, /`needs: \[Find\]`/);
+    });
+
+    it('already needs the earlier step: remove the copy', () => {
+      const [message] = of(
+        rule,
+        lint([
+          derive('Find', { id: 'derive' }),
+          derive('Again', { needs: ['derive'] }),
+        ]),
+      );
+      assert.match(message, /already `needs` it, so remove the copy/);
+    });
+
+    it('a sub-step cannot take needs: no needs hint', () => {
+      const [message] = of(
+        rule,
+        lint([
+          derive('Find', { id: 'derive' }),
+          s('Section', undefined, { sub_steps: [derive('Again')] }),
+        ]),
+      );
+      assert.match(message, /derive it once and remove the copy/);
+      assert.doesNotMatch(message, /needs:/);
+    });
+
+    it('a pipe through jq is still a derivation', () => {
+      fires(rule, [
+        s('A', 'IP=$(kubectl get svc web -o json | jq -r .spec.clusterIP)'),
+        s('B', 'IP=$(kubectl get svc web -o json | jq -r .spec.clusterIP)'),
+      ]);
+    });
+
+    it('a change of another resource of the same kind does not count', () => {
+      fires(rule, [
+        derive('A'),
+        s('Patch api', "kubectl patch service api -n web -p '{}'"),
+        derive('B'),
+      ]);
+    });
+
+    it('silent after a change that may touch what it reads', () => {
+      // Another kind (a deployment owns pods), or another tool (helm
+      // changes services): kinds are related, so these count.
+      for (const between of [
+        s('Scale', 'kubectl scale deployment/web-blue -n web --replicas=3'),
+        s('Upgrade', 'helm upgrade web ./chart -n web'),
+      ]) {
+        silent(rule, [derive('A'), between, derive('B')]);
+      }
+      silent(rule, [
+        s('A', 'PODS=$(kubectl get pods -n web)'),
+        s('Restart', 'kubectl rollout restart deploy/web -n web'),
+        s('B', 'PODS=$(kubectl get pods -n web)'),
+      ]);
+      // Same resource changed in between.
+      silent(rule, [
+        derive('A'),
+        s('Patch', "kubectl patch service web -n web -p '{}'"),
+        derive('B'),
+      ]);
+      // An unknown script, a wait, a manual step.
+      for (const between of [
+        s('Script', './switch-traffic.sh'),
+        s('Pause', 'sleep 30'),
+        s('Hand', undefined, {
+          instruction: 'Flip the switch in the console.',
+        }),
+      ]) {
+        silent(rule, [derive('A'), between, derive('B')]);
+      }
+      // The repeating step changes the resource itself.
+      silent(rule, [
+        derive('A'),
+        s('B', `kubectl patch service web -n web -p '{}' && ${DERIVE}`),
+      ]);
+    });
+
+    it('silent in another session, another uses: copy, or allowlisted', () => {
+      silent(
+        rule,
+        [derive('A'), derive('B', { session: 'db' })],
+        {},
+        {
+          sessions: { db: {} },
+        },
+      );
+      silent(rule, [
+        derive('A', { usesScope: ['copy-1'] }),
+        derive('B', { usesScope: ['copy-2'] }),
+      ]);
+      fires(rule, [
+        derive('A', { usesScope: ['copy-1'] }),
+        derive('B', { usesScope: ['copy-1'] }),
+      ]);
+      silent(rule, [derive('A'), derive('B')], {
+        ruleOptions: { [rule]: [{ allow: ['kubectl get service'] }] },
+      });
+    });
+
+    it('another variable, or a command that changes state: silent', () => {
+      silent(rule, [
+        derive('A'),
+        s(
+          'B',
+          "OTHER=$(kubectl get service web -n web -o jsonpath='{.spec.selector.color}')",
+        ),
+      ]);
+      silent(rule, [
+        s('A', 'OUT=$(kubectl rollout restart deploy/web -n web)'),
+        s('B', 'OUT=$(kubectl rollout restart deploy/web -n web)'),
+      ]);
+    });
+
+    it('rollback entries of one list are compared with each other', () => {
+      const [message] = of(
+        rule,
+        lint([
+          s('Deploy', 'kubectl apply -f web.yaml', {
+            rollback: [
+              { name: 'Find', id: 'find', command: DERIVE },
+              { name: 'Again', command: DERIVE },
+            ],
+          }),
+        ]),
+      );
+      assert.match(
+        message,
+        /derives `ACTIVE_COLOR` again, as rollback entry "Find"/,
+      );
+      assert.match(message, /give this rollback entry `needs: \[find\]`/);
+    });
+  });
+
   it('is on by default', () => {
     fires(rule, [s('A', 'kubectl get pods'), s('B', 'kubectl get pods')], {
       rules: {},

@@ -37,6 +37,46 @@ All notable changes to this project are documented here. This project follows
   URL. A finding that holds in only some environments names them
   (`[dev]` in text and `validate`, `"environments"` in `--format json`).
   Example: `examples/lint/env-scoped/`.
+- **Lean 4 proofs of the core algorithms.** `formal/` proves the `needs`
+  prerequisite walk (each runs once, only unsatisfied ones, in dependency
+  order, exactly what is needed), the cycle check (no false positive or
+  negative) and stable sort, the operation-level rollback order (a step that
+  `needs` another is undone first), `resume` restoring the return stack,
+  `report merge` (status independent of session order), the executor
+  counters (progress never passes 100 %), the `[y]` Enter guard and `[p]`
+  paste text, the manual step numbers (no two steps share one, and the
+  single-env and multi-env numbers never name different steps) and the
+  rollback jump-link anchors (pairwise distinct). `tests/formal/vectors.test.ts` checks the TypeScript against
+  the proved models; a CI job checks the proofs. See
+  `docs/formal-verification.md`.
+
+- **`needs` runs a missing prerequisite first, then comes back.** A step
+  whose `needs` have not completed in this run (skipped by `[j]`,
+  `--from-step` or `s`) asks once: Enter walks each prerequisite as a normal
+  step in the same pane (listed order, its own needs first), then returns to
+  the step that needs it; `y` starts without it. A prerequisite that already
+  completed is never walked again, so a value it recorded stays the one it
+  recorded. One derivation step (`ACTIVE_COLOR=$(…)`) can now serve every
+  step that uses the variable, instead of a copy in each. The report notes it
+  on both steps. A run stopped during the detour resumes on the prerequisite
+  and still comes back (also for `[b]` → re-run only). Works on rollback
+  entries within their own list. Example: `examples/needs-prerequisite.yaml`.
+- **`needs` in `uses:` files and rollback lists.** A step from a `uses:` file
+  resolves a name inside its own copy of the file first, so one file used
+  twice keeps its own derivation each time. Rollback entries `needs` entries
+  of the same list.
+- **`flow/duplicate-command` points repeated derivations at `needs`.** A
+  step that sets a variable from a read the earlier step already made
+  (`ACTIVE_COLOR=$(kubectl get service web …)`) in the same session, with
+  nothing between them that may change what it reads, is reported. The
+  message names the step to list in `needs:`, or says to remove the copy
+  when the step already needs it. Copies inside two uses of one `uses:`
+  file are not compared. The `allow` option is left for checks repeated on
+  purpose, such as an identity check at a phase boundary.
+- **`inert` in tool profiles.** Verbs that print or test and change nothing
+  (`echo`, `printf`, `true`, `export`, `jq` are built in). A team profile can
+  add its own (`inert: [version]`). `sleep` is not inert.
+
 - **`loop: outside` / `loop: inside` on bans.** A `lint.banned` entry (and a
   `step/restricted` entry) can apply only to commands outside, or inside, a
   `while` / `until` / `for` loop. `pattern: 'sleep *'` with `loop: outside`
@@ -124,10 +164,17 @@ All notable changes to this project are documented here. This project follows
   `{ background: true }` and name a resource `$NAME` (`from_assignment`).
 
 - **A minimal Markdown manual.** `generate manual --env <name> --minimal`
-  writes a plain cheat sheet: a one-line `#` heading per step, the raw
-  command with variables resolved, and one `### expect <check>` line per
-  check, plus `### rollback` commands. No code fences, tables, front matter,
-  labels or step numbers. Gates stay visible (`### if`, `### approval`,
+  writes a plain cheat sheet: a one-line `# 3. <name>` heading per step
+  (`## 3.1. <name>` for a sub-step, the numbers of the `--env` manual and
+  the run), the raw command with variables resolved, and one
+  `### expect <check>` line per check, plus `### rollback` commands. No
+  tables, front matter or labels. A plain line is always a command:
+  description and instruction prose are `### note` lines (numbered items as
+  written), and a code block that is not shell, such as a message to post
+  or a query to paste into a UI, keeps a fence, so it is visibly not a
+  command and a rendered page shows its text literally (a `[label](url)`
+  stays text, `<!here>` stays visible). A fence does not make a mis-paste
+  into a shell safe. Gates stay visible (`### if`, `### approval`,
   `### confirm`), and rollback entries keep their own checks. Works with
   `--all-envs`; a file with one environment needs no `--env`, and an
   undeclared one is refused. See `docs/generating-manuals.md` and
@@ -300,6 +347,13 @@ All notable changes to this project are documented here. This project follows
 
 ### Changed
 
+- **`validate` errors on every `needs` that can never be met**: a name that
+  matches no step (was a warning), a dependency `when:` leaves out of an
+  environment the dependent step runs in (reported per environment), and a
+  rollback entry that needs a forward step (the rollback may run before the
+  forward flow got there; import the shared step with `uses:`). New lint rules
+  `deps/env-excluded` and `deps/rollback-forward-ref`; `deps/unknown-ref` is
+  an error by default.
 - **`flow/read-back` checks rollback entries.** A rollback entry that changes
   a named resource (`kubectl rollout undo deployment/web-server`, `kubectl
   scale … --replicas=3`, `helm rollback`) must be read back in that entry or
@@ -428,6 +482,23 @@ All notable changes to this project are documented here. This project follows
   put them back in their natural order.
 
 ### Fixed
+
+- **Executor counters no longer count a step twice.** Skipping or
+  completing a step whose status already counted (done, or skipped before)
+  raised the new counter without lowering the old one, and completing a step
+  left out by `when:` counted it. Found by the counter proof; no CLI path is
+  known to trigger it.
+
+- **Rollback jump-links of steps with similar names jumped to the wrong
+  undo.** With `aggregate_step_rollbacks`, `Deploy app` and `Deploy-App` (or
+  `Scale up` and `Scale_up`, or any two names written outside A-Z) shared one
+  anchor: both links landed on the second step's
+  undo, and the first step's undo rendered without its heading. The anchor is
+  now the one GitHub gives the heading (`Scale_up` → `scale_up`, `v1.2` →
+  `v12`), and a later colliding name gets its own heading and link,
+  `Rollback for "Deploy-App" (2)`. Manuals without a collision are unchanged.
+  All four formats. Found while proving the anchors distinct
+  (`formal/Samaritan/Manual.lean`).
 
 - **`validate` warned that a captured variable was undefined.** A
   `${NAME}` that a step's or sub-step's `capture:` sets printed `Variable 'NAME' used in steps but not defined in

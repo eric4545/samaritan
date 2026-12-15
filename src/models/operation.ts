@@ -266,6 +266,12 @@ export interface Step extends StepContent {
   // All steps from the same outermost `uses:` share one id, keeping the block
   // contiguous during phase grouping. Not authored in YAML.
   usesGroup?: { id: string; name?: string };
+  // Internal: set by the parser on every step (or rollback entry) expanded
+  // from a `uses:` block: one id per enclosing `uses:` expansion, outermost
+  // first. A `needs` on such a step resolves inside its own expansion first,
+  // so one fragment used twice keeps its own prerequisite each time. Not
+  // authored in YAML.
+  usesScope?: string[];
   // Internal: set by the parser on each step expanded from a `foreach`/`matrix`,
   // recording the ORIGINAL (pre-suffix) authored name/id. A `needs` reference to
   // that authored name/id therefore matches ALL expanded instances. Not authored

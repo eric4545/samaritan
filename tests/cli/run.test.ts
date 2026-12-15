@@ -1841,9 +1841,9 @@ describe("run command: one step number everywhere (the manual's)", () => {
 });
 
 describe('run command: needs forward-gating', () => {
-  it('warns and lets the operator proceed when a dependency is skipped', () => {
+  it('names the unmet dependency and lets the operator start anyway', () => {
     // --from-step 2 skips Build (id: build); Deploy needs build → gate fires.
-    // Single prompt: 'y' proceeds, then EOF ends the run.
+    // Single prompt: 'y' starts Deploy without it, then EOF ends the run.
     const fixture = fixturePath('needsGate');
     const result = runCli(
       ['run', fixture, '--env', 'staging', '--from-step', '2'],
@@ -1851,14 +1851,16 @@ describe('run command: needs forward-gating', () => {
     );
     const combined = result.stdout + result.stderr;
     assert.ok(
-      combined.includes('This step needs: Build (skipped)'),
+      combined.includes('This step needs: Step 1: Build (skipped)'),
       `must warn that Build is unmet; output:\n${combined.slice(-800)}`,
     );
     assert.ok(
-      combined.includes('Start anyway?'),
-      'must offer to proceed or go back',
+      combined.includes(
+        'Start anyway? [y=start without it / Enter=run Step 1: Build first, then come back]',
+      ),
+      'must offer to run the prerequisite first',
     );
-    // After proceeding, the Deploy step banner is shown.
+    // After starting anyway, the Deploy step banner is shown.
     assert.match(combined, /\[Step 2 · 2\/2\] MANUAL: Deploy/);
   });
 
@@ -1882,11 +1884,12 @@ describe('run command: needs forward-gating', () => {
       ['run', fixture, '--env', 'staging', '--from-step', '2'],
       { input: '', timeout: 15_000 },
     );
-    // Terminates (status not null via timeout kill) and shows the go-back offer.
+    // Terminates on its own and offers to run the unmet dependency first.
     const combined = result.stdout + result.stderr;
+    assert.ok(result.status !== null, 'terminated on its own');
     assert.ok(
-      combined.includes('go back to "Build"'),
-      'must offer to go back to the unmet dependency',
+      combined.includes('Enter=run Step 1: Build first'),
+      combined.slice(-800),
     );
   });
 });

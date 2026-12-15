@@ -210,3 +210,63 @@ export function recapNote(recap: InterruptedStepRecap): string {
     ? `↻ Resumed after the run stopped on this step. Before it: ${facts.join(', ')}.`
     : '↻ Resumed after the run stopped on this step. Nothing was pasted or sent from samaritan before it.';
 }
+
+/**
+ * Where the step loop has to come back to once the step it is on is done:
+ * `[b]` → "re-run only", or a `needs` prerequisite run before the step that
+ * needs it. A stack: the innermost return is last.
+ */
+export interface ReturnFrame {
+  /** The step to come back to. */
+  to: number;
+  /** The step being run meanwhile; once the loop is past it, go back. */
+  revisiting: number;
+  /** Set when `revisiting` is a prerequisite of `to` (its `needs`). */
+  needs?: boolean;
+}
+
+/** Navigation events that record the return stack they leave behind. */
+const RETURN_STACK_ACTIONS: ReadonlySet<string> = new Set([
+  'needs_goto',
+  'rerun',
+  'rerun_return',
+  'back',
+  'jump',
+]);
+
+/**
+ * The return stack the run left behind, from the last forward navigation
+ * event that recorded one (`return_stack`): a run aborted while it ran a
+ * prerequisite (or re-ran one earlier step) resumes there and still comes
+ * back to the step it was on. Only returns whose out-of-order step is at or
+ * after `startIndex` are still pending (the loop already passed the others:
+ * a `[j]` past them). Empty when nothing was pending or the log predates
+ * the field.
+ */
+export function pendingReturns(
+  events: SessionEvent[],
+  startIndex: number,
+): ReturnFrame[] {
+  for (let k = events.length - 1; k >= 0; k--) {
+    const e = events[k];
+    if (e.type !== 'user_input' || e.context) continue;
+    if (!RETURN_STACK_ACTIONS.has(e.action as string)) continue;
+    if (!Array.isArray(e.return_stack)) return [];
+    return (e.return_stack as unknown[]).flatMap((f) => {
+      const frame = f as Partial<ReturnFrame>;
+      return typeof frame.to === 'number' &&
+        typeof frame.revisiting === 'number' &&
+        frame.revisiting >= startIndex &&
+        frame.to > frame.revisiting
+        ? [
+            {
+              to: frame.to,
+              revisiting: frame.revisiting,
+              ...(frame.needs ? { needs: true } : {}),
+            },
+          ]
+        : [];
+    });
+  }
+  return [];
+}

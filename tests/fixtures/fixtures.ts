@@ -113,6 +113,11 @@ export const FIXTURES = {
   stepNeeds: 'tests/fixtures/operations/features/step-needs.yaml',
   needsCycle: 'tests/fixtures/operations/invalid/needs-cycle.yaml',
   needsForwardRef: 'tests/fixtures/operations/invalid/needs-forward-ref.yaml',
+  needsPrerequisite:
+    'tests/fixtures/operations/features/needs-prerequisite.yaml',
+  needsPrerequisiteChain:
+    'tests/fixtures/operations/features/needs-prerequisite-chain.yaml',
+  needsFragment: 'tests/fixtures/operations/features/needs-fragment.yaml',
 
   // Run manifest: operation with explicit step ids
   withStepIds: 'tests/fixtures/operations/features/with-step-ids.yaml',
@@ -147,6 +152,10 @@ export const FIXTURES = {
   // Global rollback that aggregates per-step rollbacks (aggregate_step_rollbacks)
   aggregatedGlobalRollback:
     'tests/fixtures/operations/features/aggregated-global-rollback.yaml',
+
+  // aggregate_step_rollbacks with step names whose slugs collide
+  rollbackAnchorCollision:
+    'tests/fixtures/operations/features/rollback-anchor-collision.yaml',
 
   // Rollback steps with foreach/matrix (step-level + operation-level + nested)
   rollbackForeach: 'tests/fixtures/operations/features/rollback-foreach.yaml',
