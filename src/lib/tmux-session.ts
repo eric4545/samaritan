@@ -17,6 +17,7 @@ import type {
   PaneOwner,
 } from './capture-backend';
 import type { PaneState } from './pane-enter-guard';
+import { listUnresolvedVars, resolveVars } from './variable-resolver';
 
 export function isLocalSession(config: SessionConfig | undefined): boolean {
   return !config?.host;
@@ -396,20 +397,36 @@ export function paneNameOf(target: string): string | undefined {
 export class TmuxSession implements CaptureBackend {
   private sessionId: string;
   private tmuxName: string;
+  private owned: boolean;
   private paneMap: Map<string, string> = new Map();
 
-  constructor(sessionId: string, tmuxName: string) {
+  /**
+   * @param owned true when samaritan created this tmux session (teardown kills
+   *   it); false when it adopted an operator's existing session of the same
+   *   name (teardown only closes samaritan's capture pipes — never kills).
+   */
+  constructor(sessionId: string, tmuxName: string, owned = true) {
     this.sessionId = sessionId;
     this.tmuxName = tmuxName;
+    this.owned = owned;
+  }
+
+  /** True when samaritan created the tmux session (and will kill it). */
+  isOwned(): boolean {
+    return this.owned;
   }
 
   /**
-   * The pane a session's commands go to: its registered pane id, else the
-   * session's active pane. Never a positional `:0.0`: with `base-index` or
-   * `pane-base-index` set to 1 (a common tmux.conf) that pane does not exist.
+   * Pane for a session name. An unregistered name (a step with no `session:`
+   * and no `run.default_session`) falls back to the FIRST declared session's
+   * pane — never a bare `<tmux>:0.0`, which in a reused operator session could
+   * be an unrelated window (and does not exist under `base-index 1`).
    */
-  private paneFor(sessionName: string): string {
-    return this.paneMap.get(sessionName) ?? `${this.tmuxName}:`;
+  paneFor(sessionName: string): string {
+    // Never a positional `:0.0`: with `base-index 1` it does not exist.
+    const pane =
+      this.paneMap.get(sessionName) ?? this.paneMap.values().next().value;
+    return pane ?? `${this.tmuxName}:`;
   }
 
   getPipeFilePath(sessionName: string): string {
@@ -527,9 +544,17 @@ export class TmuxSession implements CaptureBackend {
 
   teardown(): void {
     try {
-      spawnSync('tmux', ['kill-session', '-t', this.tmuxName], {
-        stdio: 'ignore',
-      });
+      if (this.owned) {
+        spawnSync('tmux', ['kill-session', '-t', `=${this.tmuxName}`], {
+          stdio: 'ignore',
+        });
+      } else {
+        // Adopted operator session: close only samaritan's pipes (pipe-pane
+        // with no command), leaving every window, pane and scrollback alive.
+        for (const pane of this.paneMap.values()) {
+          spawnSync('tmux', ['pipe-pane', '-t', pane], { stdio: 'ignore' });
+        }
+      }
     } catch {
       // session may already be gone
     }
@@ -878,19 +903,162 @@ function createPane(args: string[]): string | undefined {
 }
 
 /**
- * Spawn one tmux session with a window per `sessions:` entry. Each window is
- * NAMED after its entry and every pane is addressed by the id tmux returns
- * for it, never by position: `<name>:0.0` is not there when the operator's
- * tmux.conf sets `base-index`/`pane-base-index` to 1 (capture and `[p]` then
- * silently went nowhere). Panes are registered under the name as written in
- * the YAML, which is what a step's `session:` holds.
+ * Default tmux session name: unique per run so concurrent runs never collide.
+ */
+const DEFAULT_TMUX_SESSION_TEMPLATE = 'samaritan-${SESSION_ID}';
+
+export interface TmuxSessionNameContext {
+  sessionId: string;
+  /** Target environment name, e.g. `staging` — exposed as `${ENV}`. */
+  env: string;
+  operationId: string;
+}
+
+/**
+ * `${VAR}` names in a `run.tmux_session` template that neither the run's
+ * variables nor the run-scoped built-ins (SESSION_ID / ENV / OPERATION_ID)
+ * define. Lets `run`/`resume` fail fast — before creating a session record —
+ * and `validate` warn per environment.
+ */
+export function listUnresolvedTmuxSessionVars(
+  template: string | undefined,
+  vars: Record<string, any>,
+): string[] {
+  // The default template only uses built-ins, so it always resolves.
+  if (!template) return [];
+  const ctx = { sessionId: '', env: '', operationId: '' };
+  return listUnresolvedVars(template, tmuxNameScope(vars, ctx));
+}
+
+/** Run-scoped built-ins for `run.tmux_session`, merged UNDER the user's vars. */
+function tmuxNameScope(
+  vars: Record<string, any>,
+  ctx: TmuxSessionNameContext,
+): Record<string, any> {
+  return {
+    SESSION_ID: ctx.sessionId,
+    ENV: ctx.env,
+    OPERATION_ID: ctx.operationId,
+    ...vars,
+  };
+}
+
+/**
+ * Resolve the tmux session name for a run from `run.tmux_session` (default
+ * `samaritan-${SESSION_ID}`). Built-ins are merged UNDER the user's variables,
+ * matching every other built-in. The result is sanitized to tmux-safe
+ * characters (tmux forbids `.` and `:` in session names). Throws on an
+ * unresolved `${VAR}` — a wrong name could route commands to the wrong pane.
+ */
+export function resolveTmuxSessionName(
+  template: string | undefined,
+  vars: Record<string, any>,
+  ctx: TmuxSessionNameContext,
+): string {
+  const raw = template ?? DEFAULT_TMUX_SESSION_TEMPLATE;
+  let resolved: string;
+  try {
+    resolved = resolveVars(raw, tmuxNameScope(vars, ctx));
+  } catch (err: any) {
+    throw new Error(`run.tmux_session "${raw}": ${err.message}`);
+  }
+  const name = sanitizeSessionName(resolved.trim());
+  if (!name) throw new Error(`run.tmux_session "${raw}" resolved to empty`);
+  return name;
+}
+
+/** Tmux user option marking which samaritan run created a tmux session. */
+const OWNER_OPTION = '@samaritan_owner';
+
+function tmuxHasSession(tmuxName: string): boolean {
+  try {
+    return (
+      spawnSync('tmux', ['has-session', '-t', `=${tmuxName}`], {
+        stdio: 'ignore',
+      }).status === 0
+    );
+  } catch {
+    return false;
+  }
+}
+
+function tmuxSessionOwner(tmuxName: string): string {
+  const r = spawnSync(
+    'tmux',
+    ['show-options', '-t', tmuxName, '-qv', OWNER_OPTION],
+    { stdio: 'pipe' },
+  );
+  return r.status === 0 ? (r.stdout?.toString() ?? '').trim() : '';
+}
+
+/**
+ * Parse `list-windows -F '#{window_name}<sep>#{pane_id}'` into
+ * window name → active pane id. Pure for unit testing; first window wins on a
+ * duplicate name (tmux's own `-t name:window` lookup is ambiguous there).
+ */
+export function parseWindowPanes(stdout: string): Map<string, string> {
+  const windows = new Map<string, string>();
+  for (const line of stdout.split('\n')) {
+    const at = line.lastIndexOf(PANE_FIELD_SEP);
+    if (at <= 0) continue;
+    const name = line.slice(0, at);
+    const pane = line.slice(at + PANE_FIELD_SEP.length).trim();
+    if (pane && !windows.has(name)) windows.set(name, pane);
+  }
+  return windows;
+}
+
+function listWindowPanes(tmuxName: string): Map<string, string> {
+  const r = spawnSync(
+    'tmux',
+    [
+      'list-windows',
+      '-t',
+      `=${tmuxName}`,
+      '-F',
+      `#{window_name}${PANE_FIELD_SEP}#{pane_id}`,
+    ],
+    { stdio: 'pipe' },
+  );
+  return r.status === 0
+    ? parseWindowPanes(r.stdout?.toString() ?? '')
+    : new Map();
+}
+
+export interface BootstrapResult {
+  tmux: TmuxSession;
+  /** True when an existing tmux session with that name was adopted. */
+  reused: boolean;
+  /** `sessions:` keys whose same-named window already existed (used as-is). */
+  adopted: string[];
+  /** `sessions:` keys samaritan opened a new window for. */
+  created: string[];
+}
+
+/**
+ * Bring up one tmux window per `sessions:` key, named after the key, inside
+ * the tmux session `tmuxName` (the resolved `run.tmux_session`).
+ *
+ * - No such tmux session → create it, tag it with the run's id
+ *   (`@samaritan_owner`), and kill it on teardown.
+ * - It already exists (the operator's own, or this run's from before an
+ *   abort) → REUSE it: a window already named after a key is adopted as-is
+ *   (samaritan never types into it — no `ssh`, it's already connected); a
+ *   missing one is added. Teardown kills it only when this run created it.
+ *
+ * Each window is NAMED after its entry and every pane is addressed by the id
+ * tmux returns for it, never by position (`<name>:0.0` is not there under a
+ * `base-index 1` tmux.conf). Panes are registered under the name as written
+ * in the YAML, which is what a step's `session:` holds.
  */
 export async function bootstrapSessions(
   sessionId: string,
   sessions: Record<string, SessionConfig>,
-  promptPattern?: string,
-): Promise<TmuxSession> {
-  const tmuxName = `samaritan-${sessionId}`;
+  {
+    tmuxName = `samaritan-${sessionId}`,
+    promptPattern,
+  }: { tmuxName?: string; promptPattern?: string } = {},
+): Promise<BootstrapResult> {
   // A bad `env` name fails before any pane is opened.
   for (const [name, config] of Object.entries(sessions)) {
     for (const key of Object.keys(config?.env ?? {})) {
@@ -901,34 +1069,58 @@ export async function bootstrapSessions(
       }
     }
   }
-  const tmuxSession = new TmuxSession(sessionId, tmuxName);
+  const reused = tmuxHasSession(tmuxName);
+  const owned = !reused || tmuxSessionOwner(tmuxName) === sessionId;
+  const tmuxSession = new TmuxSession(sessionId, tmuxName, owned);
+  const existing = reused ? listWindowPanes(tmuxName) : new Map();
+  const adopted: string[] = [];
+  const created: string[] = [];
 
-  const sessionNames = Object.keys(sessions);
-  for (let i = 0; i < sessionNames.length; i++) {
-    const name = sessionNames[i];
-    const config = sessions[name];
+  for (const [name, config] of Object.entries(sessions)) {
     const windowName = sanitizeSessionName(name);
-    const paneId = createPane(
-      i === 0
-        ? ['new-session', '-d', '-s', tmuxName, '-n', windowName]
-        : ['new-window', '-d', '-t', `${tmuxName}:`, '-n', windowName],
-    );
-    if (!paneId) {
-      tmuxSession.teardown();
-      throw new Error(`tmux could not open a pane for session "${name}"`);
+    let paneId = existing.get(windowName);
+    const isNew = paneId === undefined;
+    if (isNew) {
+      const first = !reused && created.length === 0;
+      paneId = createPane(
+        first
+          ? ['new-session', '-d', '-s', tmuxName, '-n', windowName]
+          : ['new-window', '-d', '-t', `=${tmuxName}:`, '-n', windowName],
+      );
+      if (!paneId) {
+        tmuxSession.teardown();
+        throw new Error(`tmux could not open a pane for session "${name}"`);
+      }
+      if (first) {
+        spawnSync('tmux', [
+          'set-option',
+          '-t',
+          tmuxName,
+          OWNER_OPTION,
+          sessionId,
+        ]);
+      }
+      created.push(name);
+    } else {
+      adopted.push(name);
     }
+    const pane = paneId as string;
 
-    // Start pipe-pane capture; the pipe file name is sanitized, so no shell injection
+    // Start pipe-pane capture; the pipe file name is sanitized, so no shell
+    // injection. No `-o`: replace any stale pipe (left by an aborted run in a
+    // reused session) so capture lands in THIS run's file.
     const pipeFile = tmuxSession.getPipeFilePath(name);
     spawnSync('tmux', [
       'pipe-pane',
       '-t',
-      paneId,
-      '-o',
+      pane,
       `cat >> ${shellQuotePath(pipeFile)}`,
     ]);
+    tmuxSession.registerPane(name, pane);
 
-    tmuxSession.registerPane(name, paneId);
+    // An adopted window is the operator's, already connected and set up:
+    // samaritan never types into it (no `ssh`, no `env`).
+    if (!isNew) continue;
 
     // SSH connect if host defined
     if (config.host) {
@@ -938,7 +1130,7 @@ export async function bootstrapSessions(
       spawnSync('tmux', [
         'send-keys',
         '-t',
-        paneId,
+        pane,
         `ssh ${userAtHost}`,
         'Enter',
       ]);
@@ -952,19 +1144,18 @@ export async function bootstrapSessions(
     );
 
     // The session's `env`, set in the pane's shell (after `ssh`, so on the
-    // host the steps run on). It used to be ignored: a `KUBECONFIG` from the
-    // YAML was empty in the pane and kubectl used whatever context it had.
+    // host the steps run on).
     const env = Object.entries(config.env ?? {});
     if (env.length > 0) {
       for (const [key, value] of env) {
         spawnSync('tmux', [
           'send-keys',
           '-t',
-          paneId,
+          pane,
           '-l',
           envExportLine(key, String(value)),
         ]);
-        spawnSync('tmux', ['send-keys', '-t', paneId, 'Enter']);
+        spawnSync('tmux', ['send-keys', '-t', pane, 'Enter']);
       }
       await tmuxSession.waitForPrompt(
         name,
@@ -974,7 +1165,7 @@ export async function bootstrapSessions(
     }
   }
 
-  return tmuxSession;
+  return { tmux: tmuxSession, reused, adopted, created };
 }
 
 const SHELL_VAR_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;

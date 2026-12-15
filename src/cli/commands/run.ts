@@ -54,6 +54,7 @@ import {
   normalizeConfirm,
   type ResolvedConfirm,
 } from '../../lib/confirm';
+import { applyDefaultSession } from '../../lib/default-session';
 import {
   buildDryRunPlan,
   type DryRunPlan,
@@ -167,6 +168,8 @@ import {
   attachHintLines,
   bootstrapSessions,
   listTmuxPanes,
+  listUnresolvedTmuxSessionVars,
+  resolveTmuxSessionName,
   TmuxPaneCapture,
   type TmuxSession,
   validateTmuxTarget,
@@ -675,6 +678,16 @@ class OperationRunner {
     if (!options.dryRun) {
       this.assertConditions(operation, targetEnv, resolvedVars, absFile);
     }
+    // Fail fast — before a session record exists — when the tmux session name
+    // can't be resolved: a half-resolved name could adopt the wrong session.
+    const autoMode = executionMode === 'automatic' || !!options.autoApprove;
+    if (!autoMode && !options.dryRun) {
+      assertTmuxSessionResolvable(
+        operation,
+        resolvedVars,
+        sidecarAttachTarget(executionMode, options.attach),
+      );
+    }
 
     // In focus mode the person running IS the focused PIC — attribute the
     // session (and thus the merged report's `executed_by`) to them; otherwise
@@ -700,10 +713,10 @@ class OperationRunner {
       operator,
       sessionId: session.id,
       dryRun: options.dryRun || false,
-      autoMode: executionMode === 'automatic' || options.autoApprove || false,
+      autoMode,
     };
 
-    const { flatSteps, execOperation } = this.prepareFlatOperation(
+    const { flatSteps, execOperation } = prepareFlatOperation(
       operation,
       targetEnv,
       resolvedVars,
@@ -752,54 +765,14 @@ class OperationRunner {
       const isInteractiveMode = !context.autoMode && !options.dryRun;
 
       if (isInteractiveMode) {
-        let tmuxSession: TmuxSession | undefined;
-        let captureBackend: CaptureBackend | undefined;
-
-        if (executionMode === 'sidecar' && options.attach) {
-          // Sidecar + --attach: validate and attach to operator's pane
-          captureBackend = attachSidecarPane(
-            context.sessionId,
-            options.attach,
-            'Attached',
-            operation.sessions,
-          );
-          if (!captureBackend) {
-            console.warn(
-              `⚠️  --attach target "${options.attach}" is not a valid tmux pane; continuing without capture.\n`,
-            );
-          }
-        } else if (
-          operation.sessions &&
-          Object.keys(operation.sessions).length > 0
-        ) {
-          console.log('🖥️  Bootstrapping tmux sessions...');
-          try {
-            tmuxSession = await bootstrapSessions(
-              context.sessionId,
-              operation.sessions,
-            );
-            captureBackend = tmuxSession;
-            console.log(
-              `   Sessions: ${Object.keys(operation.sessions).join(', ')}`,
-            );
-            if (executionMode === 'sidecar') {
-              for (const line of attachHintLines(
-                `samaritan-${context.sessionId}`,
-                !!process.env.TMUX,
-              ))
-                console.log(`   ${line}`);
-            }
-            console.log('');
-          } catch (err: any) {
-            console.warn(
-              `⚠️  tmux bootstrap failed (${err.message}); falling back to prompt-only mode.\n`,
-            );
-          }
-        } else if (executionMode === 'sidecar' && process.env.TMUX) {
-          console.log(
-            '💡 Tip: press [t] during a step to attach a tmux pane for [v] verify.\n',
-          );
-        }
+        const { tmuxSession, captureBackend } = await this.setupCapture({
+          mode: executionMode,
+          attach: options.attach,
+          operation,
+          vars: resolvedVars,
+          sessionId: context.sessionId,
+          env: targetEnv,
+        });
 
         console.log('▶️  Starting interactive operation execution...\n');
         executor.startInteractive();
@@ -1019,6 +992,13 @@ class OperationRunner {
       session.operation_file,
       session.group,
     );
+    const resumeMode: ExecutionMode =
+      (session.mode as ExecutionMode | undefined) ?? 'sidecar';
+    assertTmuxSessionResolvable(
+      operation,
+      session.variables || {},
+      sidecarAttachTarget(resumeMode, options.attach, session.attach_target),
+    );
 
     const context = {
       operationId: session.operation_id,
@@ -1076,62 +1056,20 @@ class OperationRunner {
 
     this.setupEventHandlers(executor, { verbose: options.verbose });
 
-    const resumeMode: ExecutionMode =
-      (session.mode as ExecutionMode | undefined) ?? 'sidecar';
-    // Same precedence as `run`: a sidecar run attached to the operator's pane
-    // (`--attach` / `[t]`, saved on the session, or `resume --attach`)
-    // re-attaches it — it must not come back on spawned `sessions:` windows.
-    const attachTarget =
-      resumeMode === 'sidecar'
-        ? (options.attach ?? session.attach_target)
-        : undefined;
-
-    // Bootstrap tmux if the operation uses sessions
-    let tmuxSession: TmuxSession | undefined;
-    if (
-      !attachTarget &&
-      operation.sessions &&
-      Object.keys(operation.sessions).length > 0
-    ) {
-      console.log('\n🖥️  Bootstrapping tmux sessions...');
-      try {
-        tmuxSession = await bootstrapSessions(session.id, operation.sessions);
-        console.log(
-          `   Sessions: ${Object.keys(operation.sessions).join(', ')}`,
-        );
-        if (resumeMode === 'sidecar') {
-          for (const line of attachHintLines(
-            `samaritan-${session.id}`,
-            !!process.env.TMUX,
-          ))
-            console.log(`   ${line}`);
-        }
-        console.log('');
-      } catch (err: any) {
-        console.warn(
-          `⚠️  tmux bootstrap failed (${err.message}); continuing without tmux.\n`,
-        );
-      }
-    }
-
-    // Sidecar: re-attach the pane the run was capturing from (`--attach` /
-    // `[t]`, saved on the session), or the one given with `resume --attach`.
-    let captureBackend: CaptureBackend | undefined = tmuxSession;
-    if (attachTarget) {
-      captureBackend = attachSidecarPane(
-        session.id,
-        attachTarget,
-        options.attach ? 'Attached' : 'Re-attached',
-        operation.sessions,
-      );
-      if (!captureBackend) {
-        console.warn(
-          options.attach
-            ? `⚠️  --attach target "${attachTarget}" is not a valid tmux pane; continuing without capture.\n`
-            : `⚠️  Saved tmux pane "${attachTarget}" no longer exists — press [t] to attach a pane for [v] verify.\n`,
-        );
-      }
-    }
+    // Same capture setup as `run`. A sidecar run attached to the operator's
+    // pane (`--attach` / `[t]`, saved on the session) re-attaches it and never
+    // comes back on spawned `sessions:` windows; otherwise `sessions:`
+    // re-adopts the run's tmux session (left alive by a Ctrl+C) or brings up a
+    // fresh one under the same resolved name.
+    const { tmuxSession, captureBackend } = await this.setupCapture({
+      mode: resumeMode,
+      attach: options.attach,
+      savedAttach: session.attach_target,
+      operation,
+      vars: context.variables,
+      sessionId: session.id,
+      env: session.environment,
+    });
 
     console.log(
       `\n▶️  Resuming at ${stepRef(toPositioned(flatSteps), startIndex)}\n`,
@@ -1188,6 +1126,111 @@ class OperationRunner {
     } else {
       console.log('\n✅ Session resumed and completed!');
     }
+  }
+
+  /**
+   * Choose the run's capture backend (shared by `run` and `resume`):
+   * - sidecar + `--attach <pane>` → pipe the operator's own pane;
+   * - `sessions:` → bootstrap one window per session inside the tmux session
+   *   named by `run.tmux_session` (reusing it when it already exists);
+   * - neither → prompt-only (`[t]` can attach a pane mid-run).
+   * Never throws: a tmux failure falls back to prompt-only mode.
+   */
+  private async setupCapture(opts: {
+    mode: ExecutionMode;
+    attach?: string;
+    /** `resume`: the pane the run was attached to (`session.attach_target`). */
+    savedAttach?: string;
+    operation: Operation;
+    vars: Record<string, any>;
+    sessionId: string;
+    env: string;
+  }): Promise<{
+    tmuxSession?: TmuxSession;
+    captureBackend?: CaptureBackend;
+  }> {
+    const { mode, attach, operation } = opts;
+
+    if (attach && mode !== 'sidecar') {
+      console.warn(
+        `⚠️  --attach only applies to sidecar mode (this run is ${mode}); ignoring it.\n`,
+      );
+    }
+
+    // An attached pane (`--attach`, or the one saved on a resumed session)
+    // wins: `sessions:` are then never spawned, even if the pane is gone.
+    const target = sidecarAttachTarget(mode, attach, opts.savedAttach);
+    if (target) {
+      const capture = attachSidecarPane(
+        opts.sessionId,
+        target,
+        attach ? 'Attached' : 'Re-attached',
+        operation.sessions,
+      );
+      if (!capture) {
+        console.warn(
+          attach
+            ? `⚠️  --attach target "${target}" is not a valid tmux pane; continuing without capture.\n`
+            : `⚠️  Saved tmux pane "${target}" no longer exists — press [t] to attach a pane for [v] verify.\n`,
+        );
+      }
+      return { captureBackend: capture };
+    }
+
+    if (operation.sessions && Object.keys(operation.sessions).length > 0) {
+      console.log('🖥️  Bootstrapping tmux sessions...');
+      try {
+        const tmuxName = resolveTmuxSessionName(
+          operation.run?.tmux_session,
+          opts.vars,
+          {
+            sessionId: opts.sessionId,
+            env: opts.env,
+            operationId: operation.id,
+          },
+        );
+        const boot = await bootstrapSessions(
+          opts.sessionId,
+          operation.sessions,
+          { tmuxName },
+        );
+        if (boot.reused) {
+          console.log(`   ♻️  Reusing existing tmux session: ${tmuxName}`);
+          if (boot.adopted.length > 0)
+            console.log(`   Adopted windows: ${boot.adopted.join(', ')}`);
+          if (boot.created.length > 0)
+            console.log(`   Added windows: ${boot.created.join(', ')}`);
+          if (!boot.tmux.isOwned())
+            console.log('   (not killed when the run ends — it is yours)');
+        }
+        console.log(
+          `   Sessions: ${Object.keys(operation.sessions).join(', ')}`,
+        );
+        if (operation.run?.default_session) {
+          console.log(
+            `   Default session (steps without session:): ${operation.run.default_session}`,
+          );
+        }
+        if (mode === 'sidecar') {
+          for (const line of attachHintLines(tmuxName, !!process.env.TMUX))
+            console.log(`   ${line}`);
+        }
+        console.log('');
+        return { tmuxSession: boot.tmux, captureBackend: boot.tmux };
+      } catch (err: any) {
+        console.warn(
+          `⚠️  tmux bootstrap failed (${err.message}); falling back to prompt-only mode.\n`,
+        );
+        return {};
+      }
+    }
+
+    if (mode === 'sidecar' && process.env.TMUX) {
+      console.log(
+        '💡 Tip: press [t] during a step to attach a tmux pane for [v] verify.\n',
+      );
+    }
+    return {};
   }
 
   /**
@@ -1259,36 +1302,7 @@ class OperationRunner {
     flatSteps: FlatStep[];
     execOperation: Operation;
   } {
-    // All steps are included in flatSteps (with filteredByEnv flag) so that
-    // authored step numbers are stable — `--from-step N` always means the Nth
-    // step the author wrote, not the Nth step after env filtering.
-    // A run always has one environment (and one group), so every `${VAR}` in
-    // a step NAME can be resolved up front: the heading, `Next :`, the [b]/[j]
-    // picker, `step_start` and so report.md all show `Deploy web-server`, not
-    // `Deploy ${APP}`. The authored name is kept for `needs` matching.
-    // `operation` comes from `parseOperationFile`, which already applied
-    // `withInheritedSessions`: a sub-step's or rollback entry's `session` is
-    // the one `[p]` uses, the manual shows and lint checks.
-    const flatSteps = flattenAndMarkForEnv(operation.steps, targetEnv).map(
-      (flat) => {
-        const name = substituteVariables(
-          flat.step.name,
-          vars,
-          flat.step.variables,
-        );
-        return name === flat.step.name
-          ? flat
-          : {
-              ...flat,
-              authoredName: flat.step.name,
-              step: { ...flat.step, name },
-            };
-      },
-    );
-    return {
-      flatSteps,
-      execOperation: { ...operation, steps: flatSteps.map((f) => f.step) },
-    };
+    return prepareFlatOperation(operation, targetEnv, vars);
   }
 
   private async runInteractiveStepLoop(
@@ -5342,6 +5356,89 @@ function describePaneOwner(owner: PaneOwner): string {
 /** Warning printed when attaching takes a pane over from another live run. */
 function paneTakeoverWarning(owner: PaneOwner): string {
   return `⚠️  This pane was captured by ${describePaneOwner(owner)} — tmux allows one capture per pane, so that run's [v] now re-attaches and warns. Use one samaritan run per pane.`;
+}
+
+/**
+ * The run's working copy of an operation: every step flattened in authored
+ * order (env-filtered ones flagged, so step numbers stay stable), step names
+ * resolved, `variants.<env>` merged, and `run.default_session` applied.
+ */
+export function prepareFlatOperation(
+  operation: Operation,
+  targetEnv: string,
+  vars: Record<string, any> = {},
+): {
+  flatSteps: FlatStep[];
+  execOperation: Operation;
+} {
+  // All steps are included in flatSteps (with filteredByEnv flag) so that
+  // authored step numbers are stable — `--from-step N` always means the Nth
+  // step the author wrote, not the Nth step after env filtering.
+  // A run always has one environment (and one group), so every `${VAR}` in
+  // a step NAME can be resolved up front: the heading, `Next :`, the [b]/[j]
+  // picker, `step_start` and so report.md all show `Deploy web-server`, not
+  // `Deploy ${APP}`. The authored name is kept for `needs` matching.
+  // `operation` comes from `parseOperationFile`, which already applied
+  // `withInheritedSessions`: a sub-step's or rollback entry's `session` is
+  // the one `[p]` uses, the manual shows and lint checks.
+  const flatSteps = flattenAndMarkForEnv(operation.steps, targetEnv).map(
+    (flat) => {
+      const name = substituteVariables(
+        flat.step.name,
+        vars,
+        flat.step.variables,
+      );
+      return name === flat.step.name
+        ? flat
+        : {
+            ...flat,
+            authoredName: flat.step.name,
+            step: { ...flat.step, name },
+          };
+    },
+  );
+  const execOperation = { ...operation, steps: flatSteps.map((f) => f.step) };
+  // After the variant merge, so a `variants.<env>.rollback` entry gets the
+  // default too. Run-time only: `generate` never sees this copy.
+  applyDefaultSession(execOperation);
+  return { flatSteps, execOperation };
+}
+
+/**
+ * The pane a sidecar run captures from instead of spawning `sessions:`:
+ * `--attach`, else the one saved on a resumed session. Non-sidecar runs never
+ * attach. One rule for `setupCapture` and the fail-fast name check.
+ */
+function sidecarAttachTarget(
+  mode: ExecutionMode,
+  attach: string | undefined,
+  savedAttach?: string,
+): string | undefined {
+  return mode === 'sidecar' ? (attach ?? savedAttach) : undefined;
+}
+
+/**
+ * Throw when `run.tmux_session` references a `${VAR}` this run can't resolve
+ * — but only when the run will actually bootstrap `sessions:` (not when an
+ * attached pane replaces them).
+ */
+export function assertTmuxSessionResolvable(
+  operation: Operation,
+  vars: Record<string, any>,
+  attachTarget: string | undefined,
+): void {
+  const hasSessions = Object.keys(operation.sessions ?? {}).length > 0;
+  if (!hasSessions || attachTarget) return;
+  const missing = listUnresolvedTmuxSessionVars(
+    operation.run?.tmux_session,
+    vars,
+  );
+  if (missing.length > 0) {
+    throw new Error(
+      `run.tmux_session "${operation.run?.tmux_session}" references undefined variable(s): ${missing.join(', ')}\n` +
+        `  Define them in variables: / common_variables:, or pass --var ${missing[0]}=<value>.`,
+    );
+  }
 }
 
 // ─── CLI commands ─────────────────────────────────────────────────────────────
