@@ -2,20 +2,27 @@ import { dirname, join, relative, resolve } from 'node:path';
 import type { Operation, Step } from '../../models/operation';
 import { getStepSource, setStepSource } from '../../operations/step-source';
 import { BUILTIN_VARIABLE_NAMES } from '../builtin-variables';
+import { substituteVariables } from '../step-resolution';
 import { stepDisplayName } from '../step-walk';
 import { parseCommands } from './command-model';
-import type { LintConfig, RuleSetting } from './config';
+import {
+  configFor,
+  hasEnvironmentOverrides,
+  type LintConfig,
+  type RuleSetting,
+} from './config';
 import type {
   AnyStep,
   CommandRuleContext,
   OperationRuleContext,
+  ResolvedCommand,
   Rule,
   RuleHit,
   Severity,
   StepInfo,
   Tier,
 } from './rule-types';
-import { sessionOf } from './rule-types';
+import { runsIn, sessionOf } from './rule-types';
 import { INVALID_DIRECTIVE_RULE, RULE_IDS, RULES } from './rules';
 import { SourceIndex, type SourceLocation, suppresses } from './source-index';
 import { BUILTIN_TOOLS, type ToolRegistry } from './tools/registry';
@@ -35,6 +42,11 @@ export interface LintFinding {
   tier: Tier;
   message: string;
   location: LintLocation | null;
+  /**
+   * The environments the finding applies to, in the operation's order.
+   * Absent when it applies to every environment (or none are declared).
+   */
+  environments?: string[];
 }
 
 export interface LintOptions {
@@ -45,6 +57,12 @@ export interface LintOptions {
    * warnings (the ones it does not already report another way).
    */
   scope?: 'all' | 'validate';
+  /**
+   * Lint one environment only (`lint --env`): its effective config, the
+   * steps that run there, no environment tags. Must be one the operation
+   * declares (else `LintEnvironmentError`).
+   */
+  env?: string;
 }
 
 /**
@@ -92,8 +110,73 @@ function operationVariableNames(operation: Operation): Set<string> {
   return names;
 }
 
+/**
+ * Give each step its per-environment commands (`StepInfo.resolved`): the
+ * variables the run loop would use there (common variables, then the
+ * environment's), then the step chain's own `variables` (a rollback's owner
+ * step, the ancestors, the step), via the run loop's `substituteVariables`.
+ * Lazy: only rules that ask pay for the extra parse.
+ */
+function attachResolution(
+  infos: StepInfo[],
+  operation: Operation,
+  tools: ToolRegistry,
+): void {
+  const envNames = (operation.environments ?? []).map((e) => e.name);
+  const common = operation.common_variables ?? {};
+  for (const info of infos) {
+    let cache: ResolvedCommand[] | undefined;
+    info.resolved = () => {
+      if (cache) return cache;
+      if (!info.text) {
+        cache = [];
+        return cache;
+      }
+      const stepVariables: Record<string, unknown> = {};
+      for (const s of [
+        ...(info.owner ? [info.owner] : []),
+        ...info.ancestors,
+        info.step,
+      ]) {
+        Object.assign(stepVariables, (s as Step).variables ?? {});
+      }
+      // A base step's command does not run where a variant replaces it.
+      const variants = (info.step as Step).variants;
+      const envs =
+        envNames.length > 0
+          ? envNames.filter(
+              (env) =>
+                runsIn(info, env) &&
+                (info.onlyEnv !== undefined ||
+                  variants?.[env]?.command === undefined),
+            )
+          : [undefined];
+      cache = envs.map((env) => {
+        const envVariables = {
+          ...common,
+          ...(env === undefined ? {} : (operation.variables?.[env] ?? {})),
+        };
+        const text = substituteVariables(
+          info.text,
+          envVariables,
+          stepVariables,
+        );
+        return {
+          ...(env === undefined ? {} : { env }),
+          text,
+          commands:
+            text === info.text
+              ? info.commands
+              : parseCommands(text, tools.specOf).commands,
+        };
+      });
+      return cache;
+    };
+  }
+}
+
 /** Forward steps in run order, then every rollback, with parsed commands. */
-function buildStepInfos(
+export function buildStepInfos(
   operation: Operation,
   tools: ToolRegistry,
 ): {
@@ -133,6 +216,8 @@ function buildStepInfos(
       order,
       owner,
       ancestors,
+      // Set by `attachResolution` once the step list is complete.
+      resolved: () => [],
     };
   };
 
@@ -240,11 +325,74 @@ function buildStepInfos(
   };
   visit(operation.steps, []);
   visitRollback(operation.rollback?.steps, []);
-  return {
-    forward,
-    all: [...forward, ...variants, ...rollbacks],
-    declared,
-  };
+  const all = [...forward, ...variants, ...rollbacks];
+  attachResolution(all, operation, tools);
+  return { forward, all, declared };
+}
+
+/** Environments that share one effective config ('all': every one). */
+export interface EnvGroup {
+  envs: string[] | 'all';
+  config: LintConfig;
+}
+
+/**
+ * Group the environments to lint by their effective config: without
+ * overrides that select by environment (and without `env`), one group over
+ * every environment. Otherwise one group per distinct config, so a rule
+ * runs once per config, not once per environment.
+ */
+export function envGroups(
+  options: Pick<LintOptions, 'config' | 'operationFile' | 'env'>,
+  environments: string[],
+): EnvGroup[] {
+  const { config, operationFile, env } = options;
+  if (env !== undefined) {
+    if (!environments.includes(env)) {
+      throw new LintEnvironmentError(env, environments);
+    }
+    return [{ envs: [env], config: configFor(config, operationFile, env) }];
+  }
+  if (!hasEnvironmentOverrides(config) || environments.length === 0) {
+    return [{ envs: 'all', config: configFor(config, operationFile) }];
+  }
+  const groups = new Map<string, { envs: string[]; config: LintConfig }>();
+  for (const name of environments) {
+    const effective = configFor(config, operationFile, name);
+    const key = policyKey(effective);
+    const group = groups.get(key);
+    if (group) group.envs.push(name);
+    else groups.set(key, { envs: [name], config: effective });
+  }
+  if (groups.size === 1) {
+    return [{ envs: 'all', config: [...groups.values()][0].config }];
+  }
+  return [...groups.values()];
+}
+
+/** What can differ between two environments' configs (never `tools`). */
+function policyKey(config: LintConfig): string {
+  const {
+    tools: _tools,
+    overrides: _overrides,
+    source: _source,
+    ...policy
+  } = config;
+  return JSON.stringify(policy);
+}
+
+/** `env` names no environment of the operation. */
+export class LintEnvironmentError extends Error {
+  constructor(
+    readonly env: string,
+    readonly environments: string[],
+  ) {
+    super(
+      environments.length === 0
+        ? `--env ${env}: the operation declares no environments`
+        : `--env ${env}: no such environment (${environments.join(', ')})`,
+    );
+  }
 }
 
 /**
@@ -257,50 +405,87 @@ export function lintOperation(
   options: LintOptions,
 ): LintFinding[] {
   const scope = options.scope ?? 'all';
-  const enabled = RULES.filter(
-    (rule) =>
-      ruleSetting(rule, options.config) !== 'off' &&
-      (scope === 'all' || rule.inValidate === 'warning'),
-  );
   const tools = BUILTIN_TOOLS.with(options.config.tools);
   const { forward, all, declared } = buildStepInfos(operation, tools);
   const environments = (operation.environments ?? []).map((e) => e.name);
   const opFile = resolve(options.operationFile);
   const index = new SourceIndex();
+  const groups = envGroups(options, environments);
+  // One group over every environment: the config is the same everywhere,
+  // so rules run once over everything, exactly as without overrides.
+  const split = groups.length > 1 || groups[0].envs !== 'all';
+  const infoOf = new Map(all.map((info) => [info.step, info]));
+  /** The environments the findings were checked in. */
+  const checked = split
+    ? groups.flatMap((g) => (g.envs === 'all' ? [] : g.envs))
+    : environments;
 
-  const hits: { rule: Rule; hit: RuleHit }[] = [];
-  const opCtx: Omit<OperationRuleContext, 'options'> = {
-    operation,
-    operationFile: options.operationFile,
-    config: options.config,
-    forward,
-    all,
-    environments,
-    declaredVariables: declared,
-    tools,
-  };
-  for (const rule of enabled) {
-    const settings = ruleOptions(rule, options.config);
-    try {
-      if (rule.kind === 'command') {
-        for (const info of all) {
-          if (!info.text) continue;
-          const ctx: CommandRuleContext = {
-            ...info,
-            config: options.config,
-            options: settings,
-            tools,
-          };
-          for (const hit of rule.check(ctx)) hits.push({ rule, hit });
-        }
-      } else {
-        const ctx = { ...opCtx, options: settings };
-        for (const hit of rule.check(ctx)) hits.push({ rule, hit });
+  const hits: {
+    rule: Rule;
+    hit: RuleHit;
+    severity: Severity;
+    envs: string[] | 'all';
+  }[] = [];
+  for (const group of groups) {
+    const config = group.config;
+    const groupEnvs = group.envs === 'all' ? environments : group.envs;
+    const inGroup = (info: StepInfo) =>
+      !split || groupEnvs.some((env) => runsIn(info, env));
+    /** The group's environments a hit applies to ('all' unsplit). */
+    const envsOfHit = (hit: RuleHit): string[] | 'all' => {
+      if (!split) return hit.env === undefined ? 'all' : [hit.env];
+      if (hit.env !== undefined) {
+        return groupEnvs.includes(hit.env) ? [hit.env] : [];
       }
-    } catch (error) {
-      throw new LintRuleError(rule.id, error);
+      const info = hit.step ? infoOf.get(hit.step) : undefined;
+      return info ? groupEnvs.filter((env) => runsIn(info, env)) : groupEnvs;
+    };
+    const enabled = RULES.filter(
+      (rule) =>
+        ruleSetting(rule, config) !== 'off' &&
+        (scope === 'all' || rule.inValidate === 'warning'),
+    );
+    const opCtx: Omit<OperationRuleContext, 'options'> = {
+      operation,
+      operationFile: options.operationFile,
+      config,
+      forward,
+      all,
+      environments: groupEnvs,
+      declaredVariables: declared,
+      tools,
+    };
+    for (const rule of enabled) {
+      const settings = ruleOptions(rule, config);
+      const severity = ruleSetting(rule, config) as Severity;
+      const add = (hit: RuleHit) => {
+        const envs = envsOfHit(hit);
+        if (envs !== 'all' && envs.length === 0) return;
+        hits.push({ rule, hit, severity, envs });
+      };
+      try {
+        if (rule.kind === 'command') {
+          for (const info of all) {
+            if (!info.text || !inGroup(info)) continue;
+            const ctx: CommandRuleContext = {
+              ...info,
+              config,
+              options: settings,
+              tools,
+            };
+            for (const hit of rule.check(ctx)) add(hit);
+          }
+        } else {
+          const ctx = { ...opCtx, options: settings };
+          for (const hit of rule.check(ctx)) add(hit);
+        }
+      } catch (error) {
+        throw new LintRuleError(rule.id, error);
+      }
     }
   }
+  /** The file's config outside any environment, for file-wide checks. */
+  const fileConfig = configFor(options.config, options.operationFile);
 
   const displayFile = (file: string): string => {
     if (file === opFile) return options.operationFile;
@@ -320,9 +505,10 @@ export function lintOperation(
     return undefined;
   };
 
-  const findings: (LintFinding & { order: number })[] = [];
-  const seen = new Set<string>();
-  hits.forEach(({ rule, hit }, order) => {
+  const findings: (LintFinding & { order: number; key?: string })[] = [];
+  /** Per finding key: the environments seen so far (`all`: every one). */
+  const seen = new Map<string, { envs: Set<string> | 'all' }>();
+  hits.forEach(({ rule, hit, severity, envs }, order) => {
     const where = locate(hit);
     if (
       where &&
@@ -330,12 +516,20 @@ export function lintOperation(
     ) {
       return;
     }
-    const key = `${rule.id}\u0000${hit.message}\u0000${where?.file}:${where?.line}`;
-    if (seen.has(key)) return;
-    seen.add(key);
+    const key = `${rule.id}\u0000${severity}\u0000${hit.message}\u0000${where?.file}:${where?.line}`;
+    const known = seen.get(key);
+    if (known) {
+      if (known.envs !== 'all') {
+        if (envs === 'all') known.envs = 'all';
+        else for (const env of envs) known.envs.add(env);
+      }
+      return;
+    }
+    seen.set(key, { envs: envs === 'all' ? 'all' : new Set(envs) });
     findings.push({
+      key,
       ruleId: rule.id,
-      severity: ruleSetting(rule, options.config) as Severity,
+      severity,
       tier: rule.tier,
       message: hit.message,
       location: where
@@ -352,7 +546,7 @@ export function lintOperation(
   // Directives naming rules that do not exist.
   if (
     (scope === 'all' || INVALID_DIRECTIVE_RULE.inValidate === 'warning') &&
-    ruleSetting(INVALID_DIRECTIVE_RULE, options.config) !== 'off'
+    ruleSetting(INVALID_DIRECTIVE_RULE, fileConfig) !== 'off'
   ) {
     const files = new Set([opFile]);
     for (const info of all) {
@@ -365,10 +559,7 @@ export function lintOperation(
         if (unknown.length === 0) continue;
         findings.push({
           ruleId: INVALID_DIRECTIVE_RULE.id,
-          severity: ruleSetting(
-            INVALID_DIRECTIVE_RULE,
-            options.config,
-          ) as Severity,
+          severity: ruleSetting(INVALID_DIRECTIVE_RULE, fileConfig) as Severity,
           tier: INVALID_DIRECTIVE_RULE.tier,
           message: `\`samaritan-lint-${d.kind}\` names unknown rule${unknown.length > 1 ? 's' : ''} ${unknown.map((u) => `'${u}'`).join(', ')}`,
           location: {
@@ -380,6 +571,14 @@ export function lintOperation(
         });
       }
     }
+  }
+
+  // Tag what applies to only some environments.
+  for (const finding of findings) {
+    const envs = finding.key ? seen.get(finding.key)?.envs : undefined;
+    if (!envs || envs === 'all') continue;
+    const named = checked.filter((e) => envs.has(e));
+    if (named.length < checked.length) finding.environments = named;
   }
 
   findings.sort((a, b) => {
@@ -395,7 +594,7 @@ export function lintOperation(
       a.order - b.order
     );
   });
-  return findings.map(({ order: _order, ...f }) => f);
+  return findings.map(({ order: _order, key: _key, ...f }) => f);
 }
 
 export function countBySeverity(findings: LintFinding[]): {

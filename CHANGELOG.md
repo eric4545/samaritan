@@ -27,6 +27,36 @@ All notable changes to this project are documented here. This project follows
   lint rule `flow/destructive-without-gate` flags a data deletion with no
   `if:`, `ask_if:` or `confirm:`. Example:
   `examples/conditional-recovery.yaml`.
+- **`env/foreign-reference` (on, warning, `lint` only).** Reports a step
+  whose command (or own `variables`) has a value typed in that only other
+  environments declare, such as production's package URL in a step that
+  also runs in `dev`, and names the environments it is wrong in. A value
+  that arrives through `${VAR}`, a `common_variables` value, one shorter than
+  8 characters or one inside a longer word is never reported. Options:
+  `ignore_values`, `min_value_length`.
+- **`lint --env <name>` and `lint --print-config <file>`.** `--env` lints
+  one environment: its config (`lint.overrides`) and only the steps that run
+  there. `--print-config` prints the lint config that applies to an
+  operation, one YAML document per group of environments that share it, as
+  ESLint's `--print-config` does (`--format json` for JSON).
+- **Per-environment lint: ESLint-style `lint.overrides`.** Each entry selects
+  operation files (`files`, `excluded_files`, as in ESLint) and/or
+  environments (`environments`, `excluded_environments`: globs such as
+  `'prod*'`) and sets `rules` (and `extends`) for them, merged the ESLint
+  way: in order, later wins, a severity-only entry keeps the options, an
+  entry with options replaces them. Lint runs once per distinct
+  per-environment config; a finding that holds in only some environments
+  names them, and the same finding at two severities is two lines. Without
+  environment overrides the output is unchanged. Example:
+  `examples/lint/env-scoped/` (a ticket's build in `dev`, the shared release
+  zip in `staging` and `production`).
+- **`matches:` on `step/restricted` entries: lint by the value an
+  environment gives.** A regex tested against the command as it runs in each
+  environment, `${VAR}` filled from that environment's variables, so
+  `--parameters url=${PACKAGE_URL}` is checked against each environment's
+  URL. A finding that holds in only some environments names them
+  (`[dev]` in text and `validate`, `"environments"` in `--format json`).
+  Example: `examples/lint/env-scoped/`.
 - **`q` asks before it aborts.** A single `q` at an action bar (and `a` on a
   rollback entry) prints `Abort this run? [y/N]` (`Abort this rollback?`)
   instead of ending the run on one key. `y` aborts as before (saved,

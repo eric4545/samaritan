@@ -21,6 +21,9 @@ samaritan validate path/to/op.yaml --lint
 
 # Lint with named rules + the team's samaritan.config.yaml (exit 1 on errors)
 samaritan lint path/to/op.yaml
+# One environment only, and the config each environment gets (lint.overrides)
+samaritan lint path/to/op.yaml --env production
+samaritan lint --print-config path/to/op.yaml
 
 # Generate a Markdown manual (omit --env for the multi-env table format)
 samaritan generate manual path/to/op.yaml --env production --output manual.md
