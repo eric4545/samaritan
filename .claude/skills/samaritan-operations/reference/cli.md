@@ -117,7 +117,20 @@ directory or example ships with this repo today.
   `manual_instructions`, `approval` keys but `required` (and `allow_skip` on a
   `type: approval` step), and the top-level
   `tags`/`matrix`/`reporting`/`last_executed`; warning, shown by
-  `validate`) and opt-in `compat/common-variables` (strict/all).
+  `validate`) and opt-in `compat/common-variables` (strict/all). Checks
+  that pass for the wrong reason: `vars/shell-assigned` (on, also in
+  validate: `${NAME}` where a command sets `NAME` in the shell,
+  `NAME=$(…)` / `export NAME=…`; SAMARITAN fills `${NAME}` first, so the
+  shell's value never arrives; advice `$NAME`; a prefix `NAME=1 cmd` and
+  `NAME=${NAME}` pass; replaces `vars/undefined` for that name),
+  `shell/interactive-prompt` (on, also in validate: a profile `prompts` verb
+  with stdin from the terminal, built in `read -p` / `read -s`, also inside
+  `bash -c`; a pipe, `<` or `<<<` passes; teams add `prompts:
+  [{ without_option: --yes }]` under `lint.tools`), opt-in
+  `expect/common-word` (warning under strict/all: one common status word in
+  `contains` / `any_line_contains` / scalar `expect`; options `words`,
+  `allow`), and `flow/mutate-without-verify` option `{ confirm: with-result }`
+  (a `confirm` counts only with `result: required`; default `any`).
 - Exit `0` = no error-severity findings, `1` = errors or more warnings than
   `--max-warnings <n>`, `2` = a file or its config could not be read.
   `--format json` (stable: `files[].findings[] = {ruleId, severity, tier,

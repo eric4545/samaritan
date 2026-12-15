@@ -102,12 +102,14 @@ export function formatExpectShellVarFinding(f: ExpectShellVarFinding): string {
  *   output (seen in the field: `ls -la dist/main.js` + `contains: dist/main.js`).
  * - `bare-number` — `contains: 2` is a substring check, so it also matches
  *   `12`, `20` or a timestamp.
+ * - `common-word` — `contains: active` also matches `inactive` or
+ *   `not active` (only when the caller passes a word list).
  */
 export interface ExpectMatchFinding {
   stepName: string;
   field: string;
   value: string;
-  kind: 'self-match' | 'bare-number';
+  kind: 'self-match' | 'bare-number' | 'common-word';
   /**
    * Self-match only after `${VAR}` substitution: the environments whose
    * resolved command contains the (resolved) value. Absent when the authored
@@ -126,12 +128,47 @@ interface ResolvedCommand {
 // Positive substring checks: the only ones an echoed command can satisfy.
 const SUBSTRING_FIELDS = ['contains', 'any_line_contains'] as const;
 const BARE_NUMBER_RE = /^\d{1,3}$/;
+const SINGLE_WORD_RE = /^[A-Za-z]+$/;
+
+/**
+ * Status words too common to prove a state by substring: each also appears
+ * inside its opposite (`inactive`, `unavailable`) or in a line that says
+ * the opposite (`not ready`). `expect/common-word` takes more with `words`.
+ */
+export const COMMON_EXPECT_WORDS: readonly string[] = [
+  'active',
+  'available',
+  'complete',
+  'completed',
+  'created',
+  'deleted',
+  'enabled',
+  'error',
+  'ok',
+  'ready',
+  'running',
+  'success',
+  'valid',
+  'inactive',
+  'unavailable',
+  'incomplete',
+  'disabled',
+  'invalid',
+  'failed',
+  'failure',
+];
+
+export interface ExpectMatchOptions {
+  /** Lower-case words `common-word` reports; none: the kind is not checked. */
+  commonWords?: ReadonlySet<string>;
+}
 
 function lintExpectValues(
   expect: ExpectConfig | ExpectConfig[] | string | number | boolean | undefined,
   stepName: string,
   command: string | undefined,
   resolved: ResolvedCommand[] = [],
+  options: ExpectMatchOptions = {},
 ): ExpectMatchFinding[] {
   if (expect === undefined || expect === null) return [];
   const check = (field: string, raw: unknown): ExpectMatchFinding[] => {
@@ -152,6 +189,12 @@ function lintExpectValues(
       return [{ stepName, field, value, kind: 'self-match', environments }];
     if (BARE_NUMBER_RE.test(value.trim()))
       return [{ stepName, field, value, kind: 'bare-number' }];
+    const word = value.trim();
+    if (
+      SINGLE_WORD_RE.test(word) &&
+      options.commonWords?.has(word.toLowerCase())
+    )
+      return [{ stepName, field, value: word, kind: 'common-word' }];
     return [];
   };
   if (typeof expect === 'string' || typeof expect === 'number')
@@ -159,7 +202,7 @@ function lintExpectValues(
   if (typeof expect !== 'object') return [];
   if (Array.isArray(expect))
     return expect.flatMap((e) =>
-      lintExpectValues(e, stepName, command, resolved),
+      lintExpectValues(e, stepName, command, resolved, options),
     );
   return SUBSTRING_FIELDS.flatMap((field) => check(field, expect[field]));
 }
@@ -193,7 +236,10 @@ function resolvedCommands(
  * text also present in the step's own command (self-match), or a bare short
  * number. Walks every step, sub-step and rollback entry.
  */
-export function lintExpectMatches(operation: Operation): ExpectMatchFinding[] {
+export function lintExpectMatches(
+  operation: Operation,
+  options: ExpectMatchOptions = {},
+): ExpectMatchFinding[] {
   const findings: ExpectMatchFinding[] = [];
   const visit = (steps: (Step | RollbackStep)[] | undefined): void => {
     for (const step of steps ?? []) {
@@ -203,6 +249,7 @@ export function lintExpectMatches(operation: Operation): ExpectMatchFinding[] {
           step.name ?? '(rollback)',
           step.command,
           resolvedCommands(operation, step),
+          options,
         ),
       );
       visit(step.sub_steps);
@@ -219,5 +266,7 @@ export function formatExpectMatchFinding(f: ExpectMatchFinding): string {
     return `step "${f.stepName}" (expect.${f.field}): "${f.value}" appears in the step's command once \${VAR} is resolved (${f.environments.join(', ')}), so it can match the echoed command line instead of the output. Expect something only the output contains (lines_match with a placeholder checks the shape of a returned value).`;
   if (f.kind === 'self-match')
     return `step "${f.stepName}" (expect.${f.field}): "${f.value}" also appears in the step's command, so it can match the echoed command line instead of the output. Expect something only the output contains.`;
+  if (f.kind === 'common-word')
+    return `step "${f.stepName}" (expect.${f.field}): "${f.value}" is a common word, so the substring check also matches a line that says "not ${f.value}" or a word that contains it. Expect a token only the intended output prints (an id, a whole status line), or anchor it: equals: '${f.value}' or matches: '^${f.value}$'.`;
   return `step "${f.stepName}" (expect.${f.field}): ${f.value} is a substring check, so it also matches ${f.value}0, 1${f.value} or a timestamp. Use matches: '\\b${f.value}\\b' or equals: '${f.value}'.`;
 }

@@ -1,0 +1,48 @@
+name: Snapshot and redeploy web-server
+version: 1.0.0
+description: >
+  Takes a volume snapshot, redeploys web-server and checks it. Every step
+  passes `samaritan lint` under samaritan.config.yaml; each comment says
+  the one-line change that makes a check fire.
+
+environments:
+  - name: staging
+    description: Staging cluster
+
+steps:
+  - name: Create snapshot
+    instruction: The shell keeps the new snapshot id in SNAP_ID.
+    command: SNAP_ID=$(./snapshot.sh create web-data) && echo "$SNAP_ID"
+    expect: { lines_match: ["snap-<word>"] }
+
+  # vars/shell-assigned: write ${SNAP_ID} instead of $SNAP_ID. SAMARITAN
+  # fills ${SNAP_ID} itself, so the shell's value never arrives.
+  - name: Wait for the snapshot
+    command: ./snapshot.sh wait "$SNAP_ID"
+    expect: { contains: "snapshot completed" }
+
+  # shell/interactive-prompt: drop --yes. The script then asks
+  # "Proceed? [y/N]", which the sidecar cannot answer.
+  - name: Redeploy web-server
+    command: ./web-deploy.sh --env staging --yes
+    expect: { contains: "web-server deployed" }
+
+  # expect/common-word: expect `contains: Healthy`, which also matches
+  # "Unhealthy".
+  - name: Check web-server
+    command: ./web-status.sh web-server
+    expect: { contains: "web-server: Healthy" }
+
+  # flow/mutate-without-verify { confirm: with-result }: remove
+  # `result: required`. A bare confirm records only that someone answered.
+  - name: Restart web-server
+    command: kubectl rollout restart deployment/web-server -n web
+    confirm:
+      prompt: "Rollout status after the restart?"
+      result: required
+    rollback:
+      - name: Undo the restart
+        command: kubectl rollout undo deployment/web-server -n web
+        confirm:
+          prompt: "Rollout status after the undo?"
+          result: required

@@ -269,6 +269,7 @@ const TOOL = {
     },
     secret_reads: VERB_LIST,
     hides_input: VERB_LIST,
+    prompts: VERB_LIST,
     shows_content: VERB_LIST,
     outcomes: { type: 'array', items: OUTCOME },
     known_options: { type: 'array', items: KNOWN_OPTIONS },
@@ -430,6 +431,7 @@ interface RawTool {
   kind_aliases?: Record<string, string>;
   secret_reads?: (string | RawVerb)[];
   hides_input?: (string | RawVerb)[];
+  prompts?: (string | RawVerb)[];
   shows_content?: (string | RawVerb)[];
   outcomes?: { family?: string; verb: string | RawVerb; tokens: string[] }[];
   known_options?: { verb: string | RawVerb; options: string[] }[];
@@ -667,6 +669,7 @@ export function toolProfile(raw: RawTool, label = 'lint'): ToolProfile {
     kindAliases: raw.kind_aliases,
     secretReads: verbs(raw.secret_reads),
     hidesInput: verbs(raw.hides_input),
+    prompts: verbs(raw.prompts),
     showsContent: verbs(raw.shows_content),
     outcomes: raw.outcomes?.map((o) => ({
       family: o.family,

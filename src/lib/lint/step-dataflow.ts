@@ -328,6 +328,25 @@ const verifies = (info: StepInfo | undefined): boolean =>
     info.step.confirm !== undefined ||
     !!info.step.evidence?.required);
 
+/** A `confirm` that makes the operator type what they saw (`result: required`). */
+const confirmRecordsResult = (info: StepInfo): boolean => {
+  const confirm = info.step.confirm as unknown;
+  return (
+    typeof confirm === 'object' &&
+    confirm !== null &&
+    (confirm as { result?: string }).result === 'required'
+  );
+};
+
+/** `verifies`, where a `confirm` counts only when it records a result. */
+const verifiesWithResult = (info: StepInfo | undefined): boolean =>
+  !!info &&
+  (info.step.expect !== undefined ||
+    !!info.step.evidence?.required ||
+    confirmRecordsResult(info));
+
+type ConfirmMode = 'any' | 'with-result';
+
 const mutateWithoutVerify: OperationRule = {
   kind: 'operation',
   id: 'flow/mutate-without-verify',
@@ -335,18 +354,43 @@ const mutateWithoutVerify: OperationRule = {
   defaultSeverity: 'warning',
   inValidate: 'warning',
   description:
-    'A step that changes state (kubectl apply, aws create-/delete-, git push, systemctl restart, …) with no `expect`, `confirm` or required evidence on it or on the next step.',
+    'A step that changes state (kubectl apply, aws create-/delete-, git push, systemctl restart, …) with no `expect`, `confirm` or required evidence on it or on the next step. With the option `{ confirm: with-result }`, a `confirm` counts only when it has `result: required`: a bare confirm records that someone answered, not what the change did.',
+  options: {
+    schema: {
+      type: 'array',
+      maxItems: 1,
+      items: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          confirm: { type: 'string', enum: ['any', 'with-result'] },
+        },
+      },
+    },
+    description:
+      '`{ confirm: any | with-result }` (default `any`): `with-result` counts a `confirm` as the check only when it has `result: required`.',
+  },
   check(ctx) {
+    const mode: ConfirmMode =
+      (ctx.options[0] as { confirm?: ConfirmMode } | undefined)?.confirm ??
+      'any';
+    const checked = mode === 'with-result' ? verifiesWithResult : verifies;
     const steps = ctx.forward.filter((f) => f.text || verifies(f));
     const hits: RuleHit[] = [];
     steps.forEach((info, k) => {
       const mutation = info.commands.find((c) => ctx.tools.isMutating(c));
-      if (!mutation || verifies(info) || verifies(steps[k + 1])) return;
+      const next = steps[k + 1];
+      if (!mutation || checked(info) || checked(next)) return;
+      const what = describeCommand(mutation, ctx.tools);
+      // Only a bare `confirm` (here or on the next step) stands for the check.
+      const bareConfirm = verifies(info) || verifies(next);
       hits.push(
         commandHit(
           info,
           mutation,
-          `\`${describeCommand(mutation, ctx.tools)}\` changes state, and neither this step nor the next checks the result (\`expect\`, \`confirm\`, required evidence)`,
+          bareConfirm
+            ? `\`${what}\` changes state, and the only check on this step or the next is a \`confirm\` that records no result; add an \`expect\`, required evidence, a read-back step, or \`result: required\` on the confirm`
+            : `\`${what}\` changes state, and neither this step nor the next checks the result (\`expect\`, \`confirm\`, required evidence)`,
         ),
       );
     });

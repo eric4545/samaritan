@@ -132,6 +132,21 @@ adding a JS hook.
   command with an outcome, of the same tool as some command of the expect
   step, keys not `different`. Positive fields only; tokens matched as whole
   words without building a RegExp from config text.
+- `vars/shell-assigned` (`existing-rules.ts`): names from
+  `shellAssignedNames` (standalone `NAME=…` with no program, and
+  `NAME=…` operands of `export`/`declare`/`typeset`/`local`/`readonly`;
+  `NAME=${NAME}` skipped) anywhere in `ctx.all`, against `${NAME}` in
+  command / instruction / expect. `vars/undefined` skips those names: one
+  finding, the right advice (`$NAME`).
+- `shell/interactive-prompt`: registry `holdsPrompt` (profile `prompts`,
+  built in `read -p|-s` in `tools/shell.ts` `READ`), plus the `-c` script of
+  a `shells` profile command parsed with `parseCommands`. Stdin from a pipe
+  (`prefix === '|'`) or a `<`-family redirect passes.
+- `expect/common-word`: `lintExpectMatches(op, { commonWords })`, kind
+  `common-word`, checked after `self-match` and `bare-number` (one finding
+  per value). Validate's own call passes no words, so it never reports it.
+- `flow/mutate-without-verify` option `confirm: any | with-result`: the
+  step list (which step is "next") is the same in both modes.
 - `cmd/unknown-option`: `registry.knownOptionsOf` (first `knownOptions`
   entry whose verb matches + `globalOptions`); `--no-x` passes for `--x`.
   Lists never change parsing (value-taking options still need

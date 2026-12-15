@@ -95,6 +95,7 @@ function mergeProfiles(a: ToolProfile, b: ToolProfile): ToolProfile {
     kindAliases: { ...(a.kindAliases ?? {}), ...(b.kindAliases ?? {}) },
     secretReads: [...(a.secretReads ?? []), ...(b.secretReads ?? [])],
     hidesInput: [...(a.hidesInput ?? []), ...(b.hidesInput ?? [])],
+    prompts: [...(a.prompts ?? []), ...(b.prompts ?? [])],
     showsContent: [...(a.showsContent ?? []), ...(b.showsContent ?? [])],
     // First match wins: the later profile's (a team's) entries come first.
     outcomes: [...(b.outcomes ?? []), ...(a.outcomes ?? [])],
@@ -207,6 +208,11 @@ export class ToolRegistry {
   /** An invocation that prints a secret's value. */
   isSecretRead(cmd: NormalizedCommand): boolean {
     return anyVerbMatches(this.profile(cmd.executable)?.secretReads, cmd);
+  }
+
+  /** Stops for an answer typed on the terminal (`read -p`). */
+  holdsPrompt(cmd: NormalizedCommand): boolean {
+    return anyVerbMatches(this.profile(cmd.executable)?.prompts, cmd);
   }
 
   /** Consumes its input without printing it (`sha256sum`, `grep -q`). */

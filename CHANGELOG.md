@@ -7,6 +7,23 @@ All notable changes to this project are documented here. This project follows
 
 ### Added
 
+- **Lint: checks that pass for the wrong reason.** From four feature
+  requests, each checked against the code with a probe file first.
+  Example: `examples/lint/weak-checks/`.
+  - `vars/shell-assigned` (on): `${NAME}` where an earlier command sets
+    `NAME` in the shell (`SNAP_ID=$(…)`). SAMARITAN fills `${NAME}` before
+    the shell sees the command, so the shell's value was never used, on any
+    run (the declared placeholder went to the pane instead). The message
+    says to write `$NAME`. It replaces `vars/undefined` for such a name.
+  - `shell/interactive-prompt` (on): `read -p` / `read -s` (also inside
+    `bash -c`) with stdin from the terminal. The sidecar cannot answer it and
+    the run does not record what the operator types. Teams list their own
+    prompting tools with the new tool-profile key `prompts`.
+  - `expect/common-word` (opt-in): a `contains` that is one common status
+    word (`active` also matches `inactive`). Options `words` and `allow`.
+  - `flow/mutate-without-verify` option `{ confirm: with-result }`: a change
+    checked only by a `confirm` without `result: required` is reported.
+
 - **`expect.lines_match`: checks a manual reader can read.** A regex check
   printed as raw regex in the manual (or, for `matches`, mangled: `\d{12}`
   read as `12`), so checks were deleted for readability; a `contains` could

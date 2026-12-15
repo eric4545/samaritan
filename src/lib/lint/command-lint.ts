@@ -14,6 +14,7 @@ import {
   matchesPattern,
   type NormalizedCommand,
   normalizeCommand,
+  parseCommands,
   patternError,
 } from './command-model';
 import { LOOP_SELECTOR, type LoopSelector, STRING_LIST } from './config';
@@ -414,6 +415,50 @@ const tmuxInput: CommandRule = {
           ),
         ),
     );
+  },
+};
+
+// ── interactive prompts ─────────────────────────────────────────────────────
+
+/** Stdin comes from a pipe, a file or a here-doc, not from the terminal. */
+const stdinNotTerminal = (cmd: NormalizedCommand): boolean =>
+  cmd.prefix === '|' ||
+  cmd.redirects.some((r) => /^0?<(?!>)/.test(r.op) || r.op === '<&');
+
+/** The script a shell runs with `-c` (`bash -c 'read -p …'`), parsed. */
+function shellScript(
+  cmd: NormalizedCommand,
+  tools: ToolRegistry,
+): NormalizedCommand[] {
+  if (tools.profile(cmd.executable)?.id !== 'shells') return [];
+  const script = cmd.options.find((o) => o.name === '-c')?.value;
+  return script ? parseCommands(script, tools.specOf).commands : [];
+}
+
+const interactivePrompt: CommandRule = {
+  kind: 'command',
+  id: 'shell/interactive-prompt',
+  tier: 2,
+  defaultSeverity: 'warning',
+  inValidate: 'warning',
+  description:
+    'A command that stops for an answer typed on the terminal (`read -p`, `read -s`, also inside `bash -c`), with stdin not redirected or piped. The sidecar cannot answer it, so the operator types into the pane and the run does not record the answer. A team lists its own prompting tools with `prompts` in `lint.tools`.',
+  check(ctx) {
+    const hits: RuleHit[] = [];
+    for (const cmd of ctx.commands) {
+      const prompting = [cmd, ...shellScript(cmd, ctx.tools)].find(
+        (c) => ctx.tools.holdsPrompt(c) && !stdinNotTerminal(c),
+      );
+      if (!prompting || stdinNotTerminal(cmd)) continue;
+      hits.push(
+        commandHit(
+          ctx,
+          cmd,
+          `\`${describeCommand(prompting, ctx.tools)}\` waits for an answer typed on the terminal; the sidecar cannot answer it and the run does not record what is typed. Pass the answer as an argument or flag, or feed stdin (\`<<< yes\`)`,
+        ),
+      );
+    }
+    return hits;
   },
 };
 
@@ -1185,6 +1230,7 @@ const unsupported: CommandRule = {
 export const COMMAND_RULES: CommandRule[] = [
   exitVerbs,
   errexit,
+  interactivePrompt,
   argvValueExposure,
   envEcho,
   secretPrinted,

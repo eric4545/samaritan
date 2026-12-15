@@ -107,6 +107,10 @@
     "valid": true,
     "errors": 0
   },
+  "examples/lint/weak-checks/snapshot-web-volume.yaml": {
+    "valid": true,
+    "errors": 0
+  },
   "examples/minimal-manual.yaml": {
     "valid": true,
     "errors": 0
