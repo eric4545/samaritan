@@ -2664,9 +2664,12 @@ describe('sidecar e2e (real tmux)', () => {
         d.type(launch(ws.dir, `run ${ws.op} --env staging --attach ${work}`));
         await d.waitFor('echo "RESTORED_E2E_MARK"', { timeoutMs: 40_000 });
 
-        // [r]: entry 1 asks first. Its command is not on screen, not offered
-        // to [p], and not in the pane.
+        // [r]: the preview names entry 1's question, not its command; then
+        // entry 1 asks first. Its command is not on screen, not offered to
+        // [p], and not in the pane.
         d.key('r');
+        await d.waitFor("Run this step's rollback?", { timeoutMs: 15_000 });
+        d.key('y');
         const asking = await d.waitFor('Does it hold?', { timeoutMs: 15_000 });
         assert.ok(asking.includes('❓ Condition: The original web-cache'));
         assert.ok(!asking.includes('SWITCH_E2E_MARK'), 'not shown before y');

@@ -2370,15 +2370,24 @@ class OperationRunner {
           step.command ?? (step.script ? `bash ${step.script}` : undefined),
           step.variables,
         );
+        // A gated entry's command is shown only once its condition holds
+        // (`if:` / `ask_if:` are decided before the command appears).
+        const gate = step.ask_if
+          ? `(asks first: ${tryResolve(step.ask_if, step.variables)})`
+          : step.if !== undefined
+            ? `(if: ${step.if.trim()})`
+            : undefined;
         const what = step.sub_steps?.length
-          ? ''
-          : step.type === 'approval'
-            ? '(approval)'
-            : cmd
-              ? `$ ${cmd}`
-              : step.instruction
-                ? `(manual) ${tryResolve(step.instruction, step.variables)}`
-                : '';
+          ? (gate ?? '')
+          : gate
+            ? gate
+            : step.type === 'approval'
+              ? '(approval)'
+              : cmd
+                ? `$ ${cmd}`
+                : step.instruction
+                  ? `(manual) ${tryResolve(step.instruction, step.variables)}`
+                  : '';
         console.log(
           `      ${f.label}  ${step.name}${what ? ` — ${what}` : ''}`.trimEnd(),
         );

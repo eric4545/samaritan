@@ -247,7 +247,7 @@ describe('conditions: run', () => {
     // skipped entry → skipped · step 2 if: · step 3 ask → Enter · step 4 ↵
     const out = runSequenced(
       ['run', op, '--env', 'staging'],
-      ['r', '', '', ''],
+      ['r', 'y', '', '', ''],
     );
     assert.match(out, /❓ Condition: The original web-cache is healthy again/);
     assert.match(
@@ -301,10 +301,10 @@ describe('conditions: run', () => {
   });
 
   it('ask_if y in a rollback: the entry is shown after the answer and success() lets the next one run', () => {
-    // step 1: r → ask y → entry 1 ↵ (done) → entry 2 ↵ (done) · rest: q
+    // step 1: r → rollback? y → ask y → entry 1 ↵ (done) → entry 2 ↵ (done) · rest: q
     const out = runSequenced(
       ['run', op, '--env', 'staging'],
-      ['r', 'y', '', '', 'q'],
+      ['r', 'y', 'y', '', '', 'q'],
     );
     // The entry's command is printed only after the question is answered.
     const rollbackAt = out.indexOf('Initiating rollback');
