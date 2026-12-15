@@ -188,6 +188,25 @@ describe('Operation Executor', () => {
     assert.ok(state.endTime);
   });
 
+  it('an evidence-required step confirmed interactively completes', async () => {
+    // The run loop gates evidence itself and stores it on the session; the
+    // collector here never sees it. A step the operator completed after [e]
+    // was left `waiting` and the run ended `paused` (seen in a real run).
+    const context = ExecutorUtils.createContext(
+      'test-op-1',
+      'test',
+      {},
+      'test-user',
+    );
+    const executor = createExecutor(testOperation, context);
+    executor.startInteractive();
+    const result = await executor.executeStepManually(2, 'confirmed');
+    assert.strictEqual(result.status, 'completed');
+    const state = executor.getState();
+    assert.strictEqual(state.steps[2].status, 'completed');
+    assert.strictEqual(state.waitingSteps, 0);
+  });
+
   it('should add evidence to steps', () => {
     const context = ExecutorUtils.createContext(
       'test-op-1',
@@ -518,6 +537,160 @@ describe('Bug fixes — review findings', () => {
     assert.strictEqual(state.steps[1].status, 'pending');
     assert.strictEqual(state.status, 'running');
   });
+
+  it('resumeFromIndex keeps the recorded status of each earlier step', () => {
+    // A step skipped (or left pending by a rollback) before the abort must
+    // not come back as completed: `needs` gating reads these statuses.
+    const executor = createExecutor(
+      {
+        ...twoStepOperation,
+        steps: [
+          { name: 'Step A', type: 'manual' },
+          { name: 'Step B', type: 'manual' },
+          { name: 'Step C', type: 'manual' },
+          { name: 'Step D', type: 'manual' },
+        ],
+      },
+      ExecutorUtils.createContext('bug-fix-op', 'test', {}, 'tester'),
+    );
+    const recorded: Record<number, 'skipped' | 'failed' | 'pending'> = {
+      0: 'skipped',
+      1: 'failed',
+      2: 'pending',
+    };
+    executor.resumeFromIndex(3, (i) => recorded[i]);
+    const state = executor.getState();
+    assert.deepStrictEqual(
+      state.steps.map((s) => s.status),
+      ['skipped', 'failed', 'pending', 'pending'],
+    );
+    assert.strictEqual(state.completedSteps, 0);
+    assert.strictEqual(state.skippedSteps, 1);
+    assert.strictEqual(state.failedSteps, 1);
+    assert.strictEqual(state.currentStepIndex, 3);
+  });
+
+  it('resumeFromIndex with a pending return keeps the later recorded statuses', () => {
+    // Stopped on Step A, run as a prerequisite of Step D: B (skipped) and C
+    // (completed) keep their status, A starts over, D is still to come.
+    const executor = createExecutor(
+      {
+        ...twoStepOperation,
+        steps: [
+          { name: 'Step A', type: 'manual' },
+          { name: 'Step B', type: 'manual' },
+          { name: 'Step C', type: 'manual' },
+          { name: 'Step D', type: 'manual' },
+        ],
+      },
+      ExecutorUtils.createContext('bug-fix-op', 'test', {}, 'tester'),
+    );
+    const recorded: Record<number, 'skipped' | 'completed' | 'pending'> = {
+      0: 'pending',
+      1: 'skipped',
+      2: 'completed',
+    };
+    executor.resumeFromIndex(0, (i) => recorded[i], {
+      recordedUpTo: 3,
+      pending: [0],
+    });
+    const state = executor.getState();
+    assert.deepStrictEqual(
+      state.steps.map((s) => s.status),
+      ['pending', 'skipped', 'completed', 'pending'],
+    );
+    assert.strictEqual(state.completedSteps, 1);
+    assert.strictEqual(state.skippedSteps, 1);
+    assert.strictEqual(state.currentStepIndex, 0);
+  });
+
+  it('resumeFromIndex treats an earlier step with no record as completed', () => {
+    // `resume --from-step` jumps over steps that never ran: documented as
+    // completed, and older logs have no record at all.
+    const executor = createExecutor(
+      twoStepOperation,
+      ExecutorUtils.createContext('bug-fix-op', 'test', {}, 'tester'),
+    );
+    executor.resumeFromIndex(1, () => undefined);
+    assert.strictEqual(executor.getState().steps[0].status, 'completed');
+    assert.strictEqual(executor.getState().completedSteps, 1);
+  });
+});
+
+describe('excludeSteps (steps not for this environment)', () => {
+  const op: Operation = {
+    id: 'exclude-op',
+    name: 'Exclude Op',
+    version: '1.0.0',
+    description: 'Four steps, one for another environment',
+    environments: [],
+    variables: {},
+    steps: [
+      { name: 'Step A', type: 'manual' },
+      { name: 'Prod only', type: 'manual' },
+      { name: 'Step C', type: 'manual' },
+      { name: 'Step D', type: 'manual' },
+    ],
+    metadata: {
+      created_at: new Date(),
+      updated_at: new Date(),
+      execution_count: 0,
+    },
+  };
+  const newExecutor = () => {
+    const ex = createExecutor(
+      op,
+      ExecutorUtils.createContext('exclude-op', 'staging', {}, 'tester'),
+    );
+    ex.excludeSteps([1]);
+    return ex;
+  };
+
+  it('leaves them out of the total, and passing one is not a skip', () => {
+    const ex = newExecutor();
+    assert.strictEqual(ex.getState().totalSteps, 3);
+    ex.startInteractive();
+    ex.skipStep(1);
+    const state = ex.getState();
+    assert.strictEqual(state.skippedSteps, 0);
+    assert.strictEqual(state.steps[1].status, 'skipped');
+    assert.strictEqual(state.currentStepIndex, 2);
+  });
+
+  it('an operator skip still counts', () => {
+    const ex = newExecutor();
+    ex.startInteractive();
+    ex.skipStep(0);
+    assert.strictEqual(ex.getState().skippedSteps, 1);
+  });
+
+  it('goToStep and revisitStep never under-count real skips', () => {
+    const ex = newExecutor();
+    ex.startInteractive();
+    ex.skipStep(0); // operator skip: counted
+    ex.skipStep(1); // excluded: not counted
+    ex.goToStep(1);
+    assert.strictEqual(ex.getState().skippedSteps, 1);
+    ex.skipStep(1);
+    ex.revisitStep(1);
+    assert.strictEqual(ex.getState().skippedSteps, 1);
+  });
+
+  it('a [j] jump over one does not count it as skipped', () => {
+    const ex = newExecutor();
+    ex.startInteractive();
+    ex.jumpToStep(3); // over A (counted) and Prod only (excluded) and C
+    assert.strictEqual(ex.getState().skippedSteps, 2);
+  });
+
+  it('resumeFromIndex does not count them as done or skipped', () => {
+    const ex = newExecutor();
+    ex.resumeFromIndex(3, (i) => (i === 0 ? 'completed' : undefined));
+    const state = ex.getState();
+    assert.strictEqual(state.completedSteps, 2); // A recorded, C no record
+    assert.strictEqual(state.skippedSteps, 0);
+    assert.strictEqual(state.steps[1].status, 'skipped');
+  });
 });
 
 describe('goToStep (back-to-previous-step navigation)', () => {
@@ -606,6 +779,79 @@ describe('goToStep (back-to-previous-step navigation)', () => {
   });
 });
 
+describe('revisitStep / returnToStep (re-run one earlier step, #117)', () => {
+  const op: Operation = {
+    id: 'revisit-op',
+    name: 'Revisit Op',
+    version: '1.0.0',
+    description: 'Four-step op for revisitStep tests',
+    environments: [
+      {
+        name: 'test',
+        description: 'Test env',
+        variables: {},
+        restrictions: [],
+        approval_required: false,
+        validation_required: false,
+      },
+    ],
+    variables: { test: {} },
+    steps: [
+      { name: 'Step A', type: 'manual' },
+      { name: 'Step B', type: 'manual' },
+      { name: 'Step C', type: 'manual' },
+      { name: 'Step D', type: 'manual' },
+    ],
+    metadata: {
+      created_at: new Date(),
+      updated_at: new Date(),
+      execution_count: 0,
+    },
+  };
+  const newExecutor = () =>
+    createExecutor(
+      op,
+      ExecutorUtils.createContext('revisit-op', 'test', {}, 'tester'),
+    );
+
+  it('resets only the target; the steps in between stay completed', () => {
+    const executor = newExecutor();
+    executor.resumeFromIndex(3); // A, B, C completed, at D
+    executor.revisitStep(0);
+    const state = executor.getState();
+    assert.strictEqual(state.currentStepIndex, 0);
+    assert.strictEqual(state.completedSteps, 2);
+    assert.deepStrictEqual(
+      state.steps.map((s) => s.status),
+      ['pending', 'completed', 'completed', 'pending'],
+    );
+  });
+
+  it('returnToStep moves the index without touching any status', () => {
+    const executor = newExecutor();
+    executor.resumeFromIndex(3);
+    executor.revisitStep(1);
+    executor.returnToStep(3);
+    const state = executor.getState();
+    assert.strictEqual(state.currentStepIndex, 3);
+    assert.strictEqual(state.skippedSteps, 0);
+    assert.deepStrictEqual(
+      state.steps.map((s) => s.status),
+      ['completed', 'pending', 'completed', 'pending'],
+    );
+  });
+
+  it('both are no-ops for an out-of-range index', () => {
+    const executor = newExecutor();
+    executor.resumeFromIndex(2);
+    executor.revisitStep(99);
+    executor.returnToStep(-1);
+    const state = executor.getState();
+    assert.strictEqual(state.currentStepIndex, 2);
+    assert.strictEqual(state.completedSteps, 2);
+  });
+});
+
 describe('jumpToStep (forward jump / skip-ahead navigation)', () => {
   const threeStepOperation: Operation = {
     id: 'jump-op',
@@ -681,5 +927,66 @@ describe('jumpToStep (forward jump / skip-ahead navigation)', () => {
     assert.strictEqual(state.currentStepIndex, 0);
     assert.strictEqual(state.skippedSteps, 0);
     assert.strictEqual(state.steps[0].status, 'pending');
+  });
+});
+
+describe('counters stay equal to the step statuses (formal/Samaritan/Executor.lean)', () => {
+  const op: Operation = {
+    id: 'count-op',
+    name: 'Count Op',
+    version: '1.0.0',
+    description: 'Two steps, the second for another environment',
+    environments: [],
+    variables: {},
+    steps: [
+      { name: 'Step A', type: 'manual' },
+      { name: 'Prod only', type: 'manual' },
+    ],
+    metadata: {
+      created_at: new Date(),
+      updated_at: new Date(),
+      execution_count: 0,
+    },
+  };
+  const newExecutor = () => {
+    const ex = createExecutor(
+      op,
+      ExecutorUtils.createContext('count-op', 'staging', {}, 'tester'),
+    );
+    ex.excludeSteps([1]);
+    return ex;
+  };
+
+  it('skipping a step twice counts it once', () => {
+    const ex = newExecutor();
+    ex.skipStep(0);
+    ex.skipStep(0);
+    assert.strictEqual(ex.getState().skippedSteps, 1);
+  });
+
+  it('skipping a completed step moves it from completed to skipped', async () => {
+    const ex = newExecutor();
+    await ex.executeStepManually(0, 'done');
+    ex.skipStep(0);
+    const s = ex.getState();
+    assert.strictEqual(s.completedSteps, 0);
+    assert.strictEqual(s.skippedSteps, 1);
+  });
+
+  it('completing a step twice counts it once (progress never passes 100 %)', async () => {
+    const ex = newExecutor();
+    await ex.executeStepManually(0, 'done');
+    await ex.executeStepManually(0, 'again');
+    const s = ex.getState();
+    assert.strictEqual(s.completedSteps, 1);
+    assert.ok(s.completedSteps <= s.totalSteps);
+  });
+
+  it('completing a step left out for this environment is not counted', async () => {
+    const ex = newExecutor();
+    await ex.executeStepManually(1, 'done');
+    const s = ex.getState();
+    assert.strictEqual(s.completedSteps, 0);
+    assert.strictEqual(s.totalSteps, 1);
   });
 });

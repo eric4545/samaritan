@@ -12,22 +12,36 @@ validator, and interactive runner — **not** a non-interactive execution engine
 ## Quickstart
 
 ```bash
-# Scaffold a new operation interactively
-samaritan create operation
+# Scaffold a new operation interactively (the command is `operation`, NOT
+# `create operation` — only the subcommand is registered; see reference/cli.md)
+samaritan operation --template deployment
 
 # Validate (add --lint for shellcheck, --strict to fail on warnings)
 samaritan validate path/to/op.yaml --lint
 
+# Lint with named rules + the team's samaritan.config.yaml (exit 1 on errors)
+samaritan lint path/to/op.yaml
+# One environment only, and the config each environment gets (lint.overrides)
+samaritan lint path/to/op.yaml --env production
+samaritan lint --print-config path/to/op.yaml
+
 # Generate a Markdown manual (omit --env for the multi-env table format)
 samaritan generate manual path/to/op.yaml --env production --output manual.md
 
-# Generate Confluence (ADF)
-samaritan generate confluence path/to/op.yaml --output manual.json
+# Plain cheat-sheet Markdown: `# 3. <name>` headings, raw commands, `### expect` /
+# `### note` lines; non-shell code blocks (messages, queries) stay fenced
+samaritan generate manual path/to/op.yaml --env production --minimal
+
+# Generate Confluence markup or ADF — these are FORMATS of `generate manual`,
+# not a subcommand. A `generate confluence` subcommand does not exist.
+samaritan generate manual path/to/op.yaml -f confluence --output manual.confluence
+samaritan generate manual path/to/op.yaml -f adf --output manual.json
 
 # Drive it interactively (default mode = sidecar)
 samaritan run path/to/op.yaml
-samaritan resume <session-id>
-samaritan sessions          # list resumable sessions
+samaritan resume <session-id>   # or a unique leading part: resume 3f2a9c1e
+                                # refuses an edited runbook whose steps moved; recaps the step it stopped on
+samaritan sessions          # list resumable sessions (prints the short id)
 ```
 
 Run any command with `--help` for full flags. Locally, use
@@ -42,10 +56,16 @@ Run any command with `--help` for full flags. Locally, use
 3. Use `command:` for a short inline command, `script:` for an external `.sh`
    file embedded into the manual (mutually exclusive).
 4. Attach `evidence.required` (enforced live in `samaritan run` — see
-   `reference/cli.md`) / `evidence.types` (documentation) and
-   `evidence.results.<env>` (pre-captured output embedded into the manual).
+   `reference/cli.md`) / `evidence.types` (what to record: a hint shown in
+   manuals and the run, e.g. `screenshot`, `link`, `command_output`) and
+   `evidence.results.<env>` (evidence you already have, embedded into the manual).
 5. Set `pic:` (Person In Charge) and `reviewer:` for sign-off checkboxes.
-6. **Always** `samaritan validate <file> --lint` before generating.
+6. Gate a step that must not always run with `if:` (a machine check:
+   `success()`, `steps.<id>.status == 'completed'`, `${VAR} == 'x'`) or
+   `ask_if:` (a question for the operator, asked before the command is
+   shown, Enter = skip). Both are enforced by `run`, recorded in the report,
+   and work on rollback entries (`reference/operation-yaml.md`).
+7. **Always** `samaritan validate <file> --lint` before generating.
 
 A minimal skeleton:
 
@@ -74,11 +94,32 @@ steps:
 
 SAMARITAN's roadmap matters. **Do not** assume execution features exist.
 Implemented: parsing, manual/Confluence generation, JSON-schema validation,
-shellcheck lint, interactive `run`/`resume`/`sessions`, `run --mock`, templates,
-`foreach`/matrix, evidence embedding, **postmortem / incident report (RCA)
-documents** (`generate postmortem`, `postmortem from-run`/`init`). NOT implemented:
-non-interactive command execution, automatic evidence collection, QRH, external
-integrations (Jira/Slack), AI assistant. When unsure, check `ROADMAP.md`.
+shellcheck lint, procedure lint (`samaritan lint`: named command rules,
+team `lint:` config), interactive `run`/`resume`/`sessions`, `run --mock`, templates,
+`foreach`/matrix, evidence embedding, **built-in run-time variables**
+(`${CURRENT_DATE}`, `${RUN_START_TIME}`, `${ELAPSED_TIME}`, …), **postmortem /
+incident report (RCA) documents** (`generate postmortem`, `postmortem
+from-run`/`init`). NOT implemented:
+non-interactive command execution, automatic evidence collection, a QRH
+**database** (the `qrh` commands themselves exist and read a local `./qrh/`
+directory; nothing is bundled or hosted), external integrations (Jira/Slack), AI
+assistant. When unsure, check `ROADMAP.md`.
+
+## Check the whole path, not only the manual
+
+An operation is authored once and consumed by the manuals AND by a run. After
+changing an operation (or the tool itself), `generate manual` passing is half
+the check:
+
+| Check | Command |
+|---|---|
+| Every group and environment parses | `samaritan validate <file>` |
+| The manual reads right | `samaritan generate manual <file> --env <env>` (add `--group <name>` when the file has groups) |
+| The run walks the same steps | `samaritan run <file> --env <env>` in sidecar mode, with the same `--group` |
+| The record is right | read `.samaritan-runs/<session-id>/report.md`: its summary names the Operation, Environment and Group |
+
+When changing SAMARITAN's own code, the contributor version of this is the
+surface matrix in `.claude/rules/feature-surface.md` (CLAUDE.md rule 10).
 
 ## When to load the reference files
 

@@ -415,6 +415,73 @@ describe('StepController.verifyOutput', () => {
 
     cleanLogger(logger);
   });
+
+  // "wrong cap": the captured pane slice starts with the operator's echoed
+  // command, so a check must assert against the command's OUTPUT, not the
+  // command text. Passing the resolved command strips the echo first.
+  describe('strips the echoed command before asserting', () => {
+    const command = [
+      'aws ec2 describe-instances --no-cli-pager --region us-east-1 \\',
+      '  --filters "Name=tag:Name,Values=web-server-1" "Name=instance-state-name,Values=stopped" \\',
+      "  --query 'Reservations[].Instances[].{Name:Tags[?Key==`Name`].Value|[0],State:State.Name,InstanceId:InstanceId}' | jq",
+    ].join('\n');
+    const echo = `[demo|user@host]$ ${command.split('\n')[0]}\n${command
+      .split('\n')
+      .slice(1)
+      .join('\n')}`;
+
+    it('fails when the needle only appears in the echoed command', () => {
+      const logger = makeLogger('verify-echo-1');
+      const ctrl = makeController(logger);
+      const step = { name: 'Check', expect: { contains: 'stopped' } } as any;
+      // Instance is actually running — "stopped" lives only in the command.
+      const captured = [echo, '', '{', '  "State": "running"', '}'].join('\n');
+
+      // Without the command, today's behavior wrongly passes on the echo.
+      assert.strictEqual(
+        ctrl.verifyOutput(step, 0, captured).assertResult?.pass,
+        true,
+      );
+      // With the resolved command, the echo is stripped and the check fails.
+      const { assertResult, detailed } = ctrl.verifyOutput(
+        step,
+        0,
+        captured,
+        command,
+      );
+      assert.strictEqual(assertResult?.pass, false);
+      assert.ok(!detailed?.actual.includes('describe-instances'));
+
+      cleanLogger(logger);
+    });
+
+    it('passes on the real output, not the echo (redraw-duplicated)', () => {
+      const logger = makeLogger('verify-echo-2');
+      const ctrl = makeController(logger);
+      const step = { name: 'Check', expect: { contains: 'stopped' } } as any;
+      const captured = [
+        echo,
+        echo, // redraw duplicate
+        '',
+        '{',
+        '  "State": "stopped"',
+        '}',
+      ].join('\n');
+
+      const { assertResult, detailed } = ctrl.verifyOutput(
+        step,
+        0,
+        captured,
+        command,
+      );
+      assert.strictEqual(assertResult?.pass, true);
+      // The asserted/rendered text is the output only — no command echo.
+      assert.ok(!detailed?.actual.includes('describe-instances'));
+      assert.ok(detailed?.actual.includes('"State": "stopped"'));
+
+      cleanLogger(logger);
+    });
+  });
 });
 
 describe('StepController.verifyOutput — raw terminal capture cleaning', () => {
@@ -456,6 +523,71 @@ describe('StepController.verifyOutput — raw terminal capture cleaning', () => 
     const { assertResult } = ctrl.verifyOutput(step, 0, 'healthy\r\n');
 
     assert.ok(assertResult);
+    assert.strictEqual(assertResult?.pass, true);
+    cleanLogger(logger);
+  });
+
+  // A real sidecar slice: the echoed command, its output, then the next shell
+  // prompt (not newline-terminated). The prompt must not count as a line.
+  const SIDECAR_SLICE =
+    "printf 'a\\nb\\n'\r\na\r\nb\r\n\u001b[?2004hroot@vm:/srv# ";
+
+  it('line_count / all_lines_match ignore the trailing shell prompt (pane prompt known)', () => {
+    const logger = makeLogger('verify-prompt-1');
+    const ctrl = makeController(logger);
+    const step = {
+      name: 'Two lines',
+      expect: { line_count: 2, all_lines_match: '^[ab]$' },
+    } as any;
+
+    const { assertResult, detailed } = ctrl.verifyOutput(
+      step,
+      0,
+      SIDECAR_SLICE,
+      "printf 'a\\nb\\n'",
+      'root@vm:/srv# ',
+    );
+
+    assert.strictEqual(assertResult?.pass, true);
+    assert.deepStrictEqual(
+      detailed?.checks.map((c) => [c.type, c.pass]),
+      [
+        ['all_lines_match', true],
+        ['line_count', true],
+      ],
+    );
+    cleanLogger(logger);
+  });
+
+  it('strips a sigil-terminated trailing prompt when the pane prompt is unknown', () => {
+    const logger = makeLogger('verify-prompt-2');
+    const ctrl = makeController(logger);
+    const step = { name: 'Two lines', expect: { line_count: 2 } } as any;
+
+    const { assertResult } = ctrl.verifyOutput(
+      step,
+      0,
+      SIDECAR_SLICE,
+      "printf 'a\\nb\\n'",
+    );
+
+    assert.strictEqual(assertResult?.pass, true);
+    cleanLogger(logger);
+  });
+
+  it('equals sees the output without the prompt', () => {
+    const logger = makeLogger('verify-prompt-3');
+    const ctrl = makeController(logger);
+    const step = { name: 'Check', expect: { equals: 'healthy' } } as any;
+
+    const { assertResult } = ctrl.verifyOutput(
+      step,
+      0,
+      'curl -s /health\r\nhealthy\r\nuser@host ~ % ',
+      'curl -s /health',
+      'user@host ~ % ',
+    );
+
     assert.strictEqual(assertResult?.pass, true);
     cleanLogger(logger);
   });

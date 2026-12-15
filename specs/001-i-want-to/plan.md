@@ -1,7 +1,7 @@
 # Implementation Plan: SAMARITAN - Operation Manual Automation Tool
 
 **Branch**: `001-i-want-to` | **Date**: 2025-09-09 | **Spec**: [spec.md](./spec.md)
-**Input**: Feature specification from `/Users/ericng/Developments/github/eric4545/samaritan/specs/001-i-want-to/spec.md`
+**Input**: Feature specification from `specs/001-i-want-to/spec.md`
 
 ## Execution Flow (/plan command scope)
 ```
@@ -16,7 +16,7 @@
    → Update Progress Tracking: Initial Constitution Check
 4. Execute Phase 0 → research.md
    → If NEEDS CLARIFICATION remain: ERROR "Resolve unknowns"
-5. Execute Phase 1 → contracts, data-model.md, quickstart.md, agent-specific template file (e.g., `CLAUDE.md` for Claude Code, `.github/copilot-instructions.md` for GitHub Copilot, or `GEMINI.md` for Gemini CLI).
+5. Execute Phase 1 → contracts, data-model.md, quickstart.md, agent-specific template file (e.g., `CLAUDE.md` for Claude Code, or `.github/copilot-instructions.md` for GitHub Copilot).
 6. Re-evaluate Constitution Check section
    → If new violations: Refactor design, return to Phase 1
    → Update Progress Tracking: Post-Design Constitution Check
@@ -171,7 +171,7 @@ ios/ or android/
    - Quickstart test = story validation steps
 
 5. **Update agent file incrementally** (O(1) operation):
-   - Run `/scripts/update-agent-context.sh [claude|gemini|copilot]` for your AI assistant
+   - Run `/scripts/update-agent-context.sh [claude|copilot]` for your AI assistant
    - If exists: Add only NEW tech from current plan
    - Preserve manual additions between markers
    - Update recent changes (keep last 3)

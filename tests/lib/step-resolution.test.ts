@@ -2,6 +2,8 @@ import assert from 'node:assert';
 import { describe, it } from 'node:test';
 import {
   mergeStepVariant,
+  resolveOperationVariablesForManual,
+  substituteExpectVars,
   substituteVariables,
 } from '../../src/lib/step-resolution';
 import type { Step } from '../../src/models/operation';
@@ -69,10 +71,10 @@ describe('substituteVariables (chained step variable resolution)', () => {
     assert.strictEqual(result, 'retry count: 3');
   });
 
-  it('substitutes keys sequentially, so earlier-inserted values can be expanded by later keys', () => {
-    // Substitution iterates keys in insertion order over the working string:
-    // EMAIL_A inserts "${X}", then the later X key expands it. A placeholder
-    // referencing a key that was already processed stays literal instead.
+  it('resolves chained values whatever the key order', () => {
+    // A value that references another variable is followed to the end. This
+    // used to depend on key insertion order (the second case stayed
+    // `echo ${X}`), which is how the manual and the run came to disagree.
     const cascaded = substituteVariables(
       'echo ${TEST_RECIPIENT}',
       { EMAIL_A: '${X}', X: 'expanded' },
@@ -80,12 +82,73 @@ describe('substituteVariables (chained step variable resolution)', () => {
     );
     assert.strictEqual(cascaded, 'echo expanded');
 
-    const literal = substituteVariables(
+    const reversed = substituteVariables(
       'echo ${TEST_RECIPIENT}',
       { X: 'expanded', EMAIL_A: '${X}' },
       { TEST_RECIPIENT: '${EMAIL_A}' },
     );
-    assert.strictEqual(literal, 'echo ${X}');
+    assert.strictEqual(reversed, 'echo expanded');
+  });
+});
+
+describe('substituteExpectVars — retry.while substitution', () => {
+  it('substitutes ${VAR} in retry.while when present', () => {
+    const result = substituteExpectVars(
+      {
+        contains: 'ok',
+        retry: { interval: '5s', max: 3, while: '${TRANSIENT_PATTERN}' },
+      },
+      { TRANSIENT_PATTERN: 'connection refused' },
+    );
+    assert.ok(typeof result === 'object' && !Array.isArray(result));
+    const cfg = result as import('../../src/models/operation').ExpectConfig;
+    assert.strictEqual(cfg.retry?.while, 'connection refused');
+  });
+
+  it('also substitutes other expect fields alongside retry.while', () => {
+    const result = substituteExpectVars(
+      {
+        contains: '${EXPECTED_OUTPUT}',
+        retry: { interval: '1s', max: 2, while: '${RETRY_GUARD}' },
+      },
+      { EXPECTED_OUTPUT: 'done', RETRY_GUARD: 'pending' },
+    );
+    assert.ok(typeof result === 'object' && !Array.isArray(result));
+    const cfg = result as import('../../src/models/operation').ExpectConfig;
+    assert.strictEqual(cfg.contains, 'done');
+    assert.strictEqual(cfg.retry?.while, 'pending');
+  });
+
+  it('leaves retry.while unchanged when no matching variable exists', () => {
+    const result = substituteExpectVars(
+      { retry: { interval: '5s', max: 3, while: '${UNKNOWN_VAR}' } },
+      { OTHER: 'value' },
+    );
+    assert.ok(typeof result === 'object' && !Array.isArray(result));
+    const cfg = result as import('../../src/models/operation').ExpectConfig;
+    assert.strictEqual(cfg.retry?.while, '${UNKNOWN_VAR}');
+  });
+
+  it('passes through expect configs without retry.while unchanged', () => {
+    const result = substituteExpectVars(
+      { contains: '${MSG}', retry: { interval: '5s', max: 2 } },
+      { MSG: 'hello' },
+    );
+    assert.ok(typeof result === 'object' && !Array.isArray(result));
+    const cfg = result as import('../../src/models/operation').ExpectConfig;
+    assert.strictEqual(cfg.contains, 'hello');
+    assert.strictEqual(cfg.retry?.while, undefined);
+  });
+
+  it('substitutes step variables in retry.while over env vars', () => {
+    const result = substituteExpectVars(
+      { retry: { interval: '1s', max: 1, while: '${GUARD}' } },
+      { GUARD: 'from-env' },
+      { GUARD: 'from-step' },
+    );
+    assert.ok(typeof result === 'object' && !Array.isArray(result));
+    const cfg = result as import('../../src/models/operation').ExpectConfig;
+    assert.strictEqual(cfg.retry?.while, 'from-step');
   });
 });
 
@@ -135,5 +198,64 @@ describe('mergeStepVariant (variables merge)', () => {
     const merged = mergeStepVariant(step, 'production');
 
     assert.strictEqual(merged.variables, undefined);
+  });
+});
+
+describe('resolveOperationVariablesForManual', () => {
+  const operation = {
+    description: 'Deploys to ${SITE_URL}',
+    common_variables: { SITE_URL: 'https://${NAMESPACE}.example.com' },
+    variables: {
+      staging: {
+        SITE_URL: 'https://${NAMESPACE}.example.com',
+        NAMESPACE: 'staging',
+      },
+    },
+    environments: [
+      {
+        name: 'staging',
+        variables: {
+          SITE_URL: 'https://${NAMESPACE}.example.com',
+          NAMESPACE: 'staging',
+        },
+      },
+    ],
+  };
+
+  it('chain-resolves every environment table', () => {
+    const resolved = resolveOperationVariablesForManual(operation);
+    assert.strictEqual(
+      resolved.variables.staging.SITE_URL,
+      'https://staging.example.com',
+    );
+    assert.strictEqual(
+      resolved.environments[0].variables.SITE_URL,
+      'https://staging.example.com',
+    );
+  });
+
+  it('without --env, shared cells keep env-specific placeholders', () => {
+    const resolved = resolveOperationVariablesForManual(operation);
+    assert.strictEqual(
+      resolved.description,
+      'Deploys to https://${NAMESPACE}.example.com',
+    );
+  });
+
+  it('with --env, shared cells resolve against the selected environment', () => {
+    const resolved = resolveOperationVariablesForManual(operation, 'staging');
+    assert.strictEqual(
+      resolved.description,
+      'Deploys to https://staging.example.com',
+    );
+    assert.strictEqual(
+      resolved.common_variables.SITE_URL,
+      'https://staging.example.com',
+    );
+  });
+
+  it('does not change its input', () => {
+    resolveOperationVariablesForManual(operation, 'staging');
+    assert.strictEqual(operation.description, 'Deploys to ${SITE_URL}');
   });
 });

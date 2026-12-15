@@ -1,4 +1,6 @@
 import type { Operation, Step } from '../models/operation';
+import { confirmManualText, normalizeConfirm } from './confirm';
+import { escapeTableText } from './markdown-table';
 import {
   mergeStepVariant,
   shouldRenderStepForEnvironment,
@@ -71,6 +73,15 @@ const FIELD_DESCRIPTORS: FieldDescriptor[] = [
     field: `evidence.${field}`,
     getValue: (step: Step) => asComparableString(step.evidence?.[field]),
   })),
+  {
+    field: 'confirm',
+    getValue: (step: Step, envVariables: Record<string, any>) => {
+      const confirm = normalizeConfirm(step.confirm, (text) =>
+        substituteVariables(text, envVariables, step.variables),
+      );
+      return confirm && confirmManualText(confirm);
+    },
+  },
 ];
 
 function compareStep(
@@ -253,8 +264,8 @@ export function formatDiffAsMarkdown(report: EnvironmentDiffReport): string {
       lines.push(`| Field | ${report.envA} | ${report.envB} |`);
       lines.push('|---|---|---|');
       for (const fieldDiff of entry.fieldDiffs) {
-        const valueA = formatValue(fieldDiff.valueA).replace(/\|/g, '\\|');
-        const valueB = formatValue(fieldDiff.valueB).replace(/\|/g, '\\|');
+        const valueA = escapeTableText(formatValue(fieldDiff.valueA));
+        const valueB = escapeTableText(formatValue(fieldDiff.valueB));
         lines.push(`| ${fieldDiff.field} | ${valueA} | ${valueB} |`);
       }
     }

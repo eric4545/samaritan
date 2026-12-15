@@ -2,16 +2,20 @@ import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import yaml from 'js-yaml';
+import { BUILTIN_VARIABLE_NAMES } from '../lib/builtin-variables';
+import { operationLineTemplateErrors } from '../lib/line-templates';
 import {
   fetchRemoteTemplate,
   isRemoteTemplate,
   resolveGithubUrl,
 } from '../lib/template-fetcher';
+import { resolveVariableChains } from '../lib/variable-resolver';
 import type {
   Environment,
   EvidenceConfig,
   EvidenceType,
   Operation,
+  OperationGroup,
   OperationMetadata,
   RollbackStep,
   SessionConfig,
@@ -27,11 +31,77 @@ import {
   validateOperationSchemaStrict,
 } from '../validation/schema-validator';
 import { EnvironmentLoader } from './environment-loader';
+import { expandRollbackShorthand, expandStepShorthand } from './shorthand';
+import { copyStepSource, setStepSource } from './step-source';
 
 interface ImportContext {
   templateFiles: Set<string>; // Prevent circular uses: imports
   baseDirectory: string; // Directory of the main operation file
   commonVariables: Record<string, any>; // Globals available for foreach/matrix value resolution
+  groupNames: string[]; // Names declared in the top-level `groups:`
+  group?: string; // Selected group: entries for other groups are dropped
+  sourceFile: string; // File whose steps are being resolved (see step-source.ts)
+}
+
+export interface ParseOptions {
+  /**
+   * Project the operation onto one of its `groups:`: steps (and rollback
+   * steps) whose `groups:` omit it are dropped, and the group's variables
+   * join the common variables. Without it every step is kept.
+   */
+  group?: string;
+}
+
+/**
+ * Whether a raw step / rollback entry belongs to the selected group. Also
+ * rejects a `groups:` name the operation never declared, in every parse (with
+ * or without a selected group), so a typo cannot silently drop a step.
+ */
+function inSelectedGroup(
+  entry: any,
+  fieldPath: string,
+  importContext: ImportContext,
+): boolean {
+  const groups: unknown = entry?.groups;
+  if (!Array.isArray(groups)) return true;
+  const unknown = groups.filter((g) => !importContext.groupNames.includes(g));
+  if (unknown.length > 0) {
+    const declared =
+      importContext.groupNames.length > 0
+        ? `Declared groups: ${importContext.groupNames.join(', ')}`
+        : 'The operation declares no top-level `groups:`';
+    throw new OperationParseError(
+      `Unknown group(s) ${unknown.join(', ')} in ${fieldPath}.groups`,
+      [
+        {
+          field: `${fieldPath}.groups`,
+          message: `Unknown group(s): ${unknown.join(', ')}. ${declared}`,
+        },
+      ],
+    );
+  }
+  return !importContext.group || groups.includes(importContext.group);
+}
+
+/**
+ * Drop the nested rollback `sub_steps` that belong to other groups. Rollback
+ * sub-steps are normalized without going back through
+ * `resolveRollbackReferences`, so they are pruned on the raw entry here.
+ */
+function pruneRollbackSubSteps(
+  entry: any,
+  fieldPath: string,
+  importContext: ImportContext,
+): any {
+  if (!Array.isArray(entry?.sub_steps)) return entry;
+  const subSteps = entry.sub_steps
+    .filter((sub: any, i: number) =>
+      inSelectedGroup(sub, `${fieldPath}.sub_steps[${i}]`, importContext),
+    )
+    .map((sub: any, i: number) =>
+      pruneRollbackSubSteps(sub, `${fieldPath}.sub_steps[${i}]`, importContext),
+    );
+  return { ...entry, sub_steps: subSteps };
 }
 
 const FORBIDDEN_VARIABLE_KEYS = ['__proto__', 'constructor', 'prototype'];
@@ -132,6 +202,21 @@ export class OperationParseError extends Error {
     this.name = 'OperationParseError';
     this.errors = errors;
   }
+}
+
+/**
+ * An error's message plus, for an `OperationParseError`, each collected error
+ * (`field: message`) on its own indented line, so `run` and `generate` say
+ * what to fix instead of only "Operation validation failed".
+ */
+export function describeParseError(error: unknown): string {
+  const message = String((error as Error)?.message ?? error);
+  if (!(error instanceof OperationParseError) || error.errors.length === 0)
+    return message;
+  const details = error.errors
+    .map((e) => `   ${e.field}: ${e.message}`)
+    .filter((line) => !message.includes(line.trim()));
+  return details.length ? `${message}\n${details.join('\n')}` : message;
 }
 
 /**
@@ -300,7 +385,13 @@ function expandForeachItem<
 >(item: T, contextVars: Record<string, any>, label: string): T[] {
   if (!item.foreach) return [item];
 
-  const foreach = substituteVariables(item.foreach, contextVars) as StepForeach;
+  // A value may reference another variable (`PRIMARY: ${DEFAULT_REGION}`):
+  // follow the chain so the loop value is a literal and gets baked in, as the
+  // run loop (which resolves chains) would show it.
+  const foreach = substituteVariables(
+    item.foreach,
+    resolveVariableChains(contextVars),
+  ) as StepForeach;
 
   let combinations: Array<Record<string, any>> = [];
   if (foreach.matrix) {
@@ -345,12 +436,17 @@ function expandForeachItem<
       ),
     );
     const resolved = substituteVariables(injected, literalCombo) as T;
-    return {
+    const expanded = {
       ...resolved,
       id: item.id ? `${item.id}-${j}` : undefined,
       name: item.name ? `${item.name} (${varSuffix})` : varSuffix,
       foreach: undefined,
+      // Record the ORIGINAL authored name/id so a `needs` reference to it
+      // resolves to every expanded instance (Step-only structural field).
+      foreachSource: { name: item.name, id: item.id },
     };
+    copyStepSource(item, expanded);
+    return expanded;
   });
 }
 
@@ -364,7 +460,11 @@ function expandForeachItem<
 async function parseTemplateContent(
   yamlContent: string,
   sourcePath: string,
-): Promise<{ steps: any[]; defaultVars: Record<string, any> }> {
+): Promise<{
+  steps: any[];
+  defaultVars: Record<string, any>;
+  stepsPath: string[];
+}> {
   let templateData: unknown;
   try {
     templateData = yaml.load(yamlContent);
@@ -376,7 +476,7 @@ async function parseTemplateContent(
 
   // Bare array format — no defaults available
   if (Array.isArray(templateData)) {
-    return { steps: templateData, defaultVars: {} };
+    return { steps: templateData, defaultVars: {}, stepsPath: [] };
   }
 
   // Operation format — extract steps and common_variables
@@ -389,6 +489,7 @@ async function parseTemplateContent(
       return {
         steps: templateObj.steps,
         defaultVars,
+        stepsPath: ['steps'],
       };
     }
   }
@@ -411,7 +512,11 @@ async function parseTemplateContent(
 async function loadTemplateSteps(
   templatePath: string,
   baseDirectory: string,
-): Promise<{ steps: any[]; defaultVars: Record<string, any> }> {
+): Promise<{
+  steps: any[];
+  defaultVars: Record<string, any>;
+  stepsPath: string[];
+}> {
   let templateContents: string;
   let resolvedKey: string; // stable key for circular detection
 
@@ -609,6 +714,7 @@ async function expandUsesEntry<T>(
   resolveNested: (
     substitutedSteps: any[],
     importContext: ImportContext,
+    basePath: (string | number)[],
   ) => Promise<T[]>,
 ): Promise<T[]> {
   try {
@@ -639,18 +745,25 @@ async function expandUsesEntry<T>(
     // inside the file resolve relative to its own location.
     // Remote files keep the parent baseDirectory.
     const prevBaseDir = importContext.baseDirectory;
+    const prevSourceFile = importContext.sourceFile;
     if (!isRemoteTemplate(templatePath)) {
       importContext.baseDirectory = resolve(resolvedKey, '..');
     }
     try {
       // Load template steps + default variable values
-      const { steps: templateSteps, defaultVars } = await loadTemplateSteps(
-        templatePath,
-        prevBaseDir,
-      );
+      const {
+        steps: templateSteps,
+        defaultVars,
+        stepsPath,
+      } = await loadTemplateSteps(templatePath, prevBaseDir);
+      importContext.sourceFile = resolvedKey;
 
-      // Composition: template defaults are the base; with: overrides them
-      const mergedVars = { ...defaultVars, ...withVars };
+      // Composition: template defaults are the base; with: overrides them.
+      // Values may reference each other (`PORT: ${PORT_BASE}1`, a with: value
+      // set to another with: key): follow those chains here, because these
+      // names only exist inside the template and nothing later can resolve
+      // them. References to outer variables stay for generation/run time.
+      const mergedVars = resolveVariableChains({ ...defaultVars, ...withVars });
 
       // Validate — only vars absent from BOTH defaults and with: are errors.
       // Foreach loop variables are self-declared and injected at expansion time;
@@ -658,7 +771,12 @@ async function expandUsesEntry<T>(
       const templateVars = extractVariables(templateSteps);
       const foreachVars = extractForeachVars(templateSteps);
       const missingVars = [...templateVars].filter(
-        (v) => !(v in mergedVars) && !foreachVars.has(v),
+        (v) =>
+          !(v in mergedVars) &&
+          !foreachVars.has(v) &&
+          // Built-in run-time variables (CURRENT_DATE, ELAPSED_TIME, …) are
+          // resolved late (run/generation time), not required in with:.
+          !(BUILTIN_VARIABLE_NAMES as readonly string[]).includes(v),
       );
 
       if (missingVars.length > 0) {
@@ -680,9 +798,10 @@ async function expandUsesEntry<T>(
       // pipeline — circular-detection guard above prevents infinite loops.
       // importContext.baseDirectory is now the file's own directory so any
       // relative paths inside it resolve correctly.
-      return await resolveNested(substitutedSteps, importContext);
+      return await resolveNested(substitutedSteps, importContext, stepsPath);
     } finally {
       importContext.baseDirectory = prevBaseDir;
+      importContext.sourceFile = prevSourceFile;
       importContext.templateFiles.delete(resolvedKey);
     }
   } catch (error) {
@@ -699,16 +818,33 @@ async function expandUsesEntry<T>(
 }
 
 /**
+ * Mark the steps one `uses:` expansion produced with a fresh scope id, in
+ * front of the ids of any inner expansions (recursion expands inner blocks
+ * first), so a `needs` inside the fragment resolves there first.
+ */
+function stampUsesScope(steps: Array<Step | RollbackStep>): void {
+  const id = randomUUID();
+  for (const step of steps) step.usesScope = [id, ...(step.usesScope ?? [])];
+}
+
+/**
  * Resolve step references (use: step-name) to actual step definitions
  */
 async function resolveStepReferences(
   steps: any[],
   importContext: ImportContext,
+  basePath: (string | number)[] = ['steps'],
 ): Promise<Step[]> {
   const resolvedSteps: Step[] = [];
 
   for (let i = 0; i < steps.length; i++) {
-    const stepData = steps[i];
+    // A bare command, a step without `type:` or a one-name `when:` becomes
+    // its long form here, before anything else reads it.
+    const stepData = expandStepShorthand(steps[i]);
+
+    // A step for another group is dropped before anything is expanded, so a
+    // `uses:` file meant for that group is never loaded.
+    if (!inSelectedGroup(stepData, `steps[${i}]`, importContext)) continue;
 
     if (stepData.use !== undefined) {
       throw new OperationParseError(
@@ -740,7 +876,8 @@ async function resolveStepReferences(
         stepData,
         `steps[${i}]`,
         importContext,
-        (substitutedSteps, ctx) => resolveStepReferences(substitutedSteps, ctx),
+        (substitutedSteps, ctx, path) =>
+          resolveStepReferences(substitutedSteps, ctx, path),
       );
 
       // Tag every expanded step with one group id for this `uses:` block so
@@ -751,6 +888,7 @@ async function resolveStepReferences(
         id: randomUUID(),
         name: typeof stepData.name === 'string' ? stepData.name : undefined,
       };
+      stampUsesScope(expandedSteps);
       for (const templateStep of expandedSteps) {
         if (!templateStep.phase) {
           templateStep.phase = 'flight';
@@ -761,7 +899,14 @@ async function resolveStepReferences(
     } else {
       // This is a regular step definition
       try {
-        const step = await parseStep(stepData, i, importContext);
+        const step = await parseStep(stepData, i, importContext, [
+          ...basePath,
+          i,
+        ]);
+        setStepSource(step, {
+          file: importContext.sourceFile,
+          path: [...basePath, i],
+        });
 
         // Set default phase if not specified
         if (!step.phase) {
@@ -816,7 +961,8 @@ function extractExpect(stepData: any): any {
 // they reached the renderers. The schema (#/definitions/rollbackStep,
 // additionalProperties:false) remains the gate on what is authorable, so the
 // spread cannot smuggle in junk. `verify` is folded into `expect` and dropped.
-function normalizeRollbackStep(r: any): RollbackStep {
+function normalizeRollbackStep(entry: any): RollbackStep {
+  const r = expandRollbackShorthand(entry);
   const { verify: _verify, ...rest } = r ?? {};
   return {
     ...rest,
@@ -832,6 +978,20 @@ function normalizeRollbackStep(r: any): RollbackStep {
       ? r.sub_steps.map(normalizeRollbackStep)
       : undefined,
   };
+}
+
+/** Stamp a normalized rollback step and its sub-steps with their YAML paths. */
+function stampRollbackSources(
+  step: RollbackStep,
+  source: { file: string; path: (string | number)[] },
+): void {
+  setStepSource(step, source);
+  step.sub_steps?.forEach((sub, k) => {
+    stampRollbackSources(sub, {
+      file: source.file,
+      path: [...source.path, 'sub_steps', k],
+    });
+  });
 }
 
 // Expand `foreach`/`matrix` on a list of already-normalized rollback steps,
@@ -851,6 +1011,7 @@ function expandRollbackForeach(
           sub_steps: expandRollbackForeach(step.sub_steps, contextVars),
         }
       : step;
+    copyStepSource(step, withExpandedSubs);
     expanded.push(
       ...expandForeachItem(
         withExpandedSubs,
@@ -881,10 +1042,20 @@ async function resolveRollbackReferences(
   rollbackData: any[],
   importContext: ImportContext,
   contextVars: Record<string, any>,
+  basePath: (string | number)[] = ['rollback', 'steps'],
+  /** The YAML held one rollback object, not a list: no index in its path. */
+  single = false,
 ): Promise<RollbackStep[]> {
   const resolved: RollbackStep[] = [];
   for (let i = 0; i < rollbackData.length; i++) {
-    const entry = rollbackData[i];
+    // A bare command string is `{ command }`; `when: <env>` a one-name list.
+    const raw = expandRollbackShorthand(rollbackData[i]);
+    if (!inSelectedGroup(raw, `rollback.steps[${i}]`, importContext)) continue;
+    const entry = pruneRollbackSubSteps(
+      raw,
+      `rollback.steps[${i}]`,
+      importContext,
+    );
     if (entry?.use !== undefined || entry?.template !== undefined) {
       const bad = entry.use !== undefined ? 'use' : 'template';
       throw new OperationParseError(
@@ -906,14 +1077,18 @@ async function resolveRollbackReferences(
         entry,
         `rollback.steps[${i}]`,
         importContext,
-        (substitutedSteps, ctx) =>
-          resolveRollbackReferences(substitutedSteps, ctx, contextVars),
+        (substitutedSteps, ctx, path) =>
+          resolveRollbackReferences(substitutedSteps, ctx, contextVars, path),
       );
+      stampUsesScope(imported);
       resolved.push(...imported);
     } else {
-      resolved.push(
-        ...expandRollbackForeach([normalizeRollbackStep(entry)], contextVars),
-      );
+      const normalized = normalizeRollbackStep(entry);
+      stampRollbackSources(normalized, {
+        file: importContext.sourceFile,
+        path: single ? basePath : [...basePath, i],
+      });
+      resolved.push(...expandRollbackForeach([normalized], contextVars));
     }
   }
   return resolved;
@@ -942,6 +1117,7 @@ async function parseStep(
   stepData: any,
   _stepIndex: number,
   importContext?: ImportContext,
+  path: (string | number)[] = [],
 ): Promise<Step> {
   assertNoDeprecatedEvidenceFields(stepData, stepData?.name);
   if (Array.isArray(stepData?.rollback)) {
@@ -957,12 +1133,16 @@ async function parseStep(
   if (stepData.sub_steps && Array.isArray(stepData.sub_steps)) {
     // If we have an import context, use resolveStepReferences to handle use:/template: directives
     if (importContext) {
-      subSteps = await resolveStepReferences(stepData.sub_steps, importContext);
+      subSteps = await resolveStepReferences(
+        stepData.sub_steps,
+        importContext,
+        [...path, 'sub_steps'],
+      );
     } else {
       // Fallback for cases without import context (shouldn't happen in normal flow)
       subSteps = await Promise.all(
         stepData.sub_steps.map((subStep: any, index: number) =>
-          parseStep(subStep, index),
+          parseStep(expandStepShorthand(subStep), index),
         ),
       );
     }
@@ -999,6 +1179,8 @@ async function parseStep(
           rollbackArray,
           importContext,
           contextVars,
+          [...path, 'rollback'],
+          !Array.isArray(stepData.rollback),
         )
       : expandRollbackForeach(
           rollbackArray.map(normalizeRollbackStep),
@@ -1013,6 +1195,7 @@ async function parseStep(
     phase: stepData.phase as StepPhase,
     description: stepData.description,
     if: stepData.if,
+    ask_if: stepData.ask_if,
     command: stepData.command,
     script: stepData.script,
     instruction: stepData.instruction,
@@ -1025,6 +1208,7 @@ async function parseStep(
     evidence: parseEvidence(stepData),
     session: stepData.session,
     expect: extractExpect(stepData),
+    confirm: stepData.confirm,
     capture: stepData.capture,
     continue_on_error: Boolean(stepData.continue_on_error),
     retry: stepData.retry,
@@ -1042,6 +1226,7 @@ async function parseStep(
     timeline: stepData.timeline,
     options: options,
     when: stepData.when,
+    groups: stepData.groups,
     variants: stepData.variants,
   };
 }
@@ -1117,7 +1302,10 @@ function loadSharedEnvironments(absolutePath: string, refPath: string): any[] {
   return parsed.environments;
 }
 
-export async function parseOperation(filePath: string): Promise<Operation> {
+export async function parseOperation(
+  filePath: string,
+  options: ParseOptions = {},
+): Promise<Operation> {
   let fileContents: string;
 
   try {
@@ -1148,7 +1336,7 @@ export async function parseOperation(filePath: string): Promise<Operation> {
     validateOperationSchemaStrict(rawOperation);
   } catch (error) {
     if (error instanceof SchemaValidationError) {
-      throw new OperationParseError('Schema validation failed', error.errors);
+      throw new OperationParseError(error.message, error.errors);
     }
     throw new OperationParseError('Validation failed', [
       { field: 'schema', message: (error as Error).message },
@@ -1167,12 +1355,51 @@ export async function parseOperation(filePath: string): Promise<Operation> {
     envFileVariables = parseEnvFile(envFilePath);
   }
 
+  // Groups: a second axis next to environments. Selecting one (`--group`)
+  // projects the operation onto it at parse time, so generators, validate and
+  // the run loop all see an ordinary operation and need no group awareness.
+  const groups: OperationGroup[] = Array.isArray(rawOperation.groups)
+    ? rawOperation.groups.map((g: any) => ({
+        name: g.name,
+        description: g.description,
+        variables: g.variables,
+      }))
+    : [];
+  const groupNames = groups.map((g) => g.name);
+  const duplicateGroups = groupNames.filter(
+    (name, i) => groupNames.indexOf(name) !== i,
+  );
+  if (duplicateGroups.length > 0) {
+    throw new OperationParseError(
+      `Duplicate group name(s): ${[...new Set(duplicateGroups)].join(', ')}`,
+      [{ field: 'groups', message: 'Group names must be unique' }],
+    );
+  }
+  const selectedGroup = options.group
+    ? groups.find((g) => g.name === options.group)
+    : undefined;
+  if (options.group && !selectedGroup) {
+    const available =
+      groupNames.length > 0
+        ? `Available: ${groupNames.join(', ')}`
+        : 'This operation declares no `groups:`';
+    throw new OperationParseError(
+      `Group '${options.group}' not found in operation. ${available}`,
+      [{ field: 'groups', message: `Unknown group '${options.group}'` }],
+    );
+  }
+  for (const g of groups) {
+    assertSafeVariableKeys(g.variables ?? {}, `groups[${g.name}].variables`);
+  }
+
   // Parse common variables (shared across all environments)
-  // Priority: common_variables > top-level variables: > env_file
+  // Priority: selected group's variables > common_variables > top-level
+  // variables: > env_file. An environment's own variables still win over all.
   const commonVariables = {
     ...envFileVariables,
     ...(rawOperation.variables || {}),
     ...(rawOperation.common_variables || {}),
+    ...(selectedGroup?.variables || {}),
   };
 
   // Parse environments (supports both inline and manifest inheritance)
@@ -1341,6 +1568,9 @@ export async function parseOperation(filePath: string): Promise<Operation> {
     templateFiles: new Set(),
     baseDirectory,
     commonVariables,
+    groupNames,
+    group: selectedGroup?.name,
+    sourceFile: resolve(filePath),
   };
 
   const steps: Step[] = [];
@@ -1413,6 +1643,16 @@ export async function parseOperation(filePath: string): Promise<Operation> {
     // In a full implementation, you'd resolve and merge the marketplace operation
   }
 
+  // `expect.lines_match` templates: an unknown placeholder or stray `<` is an
+  // error here, on the parse every command shares (after `uses:`, foreach and
+  // rollback expansion, so imported steps are checked too).
+  errors.push(
+    ...operationLineTemplateErrors({
+      steps,
+      rollback: { steps: operationRollbackSteps },
+    }),
+  );
+
   // Throw all collected errors if any
   if (errors.length > 0) {
     throw new OperationParseError('Operation validation failed', errors);
@@ -1449,7 +1689,11 @@ export async function parseOperation(filePath: string): Promise<Operation> {
   // Construct full operation
   const operation: Operation = {
     id: rawOperation.id || randomUUID(),
-    name: rawOperation.name,
+    // A projected operation is titled with its group, so every manual format,
+    // the run banner and the report say which group they are for.
+    name: selectedGroup
+      ? `${rawOperation.name} (${selectedGroup.name})`
+      : rawOperation.name,
     version: rawOperation.version,
     description: rawOperation.description || '',
     author: rawOperation.author,
@@ -1460,6 +1704,8 @@ export async function parseOperation(filePath: string): Promise<Operation> {
     sessions: normalizeSessions(rawOperation.sessions, commonVariables),
     run: rawOperation.run,
     environments,
+    groups: groups.length > 0 ? groups : undefined,
+    group: selectedGroup?.name,
     variables,
     common_variables: commonVariables,
     env_file: rawOperation.env_file,
@@ -1482,6 +1728,27 @@ export async function parseOperation(filePath: string): Promise<Operation> {
     reporting: rawOperation.reporting,
   };
 
+  return operation;
+}
+
+/**
+ * Parse an operation for a command that acts on ONE runbook (generate, run,
+ * diff). An operation that declares `groups:` is several runbooks in one
+ * file, so a group must be chosen: the unfiltered superset is not a runbook
+ * anyone should follow.
+ */
+export async function parseOperationForGroup(
+  filePath: string,
+  group?: string,
+): Promise<Operation> {
+  const operation = await parseOperation(filePath, { group });
+  if (!group && operation.groups && operation.groups.length > 0) {
+    throw new OperationParseError(
+      `This operation defines groups (${operation.groups
+        .map((g) => g.name)
+        .join(', ')}). Choose one with --group <name>.`,
+    );
+  }
   return operation;
 }
 

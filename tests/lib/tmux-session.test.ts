@@ -1,12 +1,33 @@
 import assert from 'node:assert';
-import { existsSync, unlinkSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import {
+  existsSync,
+  mkdtempSync,
+  rmSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { homedir, tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
 import { describe, it } from 'node:test';
 import {
+  attachHintLines,
+  BOOTSTRAP_PROMPT_PATTERN,
+  bootstrapSessions,
   buildPasteBufferArgs,
+  capturePaneCursorLine,
+  capturePaneScreen,
   isLocalSession,
   listTmuxPanes,
+  normalizePasteText,
+  PANE_FIELD_SEP,
+  paneDisplayName,
+  paneNameOf,
+  paneOwnerFile,
+  parsePaneList,
+  readPaneOwner,
+  readPaneState,
   sanitizeSessionName,
   TmuxPaneCapture,
   TmuxSession,
@@ -20,7 +41,14 @@ describe('TmuxSession (issue #6)', () => {
     assert.ok(path.includes('abc123'), 'path includes session id');
     assert.ok(path.includes('execution'), 'path includes session name');
     assert.ok(path.endsWith('.pipe'), 'path ends with .pipe');
-    assert.ok(path.startsWith(tmpdir()), 'path is in tmpdir');
+    assert.ok(
+      path.startsWith(join(homedir(), '.samaritan', 'pipes')),
+      'path is in the private per-user pipes dir',
+    );
+    assert.ok(!path.startsWith(tmpdir()), 'never the shared temp dir');
+    if (process.platform !== 'win32') {
+      assert.strictEqual(statSync(dirname(path)).mode & 0o777, 0o700);
+    }
   });
 
   it('currentOffset returns 0 when pipe file does not exist', () => {
@@ -134,6 +162,29 @@ describe('TmuxSession (issue #6)', () => {
       'samaritan-send',
       '--',
     ]);
+  });
+
+  it('normalizePasteText turns CRLF into LF so a \\ continuation survives tmux LF→CR', () => {
+    // Regression: `\\\r\n` reached the pane as `\\\r\r` — a blank line after
+    // each continuation, and the block split into separate commands.
+    const crlf = 'echo a \\\r\n  --arg src x \\\r\n  b';
+    assert.strictEqual(
+      normalizePasteText(crlf),
+      'echo a \\\n  --arg src x \\\n  b',
+    );
+    assert.strictEqual(normalizePasteText('a\rb'), 'a\nb');
+  });
+
+  it('normalizePasteText strips trailing newlines so the paste never ends in Enter', () => {
+    // YAML `|` blocks always end in \n; without bracketed paste that is Enter.
+    assert.strictEqual(normalizePasteText('touch x\n'), 'touch x');
+    assert.strictEqual(normalizePasteText('a \\\n  b\r\n\n'), 'a \\\n  b');
+    assert.strictEqual(normalizePasteText('echo hi'), 'echo hi');
+  });
+
+  it('buildPasteBufferArgs stores the normalized command', () => {
+    const { setArgs } = buildPasteBufferArgs('%1', 'echo a \\\r\n  b\n');
+    assert.strictEqual(setArgs[setArgs.length - 1], 'echo a \\\n  b');
   });
 
   it('getPaneMap returns registered panes as a ReadonlyMap', () => {
@@ -252,10 +303,7 @@ describe('TmuxPaneCapture (capture-backend)', () => {
   it('currentOffset returns file size when pipe file exists', () => {
     const capture = new TmuxPaneCapture('test-cap-offset-2', 'mysession:0.0');
     // Seed the pipe file manually (simulating what pipe-pane would do)
-    const pipeFile = join(
-      tmpdir(),
-      'samaritan-test-cap-offset-2-attached.pipe',
-    );
+    const pipeFile = capture.getPipeFilePath();
     writeFileSync(pipeFile, 'hello world\n', 'utf-8');
     try {
       const offset = capture.currentOffset('default');
@@ -267,7 +315,7 @@ describe('TmuxPaneCapture (capture-backend)', () => {
 
   it('readOutput returns content from offset', () => {
     const capture = new TmuxPaneCapture('test-cap-ro-1', 'mysession:0.0');
-    const pipeFile = join(tmpdir(), 'samaritan-test-cap-ro-1-attached.pipe');
+    const pipeFile = capture.getPipeFilePath();
     writeFileSync(pipeFile, 'prefix_output_suffix\n', 'utf-8');
     try {
       const output = capture.readOutput('default', 7);
@@ -285,7 +333,7 @@ describe('TmuxPaneCapture (capture-backend)', () => {
 
   it('teardown unlinks the pipe file and does not throw', () => {
     const capture = new TmuxPaneCapture('test-cap-td-1', 'mysession:0.0');
-    const pipeFile = join(tmpdir(), 'samaritan-test-cap-td-1-attached.pipe');
+    const pipeFile = capture.getPipeFilePath();
     writeFileSync(pipeFile, 'captured output\n', 'utf-8');
     assert.ok(existsSync(pipeFile), 'pipe file should exist before teardown');
     // teardown calls tmux pipe-pane (may fail in CI — that is OK) and unlinks
@@ -388,7 +436,550 @@ describe('listTmuxPanes', () => {
       assert.strictEqual(typeof pane.id, 'string');
       assert.strictEqual(typeof pane.target, 'string');
       assert.ok(pane.target.includes(':'), 'target is session:window.pane');
+      assert.ok(pane.name.includes(':'), 'name is session:window.pane');
       assert.strictEqual(typeof pane.isSelf, 'boolean');
     }
+  });
+});
+
+describe('listTmuxPanes — real tmux', () => {
+  const hasTmux =
+    process.platform !== 'win32' &&
+    spawnSync('tmux', ['-V'], { encoding: 'utf8' }).status === 0;
+
+  it(
+    'lists a named window by name (tmux renders TAB as _, so no TAB split)',
+    { skip: !hasTmux },
+    () => {
+      const session = `sam-list-${process.pid}-${Date.now()}`;
+      spawnSync('tmux', ['new-session', '-d', '-s', session, '-n', 'deploy']);
+      try {
+        const mine = listTmuxPanes().filter((p) =>
+          p.target.startsWith(`${session}:`),
+        );
+        assert.strictEqual(mine.length, 1);
+        assert.strictEqual(mine[0].target, `${session}:0.0`);
+        assert.strictEqual(mine[0].name, `${session}:deploy.0`);
+        assert.match(mine[0].id, /^%\d+$/);
+      } finally {
+        spawnSync('tmux', ['kill-session', '-t', session], { stdio: 'ignore' });
+      }
+    },
+  );
+});
+
+describe('paneDisplayName — the picker name', () => {
+  const parts = {
+    session: 'work',
+    windowIndex: '1',
+    windowName: 'deploy',
+    autoRename: '0',
+    paneIndex: '2',
+  };
+
+  it('uses the window name when the window was named on purpose', () => {
+    assert.strictEqual(paneDisplayName(parts), 'work:deploy.2');
+  });
+
+  it('uses the index while tmux auto-renames the window (name follows the program)', () => {
+    assert.strictEqual(
+      paneDisplayName({ ...parts, autoRename: '1' }),
+      'work:1.2',
+    );
+  });
+
+  it('uses the index when the name would not resolve back (empty, : or .)', () => {
+    for (const windowName of ['', '  ', 'db:primary', 'v1.2'])
+      assert.strictEqual(paneDisplayName({ ...parts, windowName }), 'work:1.2');
+  });
+});
+
+describe('parsePaneList', () => {
+  it('parses id, program, name parts and a title that may hold the separator', () => {
+    const row = (fields: string[]): string => fields.join(PANE_FIELD_SEP);
+    const out =
+      `${row(['%3', 'bash', 'work', '1', 'deploy', '0', '0', 'web-server', 'logs'])}\n` +
+      `${row(['%4', 'node', 'work', '2', 'node', '1', '1', ''])}\n`;
+    assert.deepStrictEqual(parsePaneList(out, '%4'), [
+      {
+        id: '%3',
+        target: 'work:1.0',
+        name: 'work:deploy.0',
+        currentCommand: 'bash',
+        title: `web-server${PANE_FIELD_SEP}logs`,
+        isSelf: false,
+      },
+      {
+        id: '%4',
+        target: 'work:2.1',
+        name: 'work:2.1',
+        currentCommand: 'node',
+        title: '',
+        isSelf: true,
+      },
+    ]);
+  });
+
+  it('drops malformed rows (a partial line racing a server teardown)', () => {
+    assert.deepStrictEqual(
+      parsePaneList(
+        `%3${PANE_FIELD_SEP}bash${PANE_FIELD_SEP}work\n\n`,
+        undefined,
+      ),
+      [],
+    );
+  });
+});
+
+describe('capturePaneCursorLine', () => {
+  const hasTmux =
+    process.platform !== 'win32' &&
+    spawnSync('tmux', ['-V'], { encoding: 'utf8' }).status === 0;
+
+  it('returns undefined for a pane that does not exist', () => {
+    assert.strictEqual(
+      capturePaneCursorLine('samaritan-no-such-session-xyz:0.0'),
+      undefined,
+    );
+  });
+
+  it(
+    'returns the shell prompt line of a live pane',
+    { skip: !hasTmux },
+    async () => {
+      const session = `sam-cursor-${process.pid}-${Date.now()}`;
+      spawnSync('tmux', [
+        'new-session',
+        '-d',
+        '-s',
+        session,
+        'env PS1="CURSOR_PROMPT\\$ " bash --norc --noprofile',
+      ]);
+      try {
+        let line: string | undefined;
+        for (let i = 0; i < 30; i++) {
+          line = capturePaneCursorLine(`${session}:0.0`);
+          if (line?.includes('CURSOR_PROMPT')) break;
+          await new Promise((r) => setTimeout(r, 100));
+        }
+        assert.strictEqual(line?.trimEnd(), 'CURSOR_PROMPT$');
+      } finally {
+        spawnSync('tmux', ['kill-session', '-t', session], { stdio: 'ignore' });
+      }
+    },
+  );
+});
+
+describe('TmuxPaneCapture — one pipe-pane per pane (ownership)', () => {
+  const hasTmux =
+    process.platform !== 'win32' &&
+    spawnSync('tmux', ['-V'], { encoding: 'utf8' }).status === 0;
+
+  const pipeOn = (target: string): string =>
+    spawnSync('tmux', ['display-message', '-p', '-t', target, '#{pane_pipe}'], {
+      encoding: 'utf8',
+    }).stdout.trim();
+
+  it(
+    'a missing pane never resolves to another session’s pane',
+    { skip: !hasTmux },
+    () => {
+      // While ANY tmux server runs, `display-message -t <unknown>` exits 0
+      // with empty fields, and an empty `-t` means tmux's current pane. A
+      // missing target therefore used to resolve to whatever session another
+      // process had open: describeTarget named it and ensureCapture
+      // re-attached our pipe to it (seen as a flaky CI failure while other
+      // test files held tmux sessions).
+      const stray = `sam-stray-${process.pid}-${Date.now()}`;
+      spawnSync('tmux', ['new-session', '-d', '-s', stray]);
+      const missing = `samaritan-no-such-${process.pid}:0.0`;
+      try {
+        assert.strictEqual(paneNameOf(missing), undefined);
+        const cap = new TmuxPaneCapture(`own-stray-${process.pid}`, missing);
+        assert.strictEqual(cap.resolvePaneId(), undefined);
+        assert.strictEqual(
+          cap.describeTarget('default'),
+          `tmux pane ${missing}`,
+        );
+        assert.deepStrictEqual(cap.ensureCapture('default'), {
+          status: 'unavailable',
+        });
+        assert.strictEqual(pipeOn(`${stray}:0.0`), '0', 'stray pane untouched');
+      } finally {
+        spawnSync('tmux', ['kill-session', '-t', stray], { stdio: 'ignore' });
+      }
+    },
+  );
+
+  it('ensureCapture reports unavailable when the pane does not exist', () => {
+    const cap = new TmuxPaneCapture('own-missing', 'samaritan-no-such-xyz:0.0');
+    assert.deepStrictEqual(cap.ensureCapture('default'), {
+      status: 'unavailable',
+    });
+  });
+
+  it(
+    'detects a takeover, re-attaches, and never closes another run’s pipe',
+    { skip: !hasTmux },
+    () => {
+      const session = `sam-own-${process.pid}-${Date.now()}`;
+      const target = `${session}:0.0`;
+      spawnSync('tmux', ['new-session', '-d', '-s', session]);
+      // Markers are keyed by tmux server socket + pane id (pane ids restart
+      // at %0 on every server, so the id alone collides across servers).
+      const paneId = spawnSync(
+        'tmux',
+        ['display-message', '-p', '-t', target, '#{socket_path}#{pane_id}'],
+        { encoding: 'utf8' },
+      ).stdout.trim();
+      const a = new TmuxPaneCapture(`own-a-${process.pid}`, target);
+      const b = new TmuxPaneCapture(`own-b-${process.pid}`, target);
+      try {
+        assert.deepStrictEqual(
+          a.attach(),
+          {},
+          'first attach: no previous owner',
+        );
+        assert.deepStrictEqual(a.ensureCapture('default'), { status: 'ok' });
+
+        const { previousOwner } = b.attach();
+        assert.strictEqual(previousOwner?.captureId, `own-a-${process.pid}`);
+        assert.strictEqual(
+          readPaneOwner(paneId)?.captureId,
+          `own-b-${process.pid}`,
+        );
+
+        const check = a.ensureCapture('default');
+        assert.strictEqual(check.status, 'reattached');
+        assert.strictEqual(
+          check.status === 'reattached' ? check.takenBy?.captureId : undefined,
+          `own-b-${process.pid}`,
+        );
+        assert.strictEqual(
+          readPaneOwner(paneId)?.captureId,
+          `own-a-${process.pid}`,
+        );
+
+        // B no longer owns the pane: its teardown must leave A's pipe running.
+        b.teardown();
+        assert.strictEqual(pipeOn(target), '1');
+        assert.ok(existsSync(paneOwnerFile(paneId)));
+
+        // A pipe closed behind our back (pipe-pane with no command) is repaired.
+        spawnSync('tmux', ['pipe-pane', '-t', target]);
+        assert.deepStrictEqual(a.ensureCapture('default'), {
+          status: 'reattached',
+        });
+        assert.strictEqual(pipeOn(target), '1');
+
+        a.teardown();
+        assert.strictEqual(pipeOn(target), '0', 'owner closes its own pipe');
+        assert.ok(!existsSync(paneOwnerFile(paneId)), 'owner marker removed');
+      } finally {
+        spawnSync('tmux', ['kill-session', '-t', session], { stdio: 'ignore' });
+      }
+    },
+  );
+
+  it('keeps owner markers in a private per-user dir, never the shared temp dir', () => {
+    const file = paneOwnerFile('/tmp/tmux-0/default#%0');
+    assert.ok(file.startsWith(join(homedir(), '.samaritan', 'panes')), file);
+    assert.ok(!file.startsWith(tmpdir()), file);
+    if (process.platform !== 'win32') {
+      assert.strictEqual(statSync(dirname(file)).mode & 0o777, 0o700);
+    }
+  });
+});
+
+describe('readPaneState', () => {
+  const hasTmux =
+    process.platform !== 'win32' &&
+    spawnSync('tmux', ['-V'], { encoding: 'utf8' }).status === 0;
+
+  it('returns undefined for a pane that does not exist', () => {
+    assert.strictEqual(
+      readPaneState('samaritan-no-such-session-xyz:0.0'),
+      undefined,
+    );
+  });
+
+  it(
+    'reads id, flags, foreground program and the cursor row of a live pane',
+    { skip: !hasTmux },
+    async () => {
+      const session = `sam-state-${process.pid}-${Date.now()}`;
+      spawnSync('tmux', [
+        'new-session',
+        '-d',
+        '-s',
+        session,
+        'env PS1="STATE_PROMPT\\$ " bash --norc --noprofile',
+      ]);
+      try {
+        let st = readPaneState(`${session}:0.0`);
+        // readPaneState makes two tmux calls: the foreground program first,
+        // the cursor row second. While the pane is still exec'ing its way to
+        // bash, one read can pair an early program name with the prompt
+        // that appeared a moment later, so wait for both to settle.
+        for (
+          let i = 0;
+          i < 30 &&
+          !(
+            st?.cursorLine.includes('STATE_PROMPT') &&
+            st.currentCommand === 'bash'
+          );
+          i++
+        ) {
+          await new Promise((r) => setTimeout(r, 100));
+          st = readPaneState(`${session}:0.0`);
+        }
+        assert.ok(st, 'state read');
+        assert.match(st.paneId, /^%\d+$/);
+        assert.strictEqual(st.cursorLine.trimEnd(), 'STATE_PROMPT$');
+        assert.strictEqual(st.currentCommand, 'bash');
+        assert.deepStrictEqual(
+          [st.dead, st.inMode, st.synchronized, st.inputOff],
+          [false, false, false, false],
+        );
+        spawnSync('tmux', ['copy-mode', '-t', `${session}:0.0`]);
+        spawnSync('tmux', [
+          'set-window-option',
+          '-t',
+          `${session}:0`,
+          'synchronize-panes',
+          'on',
+        ]);
+        const after = readPaneState(`${session}:0.0`);
+        assert.strictEqual(after?.inMode, true);
+        assert.strictEqual(after?.synchronized, true);
+      } finally {
+        spawnSync('tmux', ['kill-session', '-t', session], { stdio: 'ignore' });
+      }
+    },
+  );
+});
+
+describe('TmuxPaneCapture — pinned to the pane id, not its position', () => {
+  const hasTmux =
+    process.platform !== 'win32' &&
+    spawnSync('tmux', ['-V'], { encoding: 'utf8' }).status === 0;
+
+  it(
+    'keeps pasting into the attached pane after an earlier pane closes',
+    { skip: !hasTmux },
+    async () => {
+      // A failure seen in a real-tmux repro: attached as `<s>:0.1`, then pane
+      // 0 closed, the window renumbered, and [p] pasted into the pane that
+      // became `<s>:0.1` — samaritan's own.
+      const session = `sam-pin-${process.pid}-${Date.now()}`;
+      spawnSync('tmux', ['new-session', '-d', '-s', session]);
+      spawnSync('tmux', ['split-window', '-t', `${session}:0`]);
+      spawnSync('tmux', ['split-window', '-t', `${session}:0`]);
+      spawnSync('tmux', ['rename-window', '-t', `${session}:0`, 'deploy']);
+      const id = (t: string): string =>
+        spawnSync('tmux', ['display-message', '-p', '-t', t, '#{pane_id}'], {
+          encoding: 'utf8',
+        }).stdout.trim();
+      const attachedId = id(`${session}:0.1`);
+      const cap = new TmuxPaneCapture(`pin-${process.pid}`, `${session}:0.1`);
+      try {
+        cap.attach();
+        assert.strictEqual(
+          cap.describeTarget('default'),
+          `tmux pane ${session}:deploy.1`,
+        );
+        spawnSync('tmux', ['kill-pane', '-t', `${session}:0.0`]);
+        assert.strictEqual(id(`${session}:0.0`), attachedId, 'renumbered');
+        cap.pasteCommand('default', 'echo PIN_MARK');
+        let text = '';
+        for (let k = 0; k < 20 && !text.includes('PIN_MARK'); k++) {
+          await new Promise((r) => setTimeout(r, 100));
+          text = capturePaneScreen(attachedId) ?? '';
+        }
+        assert.ok(
+          text.includes('PIN_MARK'),
+          'paste landed in the attached pane',
+        );
+        assert.ok(
+          !(capturePaneScreen(`${session}:0.1`) ?? '').includes('PIN_MARK'),
+          'the pane now at 0.1 got nothing',
+        );
+        assert.strictEqual(
+          cap.describeTarget('default'),
+          `tmux pane ${session}:deploy.0`,
+        );
+        assert.strictEqual(paneNameOf(attachedId), `${session}:deploy.0`);
+      } finally {
+        cap.teardown();
+        spawnSync('tmux', ['kill-session', '-t', session], { stdio: 'ignore' });
+      }
+    },
+  );
+});
+
+describe('attachHintLines — how to look at spawned sessions', () => {
+  it('outside tmux: plain attach', () => {
+    assert.deepStrictEqual(attachHintLines('samaritan-abc', false), [
+      'Attach with: tmux attach -t samaritan-abc',
+    ]);
+  });
+
+  it('inside tmux: never a bare `tmux attach` (it refuses to nest)', () => {
+    const lines = attachHintLines('samaritan-abc', true);
+    assert.ok(
+      lines.every((l) => !/: tmux attach /.test(l)),
+      lines.join('\n'),
+    );
+    assert.ok(
+      lines.some((l) =>
+        l.includes('split-window -h "TMUX= tmux attach -t samaritan-abc"'),
+      ),
+    );
+    assert.ok(lines.some((l) => l.includes('switch-client -t samaritan-abc')));
+  });
+});
+
+describe('BOOTSTRAP_PROMPT_PATTERN', () => {
+  it('matches the usual prompt endings, not only `$`', () => {
+    const re = new RegExp(BOOTSTRAP_PROMPT_PATTERN, 'm');
+    for (const prompt of [
+      'alice@web-server:~$ ',
+      'root@web-server:/# ',
+      'web-server% ',
+      '~/work ❯ ',
+      'PS1> ',
+    ])
+      assert.ok(re.test(prompt), prompt);
+    assert.ok(!re.test('Connecting to web-server...'));
+  });
+});
+
+describe('bootstrapSessions — real tmux', () => {
+  const hasTmux =
+    process.platform !== 'win32' &&
+    spawnSync('tmux', ['-V'], { encoding: 'utf8' }).status === 0;
+
+  // A private tmux server (own socket dir) so `base-index` can be set
+  // without touching the server other tests, or the developer, use.
+  it(
+    'finds its panes with base-index/pane-base-index 1 and a dotted session name',
+    { skip: !hasTmux, timeout: 60_000 },
+    async () => {
+      const socketDir = mkdtempSync(join(tmpdir(), 'sam-tmux-'));
+      const saved = { dir: process.env.TMUX_TMPDIR, tmux: process.env.TMUX };
+      process.env.TMUX_TMPDIR = socketDir;
+      delete process.env.TMUX;
+      const id = `boot-${process.pid}-${Date.now()}`;
+      let session: TmuxSession | undefined;
+      try {
+        spawnSync('tmux', ['new-session', '-d', '-s', 'keepalive']);
+        spawnSync('tmux', ['set', '-g', 'base-index', '1']);
+        spawnSync('tmux', ['set', '-gw', 'pane-base-index', '1']);
+
+        session = await bootstrapSessions(id, { web: {}, 'db.primary': {} });
+
+        // Registered under the name a step's `session:` holds, by pane id.
+        assert.ok(session.hasTarget('web'));
+        assert.ok(session.hasTarget('db.primary'), 'dotted name is found');
+        const panes = [...session.getPaneMap().values()];
+        assert.ok(
+          panes.every((pane) => /^%\d+$/.test(pane)),
+          panes.join(','),
+        );
+        // Both panes exist, are piped, and sit in windows named after them.
+        const listed = spawnSync(
+          'tmux',
+          [
+            'list-panes',
+            '-s',
+            '-t',
+            `samaritan-${id}`,
+            '-F',
+            '#{pane_id} #{pane_pipe} #{window_name}',
+          ],
+          { encoding: 'utf8' },
+        ).stdout.trim();
+        assert.deepStrictEqual(
+          listed.split('\n').sort(),
+          [`${panes[0]} 1 web`, `${panes[1]} 1 db_primary`].sort(),
+        );
+        assert.match(session.describeTarget('db.primary'), /:db_primary\.1$/);
+
+        // [p] reaches the second session's pane (it went nowhere before).
+        session.pasteCommand('db.primary', 'echo migrate-web-server');
+        let screen = '';
+        for (let n = 0; n < 20 && !screen.includes('migrate-web-server'); n++) {
+          await new Promise((r) => setTimeout(r, 100));
+          screen = session.captureScreen('db.primary') ?? '';
+        }
+        assert.ok(screen.includes('echo migrate-web-server'), screen);
+      } finally {
+        session?.teardown();
+        spawnSync('tmux', ['kill-server'], { stdio: 'ignore' });
+        if (saved.dir === undefined) delete process.env.TMUX_TMPDIR;
+        else process.env.TMUX_TMPDIR = saved.dir;
+        if (saved.tmux !== undefined) process.env.TMUX = saved.tmux;
+        rmSync(socketDir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it(
+    "sets each session's `env` in its pane (it was ignored)",
+    { skip: !hasTmux, timeout: 60_000 },
+    async () => {
+      // `sessions.<name>.env` was never applied: KUBECONFIG from the YAML
+      // was empty in the pane, so kubectl used whatever context it had.
+      const socketDir = mkdtempSync(join(tmpdir(), 'sam-tmux-'));
+      const saved = { dir: process.env.TMUX_TMPDIR, tmux: process.env.TMUX };
+      process.env.TMUX_TMPDIR = socketDir;
+      delete process.env.TMUX;
+      const id = `env-${process.pid}-${Date.now()}`;
+      let session: TmuxSession | undefined;
+      try {
+        spawnSync('tmux', ['new-session', '-d', '-s', 'keepalive']);
+        session = await bootstrapSessions(id, {
+          web: {
+            env: {
+              KUBECONFIG: '/home/deploy/.kube/staging-config',
+              QUOTED: "it's $HOME `id`",
+            },
+          },
+        });
+        const pane = session.getPaneMap().get('web') as string;
+        spawnSync('tmux', [
+          'send-keys',
+          '-t',
+          pane,
+          'echo "[$KUBECONFIG] [$QUOTED]"',
+          'Enter',
+        ]);
+        await new Promise((r) => setTimeout(r, 800));
+        const screen = spawnSync('tmux', ['capture-pane', '-p', '-t', pane], {
+          encoding: 'utf8',
+        }).stdout;
+        // Literal values: no expansion, no command substitution.
+        assert.match(
+          screen,
+          /^\[\/home\/deploy\/\.kube\/staging-config\] \[it's \$HOME `id`\]$/m,
+        );
+      } finally {
+        session?.teardown();
+        spawnSync('tmux', ['kill-server'], { stdio: 'ignore' });
+        if (saved.dir === undefined) delete process.env.TMUX_TMPDIR;
+        else process.env.TMUX_TMPDIR = saved.dir;
+        if (saved.tmux !== undefined) process.env.TMUX = saved.tmux;
+        rmSync(socketDir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it('refuses an env name that is not a shell variable name', async () => {
+    await assert.rejects(
+      bootstrapSessions(`bad-${Date.now()}`, {
+        web: { env: { 'BAD-NAME': 'x' } },
+      }),
+      /env name "BAD-NAME" in session "web" is not a shell variable name/,
+    );
   });
 });

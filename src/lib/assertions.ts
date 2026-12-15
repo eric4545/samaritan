@@ -1,4 +1,9 @@
 import type { ExpectConfig } from '../models/operation';
+import {
+  LineTemplateError,
+  lineTemplatePattern,
+  matchingLine,
+} from './line-templates';
 
 /**
  * ${VAR} substitution can resolve a bare-shorthand expect (e.g. "${COUNT}")
@@ -22,12 +27,48 @@ const OSC_RE = new RegExp(
 );
 // CSI sequences (colors, cursor movement): ESC [ params final-byte
 const CSI_RE = new RegExp(`${ESC}\\[[0-9;?]*[ -/]*[@-~]`, 'g');
-// Remaining two-character escapes: ESC followed by a single 0x40–0x5F byte
-const SIMPLE_ESC_RE = new RegExp(`${ESC}[@-_]`, 'g');
+// DCS / SOS / PM / APC strings: ESC P|X|^|_ ... terminated by ESC \ (or BEL)
+const STRING_ESC_RE = new RegExp(
+  `${ESC}[PX^_][^${BEL}${ESC}]*(?:${BEL}|${ESC}\\\\)`,
+  'g',
+);
+// Every other escape: ESC, optional intermediate bytes (0x20–0x2F), one final
+// byte (0x30–0x7E) — covers charset selection (`ESC ( B`, emitted by
+// `tput sgr0`), keypad mode (`ESC =`), save/restore cursor (`ESC 7`), …
+const SIMPLE_ESC_RE = new RegExp(`${ESC}[ -/]*[0-~]`, 'g');
+// C0 controls except TAB/LF/CR, DEL, and the C1 range — none of them are text.
+// Built via the constructor for the same lint reason as ESC above.
+const CONTROL_CHARS_RE = new RegExp(
+  `[${String.fromCharCode(0)}-${String.fromCharCode(8)}${String.fromCharCode(0x0b)}-${String.fromCharCode(0x0c)}${String.fromCharCode(0x0e)}-${String.fromCharCode(0x1f)}${String.fromCharCode(0x7f)}-${String.fromCharCode(0x9f)}]`,
+  'g',
+);
+const BACKSPACE = String.fromCharCode(0x08);
+
+/**
+ * Remove every control character except TAB, LF and CR (NUL, SI, a stray
+ * ESC, DEL, C1 …) so the text is plain UTF-8. Used as the final pass over the
+ * run report — `file` and Slack treat a single NUL as binary data.
+ */
+export function stripControlChars(text: string): string {
+  return text.replace(CONTROL_CHARS_RE, '');
+}
+
+/** Apply backspaces the way a terminal does: each one erases the char before it. */
+function applyBackspaces(line: string): string {
+  if (!line.includes(BACKSPACE)) return line;
+  const out: string[] = [];
+  for (const ch of line) {
+    if (ch === BACKSPACE) out.pop();
+    else out.push(ch);
+  }
+  return out.join('');
+}
 
 /**
  * Clean raw terminal capture (tmux pipe-pane output) before asserting:
- * - strips ANSI/VT100 escape sequences (colors, cursor movement, OSC titles)
+ * - strips ANSI/VT100 escape sequences (colors, cursor movement, OSC titles,
+ *   DCS strings, charset selection) and any other control byte (NUL, SI, …)
+ * - applies backspaces
  * - resolves carriage-return overwrites (`\r\n` line endings, progress bars)
  *
  * Without this, expected text that is visibly on screen fails `contains` /
@@ -36,6 +77,7 @@ const SIMPLE_ESC_RE = new RegExp(`${ESC}[@-_]`, 'g');
 export function cleanTerminalOutput(raw: string): string {
   const noAnsi = raw
     .replace(OSC_RE, '')
+    .replace(STRING_ESC_RE, '')
     .replace(CSI_RE, '')
     .replace(SIMPLE_ESC_RE, '');
   return noAnsi
@@ -45,9 +87,178 @@ export function cleanTerminalOutput(raw: string): string {
       // last remaining \r — emulating how the terminal overwrites the line.
       const stripped = line.endsWith('\r') ? line.slice(0, -1) : line;
       const overwriteIdx = stripped.lastIndexOf('\r');
-      return overwriteIdx === -1 ? stripped : stripped.slice(overwriteIdx + 1);
+      const visible =
+        overwriteIdx === -1 ? stripped : stripped.slice(overwriteIdx + 1);
+      // Backspaces erase (readline redraws, `\b \b`), then any remaining
+      // control byte (NUL, SI, a lone ESC, …) is dropped — none is text.
+      return stripControlChars(applyBackspaces(visible));
     })
     .join('\n');
+}
+
+/**
+ * Drop the echoed command from a pane capture so assertions and highlights
+ * target the command's OUTPUT, not the command text the operator typed/pasted.
+ *
+ * In sidecar/manual mode `captureSinceStepStart()` returns everything the pane
+ * emitted since the step began — which starts with the shell prompt + the
+ * echoed command (sometimes duplicated by readline/SSH line-redraws). Without
+ * this, `contains: stopped` matches a `Values=stopped` filter in the command
+ * itself, and the highlight lands on the echo instead of the result.
+ *
+ * The echo ALWAYS precedes its output, so we anchor on the FIRST place the whole
+ * command block appears consecutively (each output line matched with `endsWith`,
+ * since the first echoed line carries the shell prompt and continuation lines a
+ * PS2 `> ` prefix). We then consume any immediately-repeated copies — but only
+ * when a copy's first line is byte-identical to the anchor's, which is what a
+ * genuine redraw produces. That guard is what keeps a real RESULT line that
+ * merely *ends with* a short command (e.g. `file.ls` after `ls`) from being
+ * mistaken for the echo and dropped — the failure mode of anchoring on the last
+ * match instead. Returns `output` unchanged when no command is given or no echo
+ * is found, so it can never make a working capture worse.
+ */
+export function stripCommandEcho(output: string, command?: string): string {
+  if (!command) return output;
+  const cmdLines = command
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  if (cmdLines.length === 0) return output;
+
+  const outLines = output.split('\n');
+  const matchesAt = (start: number): boolean => {
+    if (start + cmdLines.length > outLines.length) return false;
+    for (let j = 0; j < cmdLines.length; j++) {
+      if (!outLines[start + j].trimEnd().endsWith(cmdLines[j])) return false;
+    }
+    return true;
+  };
+
+  let anchor = -1;
+  for (let i = 0; i + cmdLines.length <= outLines.length; i++) {
+    if (matchesAt(i)) {
+      anchor = i;
+      break;
+    }
+  }
+  if (anchor === -1) return output;
+
+  // Skip redraw-duplicated echoes: consecutive copies whose leading (prompt-
+  // carrying) line exactly repeats the anchor's — never a coincidental result.
+  let end = anchor + cmdLines.length;
+  while (matchesAt(end) && outLines[end] === outLines[anchor]) {
+    end += cmdLines.length;
+  }
+  return outLines.slice(end).join('\n');
+}
+
+/**
+ * From a pane's scrollback (`capture-pane -S -N`), return the text starting
+ * at the LAST line that echoes `command` (its first non-empty line, matched
+ * with `endsWith` like `stripCommandEcho`) — i.e. the most recent run of the
+ * command and everything after it. Undefined when no command is given or it
+ * was never echoed. The screen fallback for a verify whose pipe slice was lost.
+ */
+export function sliceFromLastCommandEcho(
+  screen: string,
+  command?: string,
+): string | undefined {
+  const first = command
+    ?.split('\n')
+    .map((line) => line.trim())
+    .find((line) => line.length > 0);
+  if (!first) return undefined;
+  const lines = screen.split('\n');
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (lines[i].trimEnd().endsWith(first)) return lines.slice(i).join('\n');
+  }
+  return undefined;
+}
+
+/**
+ * From a pane's scrollback slice, return the text starting at an ABSOLUTE pane
+ * line — the deterministic sibling of `sliceFromLastCommandEcho`. The caller
+ * knows the exact line the command landed on (recorded when `[p]` pasted it as
+ * `history_size` + `cursor_y`), so stale output from an earlier run of the
+ * same command — which echo-anchoring can latch onto, e.g. a resumed run whose
+ * previous attempt printed a line that trips `not_contains` — is excluded.
+ * `baseLine` is the absolute line of `screen`'s first row (the scrollback size
+ * at capture time minus the number of captured lines; the visible screen
+ * starts at `history_size`). Returns undefined when no anchor line is given or
+ * it fell outside the captured window (e.g. the command scrolled off a long
+ * output), so the caller can fall back to echo-anchoring.
+ *
+ * With `command`, the anchored row must echo it (its first non-empty line,
+ * `endsWith` like `sliceFromLastCommandEcho`); otherwise the NEAREST echo at or
+ * before the anchor is used. Once the scrollback is full (`history-limit`,
+ * tmux default 2000) `history_size` stops growing while old lines drop off, so
+ * the recorded line points K rows too far down — at the command's own output.
+ * The true row is then above the anchor, and the nearest earlier echo is this
+ * attempt's: an earlier attempt is always above it. Undefined when no echo is
+ * at or before the anchor.
+ */
+export function sliceFromPaneLine(
+  screen: string,
+  startLine: number | undefined,
+  baseLine: number | undefined,
+  command?: string,
+): string | undefined {
+  if (startLine === undefined || !Number.isFinite(startLine)) return undefined;
+  if (baseLine !== undefined && !Number.isFinite(baseLine)) return undefined;
+  const start = startLine - (baseLine ?? 0);
+  if (start < 0) return undefined;
+  const lines = screen.split('\n');
+  if (start > lines.length) return undefined;
+  const first = command
+    ?.split('\n')
+    .map((line) => line.trim())
+    .find((line) => line.length > 0);
+  if (!first) return lines.slice(start).join('\n');
+  for (let i = Math.min(start, lines.length - 1); i >= 0; i--) {
+    if (lines[i].trimEnd().endsWith(first)) return lines.slice(i).join('\n');
+  }
+  return undefined;
+}
+
+// Characters a shell prompt conventionally ends with (bash `$`/`#`, zsh `%`,
+// PS2/fish `>`, and the common starship/oh-my-zsh glyphs).
+const PROMPT_SIGIL_RE = /[$#%>❯➜»λ]$/;
+
+/**
+ * Drop the shell prompt the pane prints AFTER a command's output, so
+ * line-based checks (`line_count`, `all_lines_match`, …) and `equals` see only
+ * the output. A finished command's output lines are newline-terminated; the
+ * prompt that follows is not — so only a non-empty LAST line is a candidate.
+ *
+ * - `promptLine` (the pane's current cursor line, e.g. `user@host:~$ `) is the
+ *   exact prompt: it is removed as a suffix, so output that lacked a trailing
+ *   newline (`printf abc` → `abcuser@host:~$ `) keeps its `abc`.
+ * - Without it (no live pane), the line is dropped only when it ends with a
+ *   prompt sigil (`$ # % > ❯ ➜ » λ`).
+ *
+ * Returns `output` unchanged when the last line is newline-terminated or does
+ * not look like a prompt, so it never makes a working capture worse.
+ */
+export function stripTrailingPrompt(
+  output: string,
+  promptLine?: string,
+): string {
+  const lines = output.split('\n');
+  const last = lines[lines.length - 1].trimEnd();
+  if (!last.trim()) return output;
+
+  const prompt = promptLine?.trimEnd();
+  let rest: string | undefined;
+  if (prompt?.trim()) {
+    if (last.endsWith(prompt)) rest = last.slice(0, -prompt.length);
+  } else if (PROMPT_SIGIL_RE.test(last)) {
+    rest = '';
+  }
+  if (rest === undefined) return output;
+
+  const kept = lines.slice(0, -1);
+  if (rest.trim()) kept.push(rest);
+  return kept.join('\n');
 }
 
 export interface AssertResult {
@@ -63,6 +274,11 @@ export interface AssertResult {
    * `not contains "..."` text.
    */
   needle?: string;
+  /**
+   * For `lines_match`: the anchored pattern the template (`expected`)
+   * compiles to. Secondary detail on a failure; the template stays primary.
+   */
+  pattern?: string;
 }
 
 /**
@@ -131,7 +347,8 @@ function buildChecks(output: string, expect: ExpectConfig): AssertResult[] {
     });
   }
 
-  if (expect.not_empty !== undefined) {
+  // `not_empty: false` is no check (it used to check the same as `true`).
+  if (expect.not_empty === true) {
     checks.push({
       pass: trimmed.length > 0,
       actual: trimmed,
@@ -198,6 +415,10 @@ function buildChecks(output: string, expect: ExpectConfig): AssertResult[] {
     });
   }
 
+  for (const template of expect.lines_match ?? []) {
+    checks.push(lineTemplateCheck(template, lines, trimmed));
+  }
+
   if (expect.line_count !== undefined) {
     checks.push({
       pass: lines.length === expect.line_count,
@@ -248,6 +469,37 @@ function buildChecks(output: string, expect: ExpectConfig): AssertResult[] {
   }
 
   return checks;
+}
+
+/**
+ * One `lines_match` template: passes when a whole (trimmed) output line
+ * matches its anchored pattern. A template that does not compile (an unknown
+ * placeholder reaching here through a path that skipped the parse-time check)
+ * fails, naming the problem, instead of throwing mid-run.
+ */
+function lineTemplateCheck(
+  template: string,
+  lines: string[],
+  actual: string,
+): AssertResult {
+  try {
+    const pattern = lineTemplatePattern(template);
+    return {
+      pass: matchingLine(new RegExp(pattern), lines) !== undefined,
+      actual,
+      expected: template,
+      type: 'lines_match',
+      pattern,
+    };
+  } catch (error) {
+    if (!(error instanceof LineTemplateError)) throw error;
+    return {
+      pass: false,
+      actual,
+      expected: `valid template (${error.message}): ${template}`,
+      type: 'lines_match',
+    };
+  }
 }
 
 export function assertOutput(
@@ -398,17 +650,67 @@ function resolveSimpleJsonPath(obj: unknown, path: string): unknown {
 }
 
 /**
+ * Where `renderExpectParts` text goes. Only a `lines_match` template is
+ * formatted per target: its `<placeholder>`s would be swallowed as HTML tags
+ * by Markdown, and `-text-` is strikethrough in Confluence wiki markup.
+ */
+export type ExpectTextFormat =
+  | 'plain'
+  | 'markdown'
+  | 'markdown-table'
+  | 'confluence';
+
+/**
+ * A GFM table cell splits on a `|` that is not backslash-escaped, and `\\`
+ * is itself an escape pair. So every `|` becomes `\\|`, and a `\\` that
+ * stands right before a `|` is doubled first: `a\\|b` must not end the cell.
+ */
+function escapeTableCellPipes(text: string): string {
+  let out = '';
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '|') out += '\\|';
+    else if (ch === '\\' && text[i + 1] === '|') out += '\\\\';
+    else out += ch;
+  }
+  return out;
+}
+
+function quoteTemplate(template: string, format: ExpectTextFormat): string {
+  if (format === 'markdown' || format === 'markdown-table') {
+    // A code span (a longer fence when the template holds backticks); in a
+    // table cell `|` is escaped so the cell does not end there.
+    const text =
+      format === 'markdown-table' ? escapeTableCellPipes(template) : template;
+    const runs = text.match(/`+/g) ?? [];
+    const fence = '`'.repeat(Math.max(0, ...runs.map((r) => r.length)) + 1);
+    const pad = text.startsWith('`') || text.endsWith('`') ? ' ' : '';
+    return `${fence}${pad}${text}${pad}${fence}`;
+  }
+  if (format === 'confluence') {
+    // Monospace, every wiki-markup character escaped so it prints as typed.
+    return `{{${template.replace(/[\\{}[\]|*_+^~!#-]/g, '\\$&')}}}`;
+  }
+  return template;
+}
+
+/**
  * Returns all active assertion fields as human-readable strings.
- * Used by generators to render bullet lists of checks.
+ * Used by generators to render bullet lists of checks. `includeRetry: false`
+ * leaves out the `retry up to N×` part: it is how the run polls, not a check.
  */
 export function renderExpectParts(
   expect: ExpectConfig | ExpectConfig[] | string | undefined,
+  format: ExpectTextFormat = 'plain',
+  { includeRetry = true }: { includeRetry?: boolean } = {},
 ): string[] {
   if (expect === undefined || expect === null) return [];
   if (typeof expect === 'string') return [expect];
   if (isPrimitiveExpectShorthand(expect)) return [String(expect)];
   if (Array.isArray(expect)) {
-    return expect.flatMap((e) => renderExpectParts(e)).filter(Boolean);
+    return expect
+      .flatMap((e) => renderExpectParts(e, format, { includeRetry }))
+      .filter(Boolean);
   }
   const parts: string[] = [];
   if (expect.jsonpath !== undefined) {
@@ -453,6 +755,9 @@ export function renderExpectParts(
     parts.push(`any line matches: ${expect.any_line_matches}`);
   if (expect.no_line_matches !== undefined)
     parts.push(`no line matches: ${expect.no_line_matches}`);
+  // The authored template, verbatim: it IS the check (the pattern is derived).
+  for (const template of expect.lines_match ?? [])
+    parts.push(`a line matches: ${quoteTemplate(template, format)}`);
   if (expect.line_count !== undefined)
     parts.push(`exactly ${expect.line_count} line(s)`);
   if (expect.line_count_gte !== undefined)
@@ -462,6 +767,7 @@ export function renderExpectParts(
   if (expect.numeric_lte !== undefined)
     parts.push(`value ≤ ${expect.numeric_lte}`);
   if (
+    includeRetry &&
     expect.retry !== undefined &&
     expect.retry !== null &&
     expect.retry.interval !== undefined &&

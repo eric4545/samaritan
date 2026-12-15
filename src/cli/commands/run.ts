@@ -5,29 +5,119 @@ import {
   mkdirSync,
   readFileSync,
   realpathSync,
+  statSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { homedir } from 'node:os';
-import { basename, dirname, join } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import {
   createInterface as createReadlineInterface,
   emitKeypressEvents,
 } from 'node:readline';
-import { Command } from 'commander';
+import { Command, Option } from 'commander';
 import { detectMimeType } from '../../evidence/collector';
+import {
+  ABORT_KEY_ANSWERS,
+  type AbortTarget,
+  abortConfirmed,
+  abortDeclinedMessage,
+  abortNeedsConfirm,
+  abortPrompt,
+} from '../../lib/abort-confirm';
 import {
   cleanTerminalOutput,
   renderExpectDescription,
+  sliceFromLastCommandEcho,
+  sliceFromPaneLine,
 } from '../../lib/assertions';
-import type { CaptureBackend } from '../../lib/capture-backend';
+import { getBuiltinVariables } from '../../lib/builtin-variables';
+import type { CaptureBackend, PaneOwner } from '../../lib/capture-backend';
 import { copyToClipboard } from '../../lib/clipboard';
+import {
+  type ClipboardProbe,
+  copiedSince,
+  probeClipboard,
+  readClipboardImage,
+} from '../../lib/clipboard-image';
+import {
+  type ConditionContext,
+  conditionSkipReason,
+  evaluateCondition,
+  parseCondition,
+} from '../../lib/condition';
+import {
+  checkConditionSites,
+  conditionSitesForRun,
+} from '../../lib/condition-check';
+import {
+  confirmResultPrompt,
+  normalizeConfirm,
+  type ResolvedConfirm,
+} from '../../lib/confirm';
+import {
+  buildDryRunPlan,
+  type DryRunPlan,
+  dryRunCoverageLines,
+} from '../../lib/dry-run-plan';
 import { createEventLogger } from '../../lib/event-logger';
+import {
+  classifyEvidenceInput,
+  type EvidenceInput,
+  evidenceHeaderLine,
+  evidencePromptLines,
+  evidenceTypeMismatch,
+  inferEvidenceTypeFromExtension,
+  isEvidenceUrl,
+  resolveDroppedPath,
+  storedEvidenceName,
+  wantedEvidenceTypes,
+} from '../../lib/evidence-input';
 import { OperationExecutor } from '../../lib/executor';
+import { findShellVarRefs } from '../../lib/expect-lint';
 import { buildEffectiveRollback } from '../../lib/global-rollback';
-import { indexToLetters } from '../../lib/letter-sequence';
 import { type MockRunResult, runMockExpect } from '../../lib/mock-run';
-import { generateReport, renderReport } from '../../lib/report-generator';
+import { MultilineBuffer } from '../../lib/multiline-input';
+import { currentOperator } from '../../lib/operator';
+import {
+  type ArmedEnter,
+  armEnter,
+  checkEnterSafe,
+  commandFinished,
+  type PaneState,
+  type PromptReference,
+  paneLooksBusy,
+  type RunWatch,
+} from '../../lib/pane-enter-guard';
+import { renderPaneRow, resolvePanePick } from '../../lib/pane-picker';
+import {
+  type PendingPaste,
+  pastePreview,
+  unrunPaste,
+} from '../../lib/paste-guard';
+import {
+  generateReport,
+  REPORT_EXTENSIONS,
+  REPORT_FORMATS,
+  type ReportFormat,
+  renderReport,
+} from '../../lib/report-generator';
+import {
+  type InterruptedStepRecap,
+  interruptedStepRecap,
+  pendingReturns,
+  type RecordedStep,
+  type ReturnFrame,
+  type RunbookMismatch,
+  recapLines,
+  recapNote,
+  recordedStatusOf,
+  runbookMismatches,
+} from '../../lib/resume-state';
+import {
+  filterRollbackByEnv,
+  findNearestRollbackSource,
+} from '../../lib/rollback';
+import { withInheritedSessions } from '../../lib/session-inheritance';
 import {
   buildStepRecords,
   foldEvents,
@@ -35,15 +125,46 @@ import {
 } from '../../lib/session-log';
 import { SessionUtils, sessionManager } from '../../lib/session-manager';
 import {
+  candidateRunLogPaths,
+  deletePersistedSession,
+  getRunEvidenceDir,
   getRunReportPath,
   getSessionEvidenceDir,
+  listSavedSessions,
+  resolveSessionIdPrefix,
 } from '../../lib/session-persistence';
 import { SessionState } from '../../lib/session-state';
 import {
+  evidenceGateMessage,
+  runCommandHeader,
+  sidecarFlowLegend,
+  stepActionHints,
+  unavailableKeyMessage,
+} from '../../lib/step-actions';
+import {
+  buildStepDepGraph,
+  prerequisitesToRun,
+  type StepDepGraph,
+  unmetNeeds,
+} from '../../lib/step-deps';
+import {
+  childStepLabel,
+  describeStepPosition,
+  type PositionedStep,
+  renderStepPickerRows,
+  resolveStepPick,
+  STEP_PICK_PROMPT,
+  stepRef,
+} from '../../lib/step-position';
+import {
   mergeStepVariables,
+  mergeStepVariant,
+  shouldRenderStepForEnvironment,
   substituteExpectVars,
+  substituteVariables,
 } from '../../lib/step-resolution';
 import {
+  attachHintLines,
   bootstrapSessions,
   listTmuxPanes,
   TmuxPaneCapture,
@@ -51,7 +172,6 @@ import {
   validateTmuxTarget,
 } from '../../lib/tmux-session';
 import {
-  flattenRollbackSteps,
   renderAssertOutcome,
   renderCodeBlock,
   renderKeyHints,
@@ -71,54 +191,341 @@ import type {
   ExecutionMode,
   ExpectConfig,
   Operation,
+  RollbackStep,
   Step,
 } from '../../models/operation';
-import { parseOperation } from '../../operations/parser';
+import {
+  describeParseError,
+  parseOperationForGroup,
+} from '../../operations/parser';
+import { OperationValidator } from './validate';
+
+/** What an operator-driven rollback achieved (recorded on `rollback_complete`). */
+type RollbackStatus = 'completed' | 'partial' | 'not_executed';
+
+/** Which rollback a walked entry belongs to: `[r]`, nearest-upstream, `[g]`. */
+type RollbackContext = 'rollback' | 'global' | 'nearest';
+
+/**
+ * Where something done on a step belongs: its events, its evidence, the `[y]`
+ * armed paste, the verify-pass mark. Forward steps and rollback entries walk
+ * ONE loop (`walkSteps`); only the site differs.
+ */
+interface StepSite {
+  /** Position in the walked list: the step index, or the rollback entry's. */
+  index: number;
+  /**
+   * Spread into every event about it: `{step}` for a forward step;
+   * `{step: owner, index, context}` for a rollback entry, so `foldEvents`
+   * puts it on that entry of the open rollback record.
+   */
+  tag: { step: number; index?: number; context?: RollbackContext };
+  /** Evidence `step_id`, and the key of the verify-pass / auto-evidence marks. */
+  key: string;
+  /** What `[p]` / `[y]` pin an armed paste to. */
+  where: string;
+  context?: RollbackContext;
+}
+
+const forwardSite = (i: number): StepSite => ({
+  index: i,
+  tag: { step: i },
+  key: String(i),
+  where: `step:${i}`,
+});
+
+/** The controller's event tag for a rollback entry (none for a step). */
+const rollbackTagOf = (
+  site: StepSite,
+): { index: number; context: RollbackContext } | undefined =>
+  site.context ? { index: site.index, context: site.context } : undefined;
+
+/**
+ * One walk of the step loop: the forward run, or one rollback. A rollback's
+ * entries are flattened like steps (labels, nested `when:`, `variants`) and
+ * get their own executor, so every gate, key and event a step has, an entry
+ * has too.
+ */
+interface StepTrack {
+  executor: OperationExecutor;
+  flat: FlatStep[];
+  site: (k: number) => StepSite;
+  depGraph: StepDepGraph;
+  /** Save the run's progress (forward walk; a rollback is not resumable). */
+  persist: () => void;
+  /** Set for a rollback walk. */
+  context?: RollbackContext;
+  /** `resume`: the return stack the run stopped with (`pendingReturns`). */
+  returns?: ReturnFrame[];
+}
+
+/** What ended a walk of the step loop. */
+type WalkEnd = 'done' | 'aborted' | 'rejected';
+
+// Single-key answers for a y/n confirmation (fire without Enter on a TTY).
+const CONFIRM_KEYS: ReadonlySet<string> = new Set(['y', 'n']);
+// Single-key actions on the all-steps-done completion screen.
+const COMPLETION_KEYS: ReadonlySet<string> = new Set(['r', 'g']);
+// Single-key actions on an approval step. `r` (rollback) and `g` (global
+// rollback) are NOT here: they need Enter, so `reject` can be typed — with `r`
+// firing on its first letter, a TTY could never reach reject.
+const APPROVAL_ACTION_KEYS: ReadonlySet<string> = new Set(['e', 'n', 's', 'q']);
+
+// Bracketed paste: the terminal wraps a paste in ESC[200~ / ESC[201~.
+const BRACKETED_PASTE_ON = '\x1b[?2004h';
+const BRACKETED_PASTE_OFF = '\x1b[?2004l';
+// How long an Enter waits for more keys before it submits a multi-line
+// prompt (a paste into a terminal without bracketed paste is one burst).
+const PASTE_BURST_MS = 40;
+// What `readMultiline` resolves with for Ctrl+V on an empty prompt.
+const CLIPBOARD_KEY = '\x16';
 
 // Cap free-form pasted evidence; larger payloads should be file attachments.
 const MAX_PASTED_EVIDENCE_BYTES = 10 * 1024 * 1024;
 
+/**
+ * A bare Enter this soon after the previous acted-on one is a double press,
+ * not a decision about the step that just rendered (#116). Exported for tests.
+ */
+export const ENTER_DEBOUNCE_MS = 400;
+
 interface FlatStep {
   step: Step;
+  /** The name as written in the YAML; `needs` references match this one. */
+  authoredName?: string;
   label: string;
+  filteredByEnv?: boolean;
 }
 
 interface RunOptions {
   env?: string;
+  group?: string;
   environment?: string;
   autoApprove?: boolean;
   dryRun?: boolean;
   mock?: boolean;
+  failOnSkipped?: boolean;
+  minEvaluated?: string;
   mode?: ExecutionMode;
   attach?: string;
   variables?: string[];
+  /** `--var KEY=VALUE` (Commander names the option `var`). */
+  var?: string[];
+  /** `--no-prompt`: never ask for variables nothing defines. */
+  prompt?: boolean;
   verbose?: boolean;
   continueOnError?: boolean;
   report?: string;
-  fromStep?: number;
+  /** Format of the `--report <dir>` copy; the run's own report.md stays Markdown. */
+  reportFormat?: ReportFormat;
+  fromStep?: string | number;
   requireEvidence?: boolean;
-  prompt?: boolean;
+  // Focus mode: `--pic [name]` — true when the flag is given without a value
+  // (defaults to $USER), a string when a name is passed, undefined when absent.
+  pic?: string | boolean;
+  // `--no-skip-others` sets this false: keep other operators' steps visible.
+  skipOthers?: boolean;
 }
 
 interface ResumeOptions {
   verbose?: boolean;
+  attach?: string;
   autoApprove?: boolean;
-  fromStep?: number;
+  fromStep?: string | number;
   requireEvidence?: boolean;
+  pic?: string | boolean;
+  skipOthers?: boolean;
 }
 
-function flattenStepsForExecution(steps: Step[], prefix = ''): FlatStep[] {
+/**
+ * Focus mode: does `step` belong to the operator focusing on `focusPic`?
+ * A step with no `pic` is SHARED (belongs to everyone); a step whose `pic`
+ * matches (case-insensitive, trimmed) belongs to the focused operator; a step
+ * assigned to a different PIC does NOT. Called per step to decide whether to
+ * auto-skip other operators' work in the interactive run loop.
+ */
+export function stepBelongsToFocus(
+  step: { pic?: string },
+  focusPic: string,
+): boolean {
+  if (!step.pic) return true;
+  return step.pic.trim().toLowerCase() === focusPic.trim().toLowerCase();
+}
+
+/**
+ * Resolve the `--pic [name]` option into the focus identity: a passed name, or
+ * $USER when the flag was given bare (`true`), or undefined when the flag is
+ * absent (focus mode OFF — every step is visited as before).
+ */
+export function resolveFocusPic(
+  pic: string | boolean | undefined,
+): string | undefined {
+  if (pic === undefined || pic === false) return undefined;
+  if (pic === true) return currentOperator();
+  return pic || undefined;
+}
+
+/** The numbered view of the flat step list the pickers and messages use. */
+function toPositioned(flatSteps: FlatStep[]): PositionedStep[] {
+  return flatSteps.map((f) => ({
+    label: f.label,
+    name: f.step.name,
+    ...(f.step.id ? { id: f.step.id } : {}),
+  }));
+}
+
+/**
+ * `--from-step`: the manual's step number (`2.7`) or a step name, resolved to
+ * the flat index. Exits with the picker's own message when it names no step.
+ */
+function resolveFromStep(
+  value: string | number,
+  flatSteps: FlatStep[],
+): number {
+  const steps = toPositioned(flatSteps);
+  const pick = resolveStepPick(
+    String(value),
+    steps,
+    steps.map((_, k) => k),
+  );
+  if ('error' in pick) {
+    console.error(`❌ --from-step: ${pick.error}`);
+    process.exit(1);
+  }
+  return pick.index;
+}
+
+/** Flat indices of the steps whose `when:` leaves them out of this run. */
+function envFilteredIndices(flatSteps: FlatStep[]): number[] {
+  return flatSteps.flatMap((f, i) => (f.filteredByEnv ? [i] : []));
+}
+
+/** A run's `events.jsonl` (either location), or `[]` when there is none. */
+function readRunEvents(operationFile: string, sessionId: string) {
+  const path = candidateRunLogPaths(operationFile, sessionId).find((p) =>
+    existsSync(p),
+  );
+  return path ? readEvents(path) : [];
+}
+
+/** The flat step list as a run shows it, recorded on `session_start`. */
+function recordedStepsOf(flatSteps: FlatStep[]): RecordedStep[] {
+  return flatSteps.map((f) => ({ label: f.label, name: f.step.name }));
+}
+
+/** Why `resume` refuses a runbook edited under a run, and what to do. */
+function runbookChangedMessage(
+  mismatches: RunbookMismatch[],
+  operationFile: string,
+  environment: string,
+  group: string | undefined,
+  resumeStepName: string | undefined,
+): string {
+  const rows = mismatches.map(
+    (m) =>
+      `    ${(m.label ?? String(m.index + 1)).padEnd(6)} ${m.recorded}  →  ${m.now ?? '(no step here now)'}`,
+  );
+  return [
+    'The runbook changed since this run started: steps it already recorded are no longer at the same position.',
+    'Resuming would mark the wrong steps done or skip one that never ran.',
+    '',
+    '    Step   Recorded  →  Now',
+    ...rows,
+    '',
+    'To continue safely, either:',
+    '  • restore the file as it was when the run started (e.g. git stash), then resume, or',
+    `  • start a new run at the step you need: samaritan run ${operationFile} --env ${environment}${group ? ` --group ${group}` : ''} --from-step "${resumeStepName ?? '<step>'}"`,
+  ].join('\n');
+}
+
+/** True when a step has at least one displayable content field of its own. */
+function stepHasOwnContent(step: Step): boolean {
+  return !!(
+    step.command ||
+    step.instruction ||
+    step.script ||
+    step.expect != null ||
+    step.evidence
+  );
+}
+
+/**
+ * Flatten ALL steps (preserving authored step numbers) while marking those
+ * excluded by the target environment so the run loop can auto-skip them
+ * silently.  This replaces the old two-pass "filterStepsByEnv →
+ * flattenStepsForExecution" approach, fixing the bug where `--from-step N`
+ * referred to the post-filter position instead of the authored step N.
+ *
+ * Filtering rules (consistent with shouldRenderStepForEnvironment):
+ *  - A step is self-filtered when its `when` list exists, is non-empty, and
+ *    does not include `targetEnv`.
+ *  - inheritFiltered propagates a parent's filter down to its children.
+ *  - A parent whose children are ALL env-filtered is ALSO marked filteredByEnv
+ *    UNLESS the parent itself carries own-content fields (Issue 1 fix).
+ *
+ * Each step is resolved with `mergeStepVariant(step, targetEnv)` here, once,
+ * so everything downstream — display, `[p]`, `[v]`, evidence, rollback —
+ * sees the same `variants.<env>` overrides `generate manual --env` renders.
+ */
+function flattenAndMarkForEnv(
+  steps: Step[],
+  targetEnv: string,
+  prefix = '',
+  inheritFiltered = false,
+): FlatStep[] {
   const result: FlatStep[] = [];
-  steps.forEach((step, i) => {
-    const label = prefix ? `${prefix}${indexToLetters(i)}` : String(i + 1);
+  steps.forEach((authored, i) => {
+    const step = mergeStepVariant(authored, targetEnv);
+    const label = childStepLabel(prefix, i);
+    const selfFiltered =
+      inheritFiltered || !shouldRenderStepForEnvironment(step, targetEnv);
+
     if (step.sub_steps && step.sub_steps.length > 0) {
-      result.push({ step, label });
-      result.push(...flattenStepsForExecution(step.sub_steps, label));
+      const childResults = flattenAndMarkForEnv(
+        step.sub_steps,
+        targetEnv,
+        label,
+        selfFiltered,
+      );
+      const allChildrenFiltered =
+        childResults.length > 0 && childResults.every((c) => c.filteredByEnv);
+      const parentFiltered =
+        selfFiltered || (allChildrenFiltered && !stepHasOwnContent(step));
+      result.push({ step, label, filteredByEnv: parentFiltered || undefined });
+      result.push(...childResults);
     } else {
-      result.push({ step, label });
+      result.push({ step, label, filteredByEnv: selfFiltered || undefined });
     }
   });
   return result;
+}
+
+/**
+ * Step dependency graph (from `needs`) over a flat walked list: the run's
+ * steps or a rollback's entries. The forward flow honors `needs` on
+ * TOP-LEVEL steps only (matching validate), so a sub-step's outgoing needs
+ * are cleared. A rollback list is scoped like validate scopes it: an entry
+ * needs a sibling (same parent label), so the entries of a step's rollback
+ * folded into the global rollback still find each other. `needs` names a
+ * step as the author wrote it (`Deploy ${APP}`), so the graph matches on the
+ * authored name, not the resolved one.
+ */
+function depGraphOf(
+  flat: FlatStep[],
+  scope: 'forward' | 'rollback' = 'forward',
+): StepDepGraph {
+  const parentOf = (label: string) => label.replace(/\.?[^.]+$/, '');
+  return buildStepDepGraph(
+    flat.map((f) => {
+      const authored = f.authoredName
+        ? { ...f.step, name: f.authoredName }
+        : f.step;
+      return scope === 'rollback' || /^\d+$/.test(f.label)
+        ? authored
+        : { ...authored, needs: undefined };
+    }),
+    scope === 'rollback' ? { scopeOf: (k) => parentOf(flat[k].label) } : {},
+  );
 }
 
 class OperationRunner {
@@ -139,13 +546,24 @@ class OperationRunner {
     const absFile = existsSync(operationFile)
       ? realpathSync(operationFile)
       : operationFile;
-    const operation = await this.parseOperationFile(absFile);
+    const operation = await this.parseOperationFile(absFile, options.group);
 
     if (!operation.environments.some((e) => e.name === targetEnv)) {
       throw new Error(
         `Environment '${targetEnv}' not found in operation. Available: ${operation.environments.map((e) => e.name).join(', ')}`,
       );
     }
+
+    // Same fail-closed check as a real run, before anything is replayed.
+    this.assertConditions(
+      operation,
+      targetEnv,
+      {
+        ...(operation.common_variables ?? {}),
+        ...(operation.variables?.[targetEnv] ?? {}),
+      },
+      absFile,
+    );
 
     console.log(`🧪 Mock run (expect replay): ${absFile}`);
     console.log(`🎯 Target environment: ${targetEnv}\n`);
@@ -156,12 +574,43 @@ class OperationRunner {
     if (result.failed > 0) {
       process.exit(1);
     }
+    if (options.minEvaluated !== undefined) {
+      const min = Number(options.minEvaluated);
+      if (!Number.isInteger(min) || min < 0) {
+        throw new Error('--min-evaluated needs a whole number ≥ 0');
+      }
+      if (result.evaluated < min) {
+        console.log(
+          `❌ --min-evaluated ${min}: only ${result.evaluated} expect(s) evaluated`,
+        );
+        process.exit(1);
+      }
+    }
+    // A mock run that checked nothing proves nothing: with --fail-on-skipped
+    // (the CI gate) a skipped step or an empty run fails.
+    if (
+      options.failOnSkipped &&
+      (result.skipped > 0 || result.evaluated === 0)
+    ) {
+      console.log(
+        result.evaluated === 0
+          ? '❌ --fail-on-skipped: no expect was evaluated'
+          : `❌ --fail-on-skipped: ${result.skipped} step(s) skipped`,
+      );
+      process.exit(1);
+    }
   }
 
   private printMockReport(result: MockRunResult): void {
     for (const step of result.results) {
       if (step.status === 'skipped') {
         console.log(`⏭️  ${step.stepName} — skipped (${step.reason})`);
+        continue;
+      }
+      if (step.status === 'condition_false') {
+        console.log(
+          `➖ ${step.stepName} — not run, condition false (${step.reason})`,
+        );
         continue;
       }
       const icon = step.status === 'pass' ? '✅' : '❌';
@@ -173,7 +622,7 @@ class OperationRunner {
     }
 
     console.log(
-      `Mock run summary: ${result.passed} passed, ${result.failed} failed, ${result.skipped} skipped`,
+      `Mock run summary: ${result.passed} passed, ${result.failed} failed, ${result.skipped} skipped${result.conditionFalse ? `, ${result.conditionFalse} not run (condition false)` : ''}`,
     );
   }
 
@@ -196,7 +645,8 @@ class OperationRunner {
     console.log(`🚀 Starting operation: ${absFile}`);
     console.log(`🎯 Target environment: ${targetEnv}`);
 
-    const operation = await this.parseOperationFile(absFile);
+    const operation = await this.parseOperationFile(absFile, options.group);
+    if (operation.group) console.log(`👥 Group: ${operation.group}`);
 
     const environment = operation.environments.find(
       (env) => env.name === targetEnv,
@@ -207,7 +657,12 @@ class OperationRunner {
       );
     }
 
-    const additionalVars = this.parseVariables(options.variables || []);
+    // `--var` arrives as `options.var`; reading only `variables` dropped
+    // every `--var` a run was given.
+    const additionalVars = this.parseVariables([
+      ...(options.variables ?? []),
+      ...(options.var ?? []),
+    ]);
 
     // Merge common + env-specific + CLI overrides into resolved variable set
     const resolvedVars: Record<string, any> = {
@@ -219,16 +674,26 @@ class OperationRunner {
     const executionMode: ExecutionMode =
       options.mode ?? (options.autoApprove ? 'automatic' : 'sidecar');
 
-    const { flatSteps, execOperation } = this.prepareFlatOperation(operation);
-
+    // Before the condition check: an answer can define a variable an `if:`
+    // reads.
     await this.promptForMissingVariables(
-      execOperation,
+      operation,
+      targetEnv,
       resolvedVars,
       executionMode,
       options,
     );
 
-    const operator = process.env.USER || 'unknown';
+    // A dry run reports condition errors with the other validate findings.
+    if (!options.dryRun) {
+      this.assertConditions(operation, targetEnv, resolvedVars, absFile);
+    }
+
+    // In focus mode the person running IS the focused PIC — attribute the
+    // session (and thus the merged report's `executed_by`) to them; otherwise
+    // fall back to the login. `--no-skip-others` keeps focus for attribution.
+    const focusPic = resolveFocusPic(options.pic);
+    const operator = focusPic || currentOperator();
 
     // Create session first so its ID can serve as the JSONL log identifier
     const session = sessionManager.createSession(
@@ -238,6 +703,7 @@ class OperationRunner {
       executionMode,
       resolvedVars,
       absFile,
+      operation.group,
     );
 
     const context = {
@@ -250,12 +716,25 @@ class OperationRunner {
       autoMode: executionMode === 'automatic' || options.autoApprove || false,
     };
 
+    const { flatSteps, execOperation } = this.prepareFlatOperation(
+      operation,
+      targetEnv,
+      resolvedVars,
+    );
+
     this.displayOperationSummary(
       execOperation,
       environment,
       context,
       executionMode,
+      envFilteredIndices(flatSteps).length,
     );
+
+    if (focusPic) {
+      console.log(
+        `🎯 Focus: ${focusPic}${options.skipOthers === false ? ' (showing all steps)' : ' (other operators’ steps auto-skipped)'}`,
+      );
+    }
 
     if (
       environment.approval_required &&
@@ -268,13 +747,20 @@ class OperationRunner {
       );
     }
 
-    console.log(`📋 Session: ${session.id}\n`);
+    console.log(
+      options.dryRun
+        ? `📋 Session: ${session.id} (dry run: not saved, cannot be resumed)\n`
+        : `📋 Session: ${session.id}\n`,
+    );
 
     const executor = new OperationExecutor(execOperation, context);
+    // Steps for another environment are not part of this run's counts.
+    executor.excludeSteps(envFilteredIndices(flatSteps));
     sessionManager.associateExecutor(session.id, executor);
 
     this.setupEventHandlers(executor, options);
 
+    let dryRunPlan: DryRunPlan | undefined;
     try {
       const isInteractiveMode = !context.autoMode && !options.dryRun;
 
@@ -284,17 +770,13 @@ class OperationRunner {
 
         if (executionMode === 'sidecar' && options.attach) {
           // Sidecar + --attach: validate and attach to operator's pane
-          if (validateTmuxTarget(options.attach)) {
-            const paneCapture = new TmuxPaneCapture(
-              context.sessionId,
-              options.attach,
-            );
-            paneCapture.attach();
-            captureBackend = paneCapture;
-            console.log(
-              `🔗 Attached capture to tmux pane: ${options.attach}\n`,
-            );
-          } else {
+          captureBackend = attachSidecarPane(
+            context.sessionId,
+            options.attach,
+            'Attached',
+            operation.sessions,
+          );
+          if (!captureBackend) {
             console.warn(
               `⚠️  --attach target "${options.attach}" is not a valid tmux pane; continuing without capture.\n`,
             );
@@ -314,12 +796,13 @@ class OperationRunner {
               `   Sessions: ${Object.keys(operation.sessions).join(', ')}`,
             );
             if (executionMode === 'sidecar') {
-              console.log(
-                `   Attach with: tmux attach -t samaritan-${context.sessionId}\n`,
-              );
-            } else {
-              console.log('');
+              for (const line of attachHintLines(
+                `samaritan-${context.sessionId}`,
+                !!process.env.TMUX,
+              ))
+                console.log(`   ${line}`);
             }
+            console.log('');
           } catch (err: any) {
             console.warn(
               `⚠️  tmux bootstrap failed (${err.message}); falling back to prompt-only mode.\n`,
@@ -334,26 +817,19 @@ class OperationRunner {
         console.log('▶️  Starting interactive operation execution...\n');
         executor.startInteractive();
         if (options.fromStep !== undefined) {
-          const total = executor.getState().steps.length;
-          if (
-            !Number.isInteger(options.fromStep) ||
-            options.fromStep < 1 ||
-            options.fromStep > total
-          ) {
-            console.error(`❌ --from-step must be between 1 and ${total}`);
-            process.exit(1);
-          }
-          // Mark 1..N-1 as skipped and start the loop at step N. Persist the
-          // jumped index immediately so an abort/crash before completing the
-          // target step still resumes there (the loop's persistProgress only
-          // runs after a step is acted on).
-          executor.jumpToStep(options.fromStep - 1);
+          // The manual's step number (2.7) or a step name, never the flat
+          // position. Mark the steps before it as skipped and start the loop
+          // there. Persist the jumped index immediately so an abort/crash
+          // before completing the target step still resumes there (the
+          // loop's persistProgress only runs after a step is acted on).
+          const fromIndex = resolveFromStep(options.fromStep, flatSteps);
+          executor.jumpToStep(fromIndex);
           sessionManager.updateSessionFromExecutor(
             session.id,
             executor.getState(),
           );
           console.log(
-            `⏭  Starting at step ${options.fromStep} — earlier steps recorded as skipped.\n`,
+            `⏭  Starting at ${stepRef(toPositioned(flatSteps), fromIndex)} — earlier steps recorded as skipped.\n`,
           );
         }
         const logPath = await this.runInteractiveStepLoop(
@@ -366,23 +842,31 @@ class OperationRunner {
           captureBackend,
           flatSteps,
           options.requireEvidence !== false,
+          focusPic,
+          options.skipOthers !== false,
+          targetEnv,
         );
         executor.finalizeOperation();
 
         if (options.report && logPath) {
           mkdirSync(options.report, { recursive: true });
+          const format = options.reportFormat ?? 'markdown';
           const reportFile = join(
             options.report,
-            `samaritan-${session.id}-report.md`,
+            `samaritan-${session.id}-report${REPORT_EXTENSIONS[format]}`,
           );
-          // The canonical report.md was already written beside the operation;
-          // --report just places an extra copy. Copy it rather than rebuild it.
-          const runReport = getRunReportPath(absFile, session.id);
-          if (existsSync(runReport)) {
-            copyFileSync(runReport, reportFile);
-          } else {
-            writeFileSync(reportFile, generateReport(logPath), 'utf-8');
-          }
+          // The canonical report.md is beside the operation; --report places
+          // an extra copy. Rendered for ITS directory, so links to evidence
+          // files (stored in the run directory) still open from there; HTML
+          // embeds the images instead.
+          writeFileSync(
+            reportFile,
+            generateReport(logPath, {
+              linkFrom: resolve(options.report),
+              format,
+            }),
+            'utf-8',
+          );
           console.log(`📄 Report: ${reportFile}`);
         }
 
@@ -392,6 +876,14 @@ class OperationRunner {
           captureBackend.teardown();
         }
         tmuxSession?.teardown();
+      } else if (options.dryRun) {
+        // Dry run: say what each step would do, with the run's variables.
+        // Nothing is run or sent to a pane.
+        dryRunPlan = buildDryRunPlan(flatSteps, resolvedVars);
+        console.log('▶️  Dry run: no command is run or sent to a pane.\n');
+        console.log(`📝 Plan for '${targetEnv}':`);
+        for (const line of dryRunPlan.lines) console.log(line);
+        await executor.execute();
       } else {
         console.log('▶️  Starting operation execution...\n');
         console.log(
@@ -411,7 +903,16 @@ class OperationRunner {
           console.log(
             `   Steps: ${finalState.totalSteps}  Skipped: ${finalState.skippedSteps}`,
           );
+          await this.reportDryRunChecks(
+            absFile,
+            targetEnv,
+            options.group,
+            dryRunPlan,
+          );
         } else {
+          // Kept although an interactive run also prints the 🎉 line from
+          // the operation_completed event: a non-interactive (--auto-approve)
+          // run prints only this one, and scripts grep for it.
           console.log('\n✅ Operation completed successfully!');
         }
       } else if (finalState.status === 'paused') {
@@ -451,19 +952,33 @@ class OperationRunner {
       console.error(`\n❌ Operation failed: ${error.message}`);
 
       const currentSession = sessionManager.getSession(session.id);
-      if (currentSession) {
+      if (currentSession && !options.dryRun) {
         console.log(`\n🔄 Resume from where you left off:`);
         console.log(`   samaritan resume ${session.id}`);
       }
 
       throw error;
+    } finally {
+      // A dry run ran nothing: keep it out of `sessions` (it was listed as a
+      // completed run) and out of `resume`.
+      if (options.dryRun) deletePersistedSession(session.id);
     }
   }
 
   async resumeSession(
-    sessionId: string,
+    sessionIdOrPrefix: string,
     options: ResumeOptions,
   ): Promise<void> {
+    // `resume 3f2a9c1e`: a unique leading part of the id, like a short hash.
+    const byPrefix = sessionManager.getSession(sessionIdOrPrefix)
+      ? undefined
+      : resolveSessionIdPrefix(
+          sessionIdOrPrefix,
+          listSavedSessions().map((s) => s.id),
+        );
+    if (byPrefix && 'error' in byPrefix) throw new Error(byPrefix.error);
+    const sessionId =
+      byPrefix && 'id' in byPrefix ? byPrefix.id : sessionIdOrPrefix;
     console.log(`🔄 Resuming session: ${sessionId}`);
 
     // getSession now checks in-memory then file-based persistence
@@ -497,39 +1012,114 @@ class OperationRunner {
     console.log(`   Operation: ${session.operation_id}`);
     console.log(`   File: ${session.operation_file}`);
     console.log(`   Environment: ${session.environment}`);
-    console.log(`   Resuming at step: ${session.current_step_index + 1}`);
+    if (session.group) console.log(`   Group: ${session.group}`);
     console.log(`   Progress: ${session.completion_percentage || 0}%`);
     console.log(
       `   Status: ${SessionUtils.getSessionStatusEmoji(session.status)} ${session.status}`,
     );
 
-    const operation = await this.parseOperationFile(session.operation_file);
+    // Focus is NOT persisted on the session — re-supply `--pic` on resume.
+    const resumeFocusPic = resolveFocusPic(options.pic);
+    if (resumeFocusPic) {
+      console.log(
+        `🎯 Focus: ${resumeFocusPic}${options.skipOthers === false ? ' (showing all steps)' : ' (other operators’ steps auto-skipped)'}`,
+      );
+    }
+
+    // Same group as the original run: the step list (and so every recorded
+    // step index) depends on it.
+    const operation = await this.parseOperationFile(
+      session.operation_file,
+      session.group,
+    );
 
     const context = {
       operationId: session.operation_id,
       environment: session.environment,
       variables: session.variables || {},
-      operator: session.operator || process.env.USER || 'unknown',
+      operator: session.operator || currentOperator(),
       sessionId: session.id,
       dryRun: false,
       autoMode: session.mode === 'automatic',
     };
 
-    const { flatSteps, execOperation } = this.prepareFlatOperation(operation);
+    this.assertConditions(
+      operation,
+      session.environment,
+      context.variables,
+      session.operation_file,
+    );
+    const { flatSteps, execOperation } = this.prepareFlatOperation(
+      operation,
+      session.environment,
+      context.variables,
+    );
+
+    // The run so far, from its event log. Its step indices only mean
+    // something against the step list it was recorded for: refuse to resume
+    // when the runbook was edited so that a recorded step, or the step to
+    // resume at, now sits at another position (a real run skipped a step
+    // that never ran). Checked before anything is attached or spawned.
+    const priorEvents = readRunEvents(session.operation_file, session.id);
+    const startIndex =
+      options.fromStep !== undefined
+        ? resolveFromStep(options.fromStep, flatSteps)
+        : session.current_step_index;
+    const mismatches = runbookMismatches(
+      priorEvents,
+      recordedStepsOf(flatSteps),
+      startIndex,
+    );
+    if (mismatches.length > 0) {
+      throw new Error(
+        runbookChangedMessage(
+          mismatches,
+          session.operation_file,
+          session.environment,
+          session.group,
+          mismatches.find((m) => m.index === startIndex)?.recorded ??
+            flatSteps[startIndex]?.step.name,
+        ),
+      );
+    }
+
     const executor = new OperationExecutor(execOperation, context);
+    executor.excludeSteps(envFilteredIndices(flatSteps));
     sessionManager.associateExecutor(session.id, executor);
 
     this.setupEventHandlers(executor, { verbose: options.verbose });
 
+    const resumeMode: ExecutionMode =
+      (session.mode as ExecutionMode | undefined) ?? 'sidecar';
+    // Same precedence as `run`: a sidecar run attached to the operator's pane
+    // (`--attach` / `[t]`, saved on the session, or `resume --attach`)
+    // re-attaches it — it must not come back on spawned `sessions:` windows.
+    const attachTarget =
+      resumeMode === 'sidecar'
+        ? (options.attach ?? session.attach_target)
+        : undefined;
+
     // Bootstrap tmux if the operation uses sessions
     let tmuxSession: TmuxSession | undefined;
-    if (operation.sessions && Object.keys(operation.sessions).length > 0) {
+    if (
+      !attachTarget &&
+      operation.sessions &&
+      Object.keys(operation.sessions).length > 0
+    ) {
       console.log('\n🖥️  Bootstrapping tmux sessions...');
       try {
         tmuxSession = await bootstrapSessions(session.id, operation.sessions);
         console.log(
-          `   Sessions: ${Object.keys(operation.sessions).join(', ')}\n`,
+          `   Sessions: ${Object.keys(operation.sessions).join(', ')}`,
         );
+        if (resumeMode === 'sidecar') {
+          for (const line of attachHintLines(
+            `samaritan-${session.id}`,
+            !!process.env.TMUX,
+          ))
+            console.log(`   ${line}`);
+        }
+        console.log('');
       } catch (err: any) {
         console.warn(
           `⚠️  tmux bootstrap failed (${err.message}); continuing without tmux.\n`,
@@ -537,15 +1127,49 @@ class OperationRunner {
       }
     }
 
-    console.log('\n▶️  Resuming operation execution...\n');
-    const startIndex =
-      options.fromStep !== undefined
-        ? options.fromStep - 1
-        : session.current_step_index;
-    executor.resumeFromIndex(startIndex);
+    // Sidecar: re-attach the pane the run was capturing from (`--attach` /
+    // `[t]`, saved on the session), or the one given with `resume --attach`.
+    let captureBackend: CaptureBackend | undefined = tmuxSession;
+    if (attachTarget) {
+      captureBackend = attachSidecarPane(
+        session.id,
+        attachTarget,
+        options.attach ? 'Attached' : 'Re-attached',
+        operation.sessions,
+      );
+      if (!captureBackend) {
+        console.warn(
+          options.attach
+            ? `⚠️  --attach target "${attachTarget}" is not a valid tmux pane; continuing without capture.\n`
+            : `⚠️  Saved tmux pane "${attachTarget}" no longer exists — press [t] to attach a pane for [v] verify.\n`,
+        );
+      }
+    }
 
-    const resumeMode: ExecutionMode =
-      (session.mode as ExecutionMode | undefined) ?? 'sidecar';
+    console.log(
+      `\n▶️  Resuming at ${stepRef(toPositioned(flatSteps), startIndex)}\n`,
+    );
+    // Each earlier step keeps the status the run recorded (a skipped step
+    // stays skipped, so `needs` still gates on it); env-filtered steps are
+    // excluded from the counts, as in an uninterrupted run.
+    const recap = interruptedStepRecap(priorEvents, startIndex);
+    // Stopped while a prerequisite (or a [b] re-run) ran out of order: pick
+    // it up again and still come back to the step that was waiting for it.
+    // `--from-step` is an explicit restart point: nothing to come back to.
+    const returns =
+      options.fromStep === undefined
+        ? pendingReturns(priorEvents, startIndex)
+        : [];
+    executor.resumeFromIndex(startIndex, recordedStatusOf(priorEvents), {
+      recordedUpTo: Math.max(startIndex, ...returns.map((f) => f.to)),
+      pending: returns.map((f) => f.revisiting),
+    });
+    const waitingFor = returns.at(-1);
+    if (waitingFor && waitingFor.revisiting === startIndex)
+      console.log(
+        `   Then back to ${stepRef(toPositioned(flatSteps), waitingFor.to)}${waitingFor.needs ? ' (it needs this step)' : ''}.\n`,
+      );
+
     await this.runInteractiveStepLoop(
       executor,
       operation,
@@ -553,11 +1177,19 @@ class OperationRunner {
       context.variables,
       resumeMode,
       tmuxSession,
-      tmuxSession,
+      captureBackend,
       flatSteps,
       options.requireEvidence !== false,
+      resumeFocusPic,
+      options.skipOthers !== false,
+      session.environment,
+      recap || returns.length > 0 ? { recap, returns } : undefined,
     );
     executor.finalizeOperation();
+    // Capture backend first (never kills the operator's pane), then spawn-own.
+    if (captureBackend && captureBackend !== tmuxSession) {
+      captureBackend.teardown();
+    }
     tmuxSession?.teardown();
 
     if (executor.getState().status === 'cancelled') {
@@ -571,56 +1203,156 @@ class OperationRunner {
     }
   }
 
-  private prepareFlatOperation(operation: Operation): {
-    flatSteps: FlatStep[];
-    execOperation: Operation;
-  } {
-    const flatSteps = flattenStepsForExecution(operation.steps);
-    return {
-      flatSteps,
-      execOperation: { ...operation, steps: flatSteps.map((f) => f.step) },
-    };
+  /**
+   * After a dry run: the checks `validate --env` runs (lint rules included),
+   * then a statement of what the dry run did and did not check. An error
+   * sets exit code 1; warnings do not (as in `validate`).
+   */
+  private async reportDryRunChecks(
+    absFile: string,
+    targetEnv: string,
+    group: string | undefined,
+    plan: DryRunPlan | undefined,
+  ): Promise<void> {
+    const check = await new OperationValidator().validateFile(absFile, {
+      env: targetEnv,
+      group,
+      quiet: true,
+    });
+    if (check.errors.length > 0) {
+      console.log('\n❌ Errors:');
+      for (const error of check.errors) console.log(`   ${error}`);
+    }
+    if (check.warnings.length > 0) {
+      console.log('\n⚠️  Warnings:');
+      for (const warning of check.warnings) console.log(`   ${warning}`);
+    }
+    console.log('');
+    for (const line of dryRunCoverageLines({
+      environment: targetEnv,
+      steps: plan?.steps ?? 0,
+      errors: check.errors.length,
+      warnings: check.warnings.length,
+      unresolved: plan?.unresolved.length ?? 0,
+    })) {
+      console.log(line);
+    }
+    if (check.errors.length > 0) process.exitCode = 1;
   }
 
   /**
-   * Fallback for run-time-only variables (e.g. a report date) that weren't
-   * supplied via --var or the environment config: prompt for each once, up
-   * front, when attached to a real terminal. Gated on process.stdin.isTTY
-   * (not just "interactive mode") so an unattended/CI run that forgot a
-   * --var still gets the old warn-and-continue behavior instead of hanging
-   * on a prompt nobody can answer. Mutates `vars` in place so the answers
-   * flow into the session, report, and step rendering with no other changes.
+   * Run-time-only variables (a report date, a ticket) that neither the
+   * operation nor `--var` defines: ask for each once, before the run starts,
+   * when a person is at the terminal. Only on a TTY and only for an
+   * interactive run, so an unattended run that forgot a `--var` keeps the
+   * warn-and-continue behaviour instead of waiting on a question nobody can
+   * answer; `--no-prompt` turns it off. Answers go into `vars`, so the
+   * session, `session_start`, the steps and the report all use them. An
+   * empty answer leaves the variable undefined.
    */
   private async promptForMissingVariables(
-    execOperation: Operation,
+    operation: Operation,
+    targetEnv: string,
     vars: Record<string, any>,
     mode: ExecutionMode,
     options: RunOptions,
   ): Promise<void> {
-    const isInteractive =
+    const interactive =
       mode !== 'automatic' && !options.autoApprove && !options.dryRun;
-    if (!isInteractive || !process.stdin.isTTY || options.prompt === false) {
+    if (!interactive || !process.stdin.isTTY || options.prompt === false)
       return;
-    }
-
-    const missing = collectUnresolvedVars(execOperation, vars);
+    const { flatSteps } = this.prepareFlatOperation(operation, targetEnv, vars);
+    const missing = collectUnresolvedVars(
+      {
+        steps: flatSteps.filter((f) => !f.filteredByEnv).map((f) => f.step),
+        rollback: operation.rollback,
+      },
+      { ...getBuiltinVariables({ startTime: new Date() }), ...vars },
+      { recurse: false },
+    );
     if (missing.length === 0) return;
-
     console.log(
-      '📝 This operation references variable(s) not supplied via --var or environment config:',
+      '📝 This run uses variable(s) that nothing defines (variables:, --var). Enter a value, or leave it empty to keep it unresolved:',
     );
     const rl = createReadlineInterface({
       input: process.stdin,
       output: process.stdout,
     });
-    const question = (prompt: string): Promise<string> =>
-      new Promise((resolve) => rl.question(prompt, resolve));
-    for (const name of missing) {
-      const answer = (await question(`   ${name} = `)).trim();
-      if (answer !== '') vars[name] = answer;
+    try {
+      for (const name of missing) {
+        const answer = await new Promise<string>((resolve) =>
+          rl.question(`   ${name} = `, resolve),
+        );
+        if (answer.trim() !== '') vars[name] = answer.trim();
+      }
+    } finally {
+      rl.close();
     }
-    rl.close();
     console.log('');
+  }
+
+  /**
+   * Fail closed before anything starts: every `if:` must parse, name steps
+   * that exist and run earlier, and read only variables this run defines
+   * (`--var` included). A condition that passed here cannot fail on an
+   * unknown name half way through the run.
+   */
+  private assertConditions(
+    operation: Operation,
+    targetEnv: string,
+    vars: Record<string, any>,
+    file: string,
+  ): void {
+    const { flatSteps } = this.prepareFlatOperation(operation, targetEnv, vars);
+    const errors = checkConditionSites(
+      conditionSitesForRun(operation, flatSteps, targetEnv, vars),
+      { undefinedVar: 'error', file },
+    ).filter((issue) => issue.severity === 'error');
+    if (errors.length > 0) {
+      throw new Error(
+        `The run cannot start: ${errors.length} step condition(s) cannot be evaluated\n${errors.map((e) => `  ${e.message}`).join('\n')}`,
+      );
+    }
+  }
+
+  private prepareFlatOperation(
+    operation: Operation,
+    targetEnv: string,
+    vars: Record<string, any>,
+  ): {
+    flatSteps: FlatStep[];
+    execOperation: Operation;
+  } {
+    // All steps are included in flatSteps (with filteredByEnv flag) so that
+    // authored step numbers are stable — `--from-step N` always means the Nth
+    // step the author wrote, not the Nth step after env filtering.
+    // A run always has one environment (and one group), so every `${VAR}` in
+    // a step NAME can be resolved up front: the heading, `Next :`, the [b]/[j]
+    // picker, `step_start` and so report.md all show `Deploy web-server`, not
+    // `Deploy ${APP}`. The authored name is kept for `needs` matching.
+    // `operation` comes from `parseOperationFile`, which already applied
+    // `withInheritedSessions`: a sub-step's or rollback entry's `session` is
+    // the one `[p]` uses, the manual shows and lint checks.
+    const flatSteps = flattenAndMarkForEnv(operation.steps, targetEnv).map(
+      (flat) => {
+        const name = substituteVariables(
+          flat.step.name,
+          vars,
+          flat.step.variables,
+        );
+        return name === flat.step.name
+          ? flat
+          : {
+              ...flat,
+              authoredName: flat.step.name,
+              step: { ...flat.step, name },
+            };
+      },
+    );
+    return {
+      flatSteps,
+      execOperation: { ...operation, steps: flatSteps.map((f) => f.step) },
+    };
   }
 
   private async runInteractiveStepLoop(
@@ -633,15 +1365,86 @@ class OperationRunner {
     captureBackend: CaptureBackend | undefined,
     flatSteps: FlatStep[],
     requireEvidence: boolean,
+    focusPic: string | undefined,
+    skipOthers: boolean,
+    targetEnv: string,
+    /** `resume` only: the step the run stopped on, and what was done on it. */
+    resumed?: { recap?: InterruptedStepRecap; returns?: ReturnFrame[] },
   ): Promise<string> {
     const rl = createReadlineInterface({
       input: process.stdin,
       output: process.stdout,
     });
+    // readline (terminal mode) echoes and edits the line itself, which needs
+    // raw mode. The single-key readers leave the terminal cooked, where the
+    // kernel echoed the answer too: every typed answer showed up twice.
     const question = (prompt: string): Promise<string> =>
-      new Promise((resolve) => rl.question(prompt, resolve));
+      new Promise((resolve) => {
+        const tty = !!process.stdin.isTTY;
+        if (tty) process.stdin.setRawMode(true);
+        rl.question(prompt, (answer) => {
+          if (tty) process.stdin.setRawMode(false);
+          resolve(answer);
+        });
+      });
+    // stdin reached EOF (piped/scripted input): no further prompt can be read.
+    let rlClosed = false;
+    rl.on('close', () => {
+      rlClosed = true;
+    });
+
+    // Single-key confirmation (y fires immediately on a TTY — no Enter).
+    const confirmKey = async (prompt: string): Promise<boolean> => {
+      const ans = (await readActionKey(CONFIRM_KEYS, prompt))
+        .trim()
+        .toLowerCase();
+      return ans === 'y' || ans === 'yes';
+    };
 
     if (process.stdin.isTTY) emitKeypressEvents(process.stdin);
+
+    // A single-letter abort (`q`, `a` in a rollback) only asks: a stray key
+    // after "any key: stop waiting" used to end the run. `y` aborts; Enter,
+    // `n` or any other key keeps everything as it was. Closed stdin (piped
+    // input that ended) has no one left to answer: it aborts, as before, so
+    // the run is saved and resumable instead of spinning on EOF.
+    // A `[y/N]` question where every key answers on press: only `y` / `yes`
+    // is Yes; Enter, `n` or any other key is No. Used where the key that
+    // lands here may be a stray one. `undefined` = stdin closed (piped input
+    // that ended), so no one can answer: the caller picks the safe side.
+    const askDefaultNo = async (
+      prompt: string,
+    ): Promise<boolean | undefined> => {
+      if (rlClosed) return undefined;
+      let onClose = (): void => {};
+      const closed = new Promise<undefined>((resolve) => {
+        onClose = () => resolve(undefined);
+        rl.once('close', onClose);
+      });
+      const answer = await Promise.race([
+        readActionKey(ABORT_KEY_ANSWERS, prompt),
+        closed,
+      ]);
+      rl.removeListener('close', onClose);
+      return answer === undefined ? undefined : abortConfirmed(answer);
+    };
+    const confirmAbort = async (target: AbortTarget): Promise<boolean> => {
+      const prompt = `    ${abortPrompt(target)}`;
+      const yes = await askDefaultNo(prompt);
+      if (yes === undefined) {
+        console.log(`${prompt}(stdin closed — no one to answer: aborting)`);
+        return true;
+      }
+      if (!yes) console.log(`    ${abortDeclinedMessage(target)}`);
+      return yes;
+    };
+    // True when `choice` (an abort at this bar) may go ahead: a typed word
+    // acts at once, a single letter only after `y`.
+    const abortGoesAhead = async (
+      choice: string,
+      target: AbortTarget,
+    ): Promise<boolean> =>
+      !abortNeedsConfirm(choice) || (await confirmAbort(target));
 
     // Single-char action keys that fire immediately without pressing Enter.
     // Multi-char words (abort, approve, reject) still require Enter — intentional.
@@ -653,16 +1456,27 @@ class OperationRunner {
       'v',
       't',
       'p',
+      'y',
       'b',
       'j',
       's',
       'r',
       'g',
       'q',
+      '?',
+      '!',
     ]);
 
-    const readActionKey = (): Promise<string> => {
-      if (!process.stdin.isTTY) return question('  > ');
+    // When the last bare Enter was acted on, for the double-Enter debounce.
+    let lastBareEnterAt = 0;
+
+    // `immediate` = keys that fire on press without Enter (default: the action
+    // bar's); `prompt` = what to print before reading.
+    const readActionKey = (
+      immediate: ReadonlySet<string> = IMMEDIATE_ACTION_CHARS,
+      prompt = '  > ',
+    ): Promise<string> => {
+      if (!process.stdin.isTTY) return question(prompt);
 
       rl.pause();
       // Readline keeps its own keypress listener attached even while paused —
@@ -681,12 +1495,30 @@ class OperationRunner {
       // the last live handle — without an explicit resume the event loop
       // drains and the process exits silently at the prompt.
       process.stdin.resume();
-      process.stdout.write('  > ');
+      process.stdout.write(prompt);
 
       return new Promise((resolve) => {
         let buffer = '';
+        let settled = false;
+
+        // Keys typed in one burst arrive as ONE chunk and are emitted
+        // synchronously ("v\r"). Restoring readline's listener right away
+        // handed the rest of the chunk to readline, so the Enter of a fast
+        // `v⏎` vanished while a slower one meant "done" (#116). Stay attached
+        // until the chunk has been emitted, discarding the type-ahead, and
+        // clean up before the caller's continuation runs.
+        const finish = (value: string) => {
+          settled = true;
+          // Only CONSECUTIVE Enters count as a double press: any other key
+          // (r, then a rollback choice, …) means the operator moved on.
+          if (value !== '') lastBareEnterAt = 0;
+          process.stdout.write('\n');
+          queueMicrotask(cleanup);
+          resolve(value);
+        };
 
         const handler = (ch: string | undefined, key: any) => {
+          if (settled) return;
           if (key?.ctrl && key.name === 'c') {
             // Restore the terminal, then route through the single SIGINT
             // handler so Ctrl+C SAVES (pauses + resume hint) instead of
@@ -697,9 +1529,23 @@ class OperationRunner {
             return;
           }
           if (key?.name === 'return' || key?.name === 'enter') {
-            cleanup();
-            process.stdout.write('\n');
-            resolve(buffer);
+            if (buffer === '') {
+              // A second bare Enter right after one that was acted on (e.g.
+              // the ↵ that completed the previous step) would silently
+              // complete whatever just rendered. Ignore it, visibly.
+              const now = Date.now();
+              if (
+                lastBareEnterAt &&
+                now - lastBareEnterAt < ENTER_DEBOUNCE_MS
+              ) {
+                process.stdout.write(
+                  `\n    ↩  Enter ignored: pressed twice within ${ENTER_DEBOUNCE_MS} ms. Press ↵ again if you meant it.\n${prompt}`,
+                );
+                return;
+              }
+              lastBareEnterAt = now;
+            }
+            finish(buffer);
             return;
           }
           if (key?.name === 'backspace' && buffer.length > 0) {
@@ -711,11 +1557,7 @@ class OperationRunner {
           const c = ch.toLowerCase();
           buffer += c;
           process.stdout.write(c);
-          if (buffer.length === 1 && IMMEDIATE_ACTION_CHARS.has(c)) {
-            cleanup();
-            process.stdout.write('\n');
-            resolve(c);
-          }
+          if (buffer.length === 1 && immediate.has(c)) finish(c);
         };
 
         const cleanup = () => {
@@ -731,10 +1573,244 @@ class OperationRunner {
       });
     };
 
+    // A prompt that takes a multi-line paste as ONE answer (evidence text,
+    // notes). `question()` ends at the first newline: the rest of a pasted
+    // block was read by the next prompt and then by the action bar, where a
+    // one-letter line fired that action key. Bracketed paste is switched on
+    // while reading; without it a paste is one burst of keys, so an Enter
+    // only submits once nothing follows it. Returns undefined on Esc.
+    const readMultiline = (
+      prompt: string,
+      // Resolve with CLIPBOARD_KEY when Ctrl+V is pressed on an empty prompt.
+      opts: { clipboardKey?: boolean } = {},
+    ): Promise<string | undefined> => {
+      if (!process.stdin.isTTY) return question(prompt);
+
+      rl.pause();
+      const suspended = process.stdin.listeners('keypress').slice() as Array<
+        (...args: any[]) => void
+      >;
+      for (const listener of suspended) {
+        process.stdin.removeListener('keypress', listener);
+      }
+      process.stdin.setRawMode(true);
+      process.stdin.resume();
+      process.stdout.write(`${BRACKETED_PASTE_ON}${prompt}`);
+
+      return new Promise((resolve) => {
+        const buffer = new MultilineBuffer();
+        let settled = false;
+        let pendingEnter: NodeJS.Timeout | undefined;
+
+        const cleanup = () => {
+          process.stdin.removeListener('keypress', handler);
+          for (const listener of suspended) {
+            process.stdin.on('keypress', listener);
+          }
+          process.stdout.write(BRACKETED_PASTE_OFF);
+          process.stdin.setRawMode(false);
+          rl.resume();
+        };
+        const finish = (value: string | undefined) => {
+          settled = true;
+          if (pendingEnter) clearTimeout(pendingEnter);
+          lastBareEnterAt = 0;
+          process.stdout.write('\n');
+          queueMicrotask(cleanup);
+          resolve(value);
+        };
+
+        const handler = (ch: string | undefined, key: any) => {
+          if (settled) return;
+          if (pendingEnter) {
+            // More keys right behind an Enter: it was a line of a paste.
+            clearTimeout(pendingEnter);
+            pendingEnter = undefined;
+            process.stdout.write(buffer.newline());
+          }
+          const result = buffer.feed(ch, key);
+          switch (result.action) {
+            case 'more':
+              if (result.echo) process.stdout.write(result.echo);
+              return;
+            case 'enter':
+              pendingEnter = setTimeout(
+                () => finish(buffer.text),
+                PASTE_BURST_MS,
+              );
+              return;
+            case 'submit':
+              finish(buffer.text);
+              return;
+            case 'cancel':
+              finish(undefined);
+              return;
+            case 'clipboard':
+              if (opts.clipboardKey) finish(CLIPBOARD_KEY);
+              return;
+            case 'interrupt':
+              settled = true;
+              cleanup();
+              process.kill(process.pid, 'SIGINT');
+              return;
+          }
+        };
+
+        process.stdin.on('keypress', handler);
+      });
+    };
+
     const state = executor.getState();
     const logger = createEventLogger(state.context.sessionId, operationFile);
     console.log(`📝 Audit log: ${logger.path}`);
+
+    // The last [p] paste (forward or rollback). Kept across step changes on
+    // purpose: [p] never presses Enter, so the text stays on the pane's input
+    // line until the operator runs or clears it. A later [p] would append to
+    // it (`echo aecho b`), and ↵ would mark a never-run step done (#115).
+    let lastPaste: PendingPaste | undefined;
+    // The last command `[y]` / `[!]` started, until its pane is seen back at
+    // the prompt it was pasted at. "any key: stop waiting" hands the bar back
+    // while it still runs (a `read` prompt, a silent `read -s`, a long
+    // rollout): a stray `!` / `p` then pasted the NEXT command into that
+    // program and could press Enter on it, and a stray ↵ / `s` marked the
+    // step done or skipped. `stillRunning` asks first.
+    let lastRun:
+      | {
+          backend: CaptureBackend;
+          sessionName: string;
+          watch: RunWatch;
+          where: string;
+        }
+      | undefined;
+    // Is the last `[y]` command still in front in this pane (`where`: only
+    // when it was started from that step / rollback entry)? Forgets it once
+    // the pane is back at its prompt.
+    const stillRunning = (
+      backend: CaptureBackend | undefined,
+      sessionName: string,
+      where?: string,
+    ): boolean => {
+      const run = lastRun;
+      if (!run || run.backend !== backend || run.sessionName !== sessionName)
+        return false;
+      if (!paneLooksBusy(run.watch, backend.paneState?.(sessionName))) {
+        lastRun = undefined;
+        return false;
+      }
+      return where === undefined || run.where === where;
+    };
+    // The p → y → ↵ legend prints once per run (sidecarFlowLegend).
+    let flowLegendShown = false;
+    // `resume`: the interrupted step's recap prints once, not on [b] back.
+    let resumedRecapShown = false;
+    // `resume`: the scrollback check of the interrupted step runs once.
+    let resumedVerifyDone = false;
+
+    /** Refuse a new [p] while an earlier paste is still un-run. */
+    const blockedByUnrunPaste = (indent = '    '): boolean => {
+      const stale = unrunPaste(lastPaste);
+      if (!stale) return false;
+      console.log(
+        `${indent}⚠️  ${stale.backend.describeTarget(stale.sessionName)} still has an earlier paste on its input line, not run: ${pastePreview(stale.command)}`,
+      );
+      console.log(
+        `${indent}   Run it or clear it there (Ctrl+U), then [p] again. Nothing pasted.`,
+      );
+      return true;
+    };
+
+    /**
+     * Before ↵ done: when THIS step's (or rollback entry's) paste was never
+     * run, say so and ask. `false` = go back to the bar.
+     */
+    const confirmDoneWithUnrunPaste = async (
+      site: StepSite,
+      indent = '    ',
+    ): Promise<boolean> => {
+      const stale = unrunPaste(lastPaste);
+      if (!stale || stale.where !== site.where) return true;
+      console.log(
+        `\n${indent}⚠️  The command pasted into ${stale.backend.describeTarget(stale.sessionName)} was not run. It is still on the pane's input line: ${pastePreview(stale.command)}`,
+      );
+      if (!(await confirmKey(`${indent}Mark done anyway? [y / n=go back]: `))) {
+        return false;
+      }
+      logger.emit({
+        type: 'user_input',
+        action: 'paste_not_run',
+        ...site.tag,
+        actor: state.context.operator,
+        command: stale.command,
+      });
+      return true;
+    };
+
+    /**
+     * `confirm:` gate — a check the operator made OUTSIDE the pane (dashboard,
+     * browser, another operator). Asked before ↵ completes the step or the
+     * rollback entry. `y` records who confirmed, when and the typed result
+     * (`confirmed_out_of_band`); `n` records the refusal and returns to the
+     * bar. `false` = not confirmed, stay on the bar.
+     */
+    const askConfirm = async (
+      site: StepSite,
+      confirm: ResolvedConfirm | undefined,
+    ): Promise<boolean> => {
+      if (!confirm) return true;
+      const base = {
+        type: 'user_input' as const,
+        ...site.tag,
+        actor: state.context.operator,
+        prompt: confirm.prompt,
+      };
+      console.log(`\n    ☑️  Confirm: ${confirm.prompt}`);
+      if (!(await confirmKey('    Confirmed? [y / n=not yet]: '))) {
+        logger.emit({ ...base, action: 'confirm_declined' });
+        console.log(
+          '    ↩  Not confirmed — not marked done. Check again, or skip / roll back.',
+        );
+        return false;
+      }
+      let result = (await readMultiline(confirmResultPrompt(confirm)))?.trim();
+      if (confirm.result === 'required' && result === '') {
+        // An empty answer is usually a stray ↵: ask once more before
+        // sending the operator back through ↵ + y.
+        console.log('    ⚠️  A result is required here. Esc goes back.');
+        result = (await readMultiline(confirmResultPrompt(confirm)))?.trim();
+      }
+      if (confirm.result === 'required' && !result) {
+        console.log(
+          '    ⚠️  This step needs the result you saw (a value, a link, a line of text). Not marked done.',
+        );
+        return false;
+      }
+      logger.emit({
+        ...base,
+        action: 'confirmed_out_of_band',
+        ...(result ? { result } : {}),
+      });
+      console.log(`    ☑️  Confirmed by ${state.context.operator}.`);
+      return true;
+    };
     const sessionState = new SessionState();
+
+    // Fixed run-start time for RUN_START_* / ELAPSED_TIME built-in variables.
+    // Sourced from the persisted session so `resume` reports the ORIGINAL start
+    // (guarded new Date(...) for older session files); falls back to now.
+    const persistedStart = sessionManager.getSession(
+      state.context.sessionId,
+    )?.started_at;
+    const runStartedAt = persistedStart ? new Date(persistedStart) : new Date();
+
+    // Step dependency graph (from `needs`) over the flat step list the loop
+    // iterates. Drives forward-gating and dependents-aware [r] rollback. Built
+    // once; the topology never changes during a run. v1 honors `needs` on
+    // TOP-LEVEL steps only (matching validate), so sub-step entries (labels with
+    // a letter suffix, e.g. "1a") have their outgoing needs cleared here.
+    const depGraph = depGraphOf(flatSteps);
+    const stepIsCompleted = (idx: number): boolean =>
+      executor.getState().steps[idx]?.status === 'completed';
 
     // Persist progress after each interactive step action. The executor emits
     // step_completed BEFORE it advances currentStepIndex, so the event-driven
@@ -745,6 +1821,10 @@ class OperationRunner {
       sessionManager.updateSessionFromExecutor(
         state.context.sessionId,
         executor.getState(),
+      );
+      sessionManager.setCurrentStepLabel(
+        state.context.sessionId,
+        flatSteps[executor.getState().currentStepIndex]?.label,
       );
       // Fold the durable event log into a structured per-step record on the
       // session JSON, so the persisted session carries step input/output/
@@ -760,7 +1840,7 @@ class OperationRunner {
     // log it to the audit stream, and persist an ApprovalRecord. Shared by
     // both branches so the audit/approval shape stays in one place.
     const recordApprovalDecision = async (
-      stepIndex: number,
+      site: StepSite,
       step: { id?: string },
       approved: boolean,
     ): Promise<void> => {
@@ -768,12 +1848,12 @@ class OperationRunner {
       logger.emit({
         type: 'user_input',
         action: approved ? 'approved' : 'rejected',
-        step: stepIndex,
+        ...site.tag,
         actor: state.context.operator,
         ...(rationale ? { rationale } : {}),
       });
       sessionManager.addApprovalRecord(state.context.sessionId, {
-        step_id: step.id ?? String(stepIndex),
+        step_id: site.context ? site.key : (step.id ?? String(site.index)),
         approver: state.context.operator,
         approved,
         timestamp: new Date(),
@@ -785,6 +1865,15 @@ class OperationRunner {
       type: 'session_start',
       op: operationFile,
       total_steps: state.totalSteps,
+      // Which runbook this run is: one file holds several (environments x
+      // groups), so the file path alone does not identify the report.
+      operation: operation.name,
+      environment: targetEnv,
+      ...(operation.group ? { group: operation.group } : {}),
+      // The flat step list this run walks. Events address steps by index
+      // only: `resume` and `report merge` compare against it to refuse a
+      // runbook whose steps moved under the recorded ones.
+      steps: recordedStepsOf(flatSteps),
     });
 
     if (tmuxSession && operation.sessions) {
@@ -803,6 +1892,11 @@ class OperationRunner {
       sessionState.capture(key, String(value));
     }
 
+    // `run.advance_on_pass`: a verify PASS completes the step (the remaining
+    // gates — evidence, confirm — still ask). Off by default.
+    const advanceOnPass = operation.run?.advance_on_pass ?? false;
+    // The step (site key) whose latest [v] passed, for advance_on_pass.
+    let verifyPassedStep: string | undefined;
     const autoSend = operation.run?.auto_send ?? false;
     const autoExec = operation.run?.auto_exec ?? false;
 
@@ -832,12 +1926,293 @@ class OperationRunner {
 
     // Mutable capture reference — allows [t] to swap backends mid-run.
     // stepOffset is per-step and re-baselined at the start of each step or on attach.
+    // `interrupted` is set when the pane's pipe was found closed or taken over
+    // (and re-attached) during the current step: output since stepOffset is
+    // then incomplete, so reads fall back to the pane's scrollback.
     const captureRef: {
       backend: CaptureBackend | undefined;
       stepOffset: number;
+      interrupted: boolean;
+      // The command-delivery anchor for the current step, recorded when [p]
+      // pastes the command (before the paste lands). [v] judges only output
+      // AFTER it: text from an earlier attempt of this step — or a resumed run
+      // from a previous day — would otherwise trip checks like `not_contains`.
+      // `pipeOffset` is the pipe byte the paste starts at; `startLine` is the
+      // pane line (history_size + cursor_y) the paste lands on, used when the
+      // pipe slice is lost and the scrollback must be sliced instead. Cleared
+      // at step start and on [t] attach — a new pane has no paste yet.
+      pasteAnchor?: {
+        pipeOffset: number;
+        startLine?: number;
+      } & PromptReference;
     } = {
       backend: captureBackend,
       stepOffset: 0,
+      interrupted: false,
+    };
+
+    // tmux allows one pipe-pane per pane: another samaritan run attached to the
+    // same pane silently takes ours. Detect that (or a closed pipe), re-attach,
+    // and tell the operator. Returns true when the capture had to be repaired.
+    const repairCapture = (sessionName: string): boolean => {
+      const backend = captureRef.backend;
+      const check = backend?.ensureCapture?.(sessionName);
+      if (!backend || check?.status !== 'reattached') return false;
+      const cause = check.takenBy
+        ? `was taken over by ${describePaneOwner(check.takenBy)}`
+        : 'was closed';
+      console.log(
+        `    ⚠️  Capture pipe on ${backend.describeTarget(sessionName)} ${cause} — re-attached. Use one samaritan run per pane.`,
+      );
+      logger.emit({
+        type: 'capture_attach',
+        target: backend.describeTarget(sessionName),
+        actor: state.context.operator,
+        notes: `re-attached: pipe ${cause}`,
+      });
+      return true;
+    };
+
+    // [p] pastes the command into the pane; the operator then runs it (Enter
+    // in the pane, or [y] here). [v] must judge only output produced AFTER
+    // that paste — text printed by an earlier attempt of this step (e.g. a
+    // resumed run from a previous day) is stale. Recorded BEFORE the paste
+    // lands: the pipe byte it starts at, plus the pane line it lands on (the
+    // prompt row, `history_size + cursor_y`), so a verify whose pipe slice
+    // was lost can slice the scrollback from the paste point instead of
+    // guessing at a stale command echo.
+    const recordPasteAnchor = (
+      backend: CaptureBackend,
+      sessionName: string,
+      beforePaste: PaneState | undefined,
+    ): void => {
+      captureRef.pasteAnchor = {
+        pipeOffset: backend.currentOffset(sessionName),
+        startLine:
+          beforePaste !== undefined
+            ? beforePaste.historySize + beforePaste.cursorY
+            : undefined,
+        // The bare prompt the paste landed on: a failed [v] while the pane
+        // is not back at it says "may still be running" (paneLooksBusy).
+        promptRow: beforePaste?.cursorLine,
+        shell: beforePaste?.currentCommand,
+      };
+    };
+
+    // [p] → [y]: the one paste [y] may press Enter for. `where` ties it to
+    // the step / rollback entry it was pasted from, so [y] never fires a
+    // paste left over from somewhere else.
+    let armedEnter:
+      | (ArmedEnter & {
+          where: string;
+          sessionName: string;
+          backend: CaptureBackend;
+          /** Cursor row before the paste: the pane's bare prompt. */
+          promptRow?: string;
+        })
+      | undefined;
+    const sleep = (ms: number): Promise<void> =>
+      new Promise((r) => setTimeout(r, ms));
+    // Wait for the paste's echo to finish: the pipe offset unchanged for
+    // 200ms (at most ~2s). The guard's snapshot must not include a half echo.
+    const waitForPaneQuiet = async (
+      backend: CaptureBackend,
+      sessionName: string,
+    ): Promise<number> => {
+      let last = backend.currentOffset(sessionName);
+      let stableSince = Date.now();
+      const deadline = stableSince + 2000;
+      while (Date.now() < deadline) {
+        await sleep(50);
+        const now = backend.currentOffset(sessionName);
+        if (now !== last) {
+          last = now;
+          stableSince = Date.now();
+        } else if (Date.now() - stableSince >= 200) break;
+      }
+      return last;
+    };
+    /** After a [p] paste: snapshot the pane and arm [y]. True when armed. */
+    const armAfterPaste = async (
+      backend: CaptureBackend,
+      sessionName: string,
+      command: string,
+      where: string,
+      beforePaste: PaneState | undefined,
+    ): Promise<boolean> => {
+      armedEnter = undefined;
+      if (!backend.paneState || !backend.sendEnter) return false;
+      const offset = await waitForPaneQuiet(backend, sessionName);
+      const armed = armEnter(command, backend.paneState(sessionName), offset);
+      if ('reason' in armed) {
+        console.log(`    ℹ️  [y] not offered: ${armed.reason}.`);
+        return false;
+      }
+      armedEnter = {
+        ...armed,
+        where,
+        sessionName,
+        backend,
+        promptRow: beforePaste?.cursorLine,
+      };
+      return true;
+    };
+    const isArmedAt = (where: string): boolean => armedEnter?.where === where;
+    /** The attached pane `[p]` would paste into, or undefined when none. */
+    const attachedPaneTarget = (sessionName: string): string | undefined => {
+      const backend = captureRef.backend;
+      return backend?.hasTarget(sessionName) && backend.pasteCommand
+        ? backend.describeTarget(sessionName)
+        : undefined;
+    };
+    /** The attached pane takes both writes `[!]` needs (paste + guarded Enter). */
+    const paneCanRun = (sessionName: string): boolean => {
+      const backend = captureRef.backend;
+      return (
+        mode === 'sidecar' &&
+        !!backend?.hasTarget(sessionName) &&
+        !!backend.pasteCommand &&
+        !!backend.paneState &&
+        !!backend.sendEnter
+      );
+    };
+    /**
+     * [y] — press Enter in the pane for the armed paste, ONLY while the pane
+     * is exactly as the paste left it (`checkEnterSafe`). A refusal keeps it
+     * armed (e.g. leave copy-mode and press [y] again) and sends nothing.
+     */
+    const pressArmedEnter = (site: StepSite): RunWatch | undefined => {
+      const armed = armedEnter;
+      if (!armed || armed.where !== site.where) {
+        console.log('    ⚠️  Nothing pasted here to run — press [p] first.');
+        return undefined;
+      }
+      const refuse = (reason: string): undefined => {
+        console.log(
+          `    🛑 Enter NOT sent: ${reason}. Press Enter in the pane yourself, or [p] to paste again.`,
+        );
+        return undefined;
+      };
+      if (captureRef.backend !== armed.backend)
+        return refuse('the attached pane changed since the paste');
+      if (repairCapture(armed.sessionName))
+        return refuse('the capture pipe was replaced since the paste');
+      const reason = checkEnterSafe(
+        armed,
+        armed.backend.paneState?.(armed.sessionName),
+        armed.backend.currentOffset(armed.sessionName),
+      );
+      if (reason) return refuse(reason);
+      if (!armed.backend.sendEnter?.(armed.sessionName, armed.state.paneId))
+        return refuse('tmux did not accept the key');
+      armedEnter = undefined;
+      logger.emit({
+        type: 'user_input',
+        action: 'enter_sent',
+        ...site.tag,
+        session: armed.backend.describeTarget(armed.sessionName),
+        command: armed.command,
+        actor: state.context.operator,
+      });
+      console.log(
+        `    ⏎  Enter sent to ${armed.backend.describeTarget(armed.sessionName)}.`,
+      );
+      const watch: RunWatch = {
+        promptRow: armed.promptRow,
+        shell: armed.state.currentCommand,
+        offsetAtEnter: armed.offset,
+      };
+      lastRun = {
+        backend: armed.backend,
+        sessionName: armed.sessionName,
+        watch,
+        where: armed.where,
+      };
+      return watch;
+    };
+    /**
+     * After [y]: wait until the command finishes (`commandFinished` — back at
+     * the bare prompt, or quiet with the shell in front) so verify never runs
+     * on half the output. Any key stops waiting; Ctrl+C still saves + aborts.
+     */
+    const waitForCommand = async (
+      backend: CaptureBackend,
+      sessionName: string,
+      watch: RunWatch,
+      verifyNext: boolean,
+    ): Promise<'prompt' | 'quiet' | 'gone' | 'key'> => {
+      console.log(
+        `    ⏳ Running…${verifyNext ? ' verify follows when it finishes' : ''} · any key: stop waiting`,
+      );
+      let keyPressed = false;
+      let stopKeys = (): void => {};
+      if (process.stdin.isTTY) {
+        rl.pause();
+        const suspended = process.stdin.listeners('keypress').slice() as Array<
+          (...args: any[]) => void
+        >;
+        for (const l of suspended) process.stdin.removeListener('keypress', l);
+        process.stdin.setRawMode(true);
+        process.stdin.resume();
+        const handler = (_ch: string | undefined, key: any) => {
+          if (key?.ctrl && key.name === 'c') {
+            stopKeys();
+            process.kill(process.pid, 'SIGINT');
+            return;
+          }
+          keyPressed = true;
+        };
+        process.stdin.on('keypress', handler);
+        let stopped = false;
+        stopKeys = () => {
+          if (stopped) return;
+          stopped = true;
+          process.stdin.removeListener('keypress', handler);
+          for (const l of suspended) process.stdin.on('keypress', l);
+          process.stdin.setRawMode(false);
+          rl.resume();
+        };
+      }
+      try {
+        let lastOffset = backend.currentOffset(sessionName);
+        let lastChange = Date.now();
+        while (!keyPressed) {
+          await sleep(150);
+          const offset = backend.currentOffset(sessionName);
+          if (offset !== lastOffset) {
+            lastOffset = offset;
+            lastChange = Date.now();
+          }
+          const result = commandFinished(
+            watch,
+            backend.paneState?.(sessionName),
+            offset,
+            Date.now() - lastChange,
+          );
+          if (result === 'running') continue;
+          if (result === 'gone')
+            console.log(
+              '    ⚠️  Lost track of the pane — press [v] once the command is done.',
+            );
+          else if (
+            result === 'quiet' &&
+            paneLooksBusy(watch, backend.paneState?.(sessionName))
+          )
+            // Quiet but not back at the prompt: a sleep inside a polling
+            // loop over ssh looks exactly like this. Verify still runs.
+            console.log(
+              '    ⏸  No output for a few seconds, but the pane is not back at its prompt — the command may still be running.',
+            );
+          else console.log('    ✔  Finished.');
+          return result;
+        }
+        console.log(
+          '    ↩  Stopped waiting — press [v] once the command is done.',
+        );
+        return 'key';
+      } finally {
+        stopKeys();
+      }
     };
 
     const DIVIDER = '─'.repeat(60);
@@ -865,7 +2240,13 @@ class OperationRunner {
       stepVars?: Record<string, any>,
     ): string | undefined => {
       if (!text) return text;
-      const scope = mergeStepVariables(vars, stepVars);
+      // Merge built-in run-time variables (CURRENT_*, ELAPSED_TIME, …) UNDER the
+      // user's vars each call, so they resolve fresh per step and user-defined
+      // variables of the same name win.
+      const scope = mergeStepVariables(
+        { ...getBuiltinVariables({ startTime: runStartedAt }), ...vars },
+        stepVars,
+      );
       try {
         return resolveVars(text, scope);
       } catch {
@@ -884,23 +2265,363 @@ class OperationRunner {
       }
     };
 
-    const doRollback = async (step: Step, i: number): Promise<void> => {
-      const hasRollbackSteps = step.rollback && step.rollback.length > 0;
-      if (controller && tmuxSession) {
-        console.log('    🔄 Initiating rollback...');
-        await controller.rollback(step, i, state.context.operator);
-        console.log('    ↩  Rollback complete.');
-      } else if (hasRollbackSteps) {
-        // No tmux to send through (sidecar without sessions) — show the
-        // operator what to run; controller still records the audit events.
-        console.log('    🔄 Rollback steps (manual — no tmux session):');
-        for (const rb of step.rollback ?? []) {
-          console.log(`      $ ${tryResolve(rb.command, step.variables)}`);
-        }
-        await controller?.rollback(step, i, state.context.operator);
-      } else {
-        console.log('    ℹ️  No rollback defined for this step.');
+    // ── step conditions: `if:` (machine) and `ask_if:` (a person) ──────────
+    // Both are decided BEFORE the step's command is shown or offered to
+    // [p]/[y]/[!]; a condition that does not hold skips the step with the
+    // reason recorded (`step_skip.reason`, `condition_answered`).
+    const statusForCondition = (status: string): string =>
+      status === 'completed' || status === 'failed' || status === 'skipped'
+        ? status
+        : 'pending';
+    // What a rollback entry would have run, for its `step_skip` record.
+    const skippedEntryWhat = (
+      step: Step,
+    ): { command?: string; instruction?: true } => {
+      const command = tryResolve(step.command, step.variables);
+      if (command) return { command };
+      const instruction = tryResolve(step.instruction, step.variables);
+      return instruction ? { command: instruction, instruction: true } : {};
+    };
+    // Site keys of steps / rollback entries skipped because their `if:` or
+    // `ask_if:` did not hold: a rollback counts them as not applicable.
+    const conditionSkipped = new Set<string>();
+    const forwardStatusById = (id: string): string | undefined => {
+      const k = flatSteps.findIndex((f) => f.step.id === id);
+      if (k < 0) return undefined;
+      return statusForCondition(executor.getState().steps[k].status);
+    };
+    /** The status of the step just before flat step `i` in this run. */
+    const previousForwardStatus = (i: number): string | undefined => {
+      const states = executor.getState().steps;
+      for (let k = i - 1; k >= 0; k--) {
+        if (!flatSteps[k].filteredByEnv)
+          return statusForCondition(states[k].status);
       }
+      return undefined;
+    };
+    /** Real run-time scope: built-ins, run vars, then owner and step vars. */
+    const conditionVars = (
+      stepVars?: Record<string, any>,
+      ownerVars?: Record<string, any>,
+    ): Record<string, any> =>
+      mergeStepVariables(
+        { ...getBuiltinVariables({ startTime: runStartedAt }), ...vars },
+        { ...ownerVars, ...stepVars },
+      );
+    /**
+     * Evaluate `if:`. Undefined → no condition. An expression the run-start
+     * check let through cannot fail here; if it still does, the step does
+     * NOT run (fail closed) and the error is the recorded reason.
+     */
+    const evaluateIf = (
+      expr: string | undefined,
+      ctx: ConditionContext,
+    ): { run: boolean; reason: string } => {
+      if (expr === undefined) return { run: true, reason: '' };
+      try {
+        const result = evaluateCondition(parseCondition(expr), ctx);
+        return result.value
+          ? { run: true, reason: '' }
+          : { run: false, reason: conditionSkipReason(expr, result) };
+      } catch (error: any) {
+        console.log(
+          `    ⚠️  Condition could not be evaluated: ${error.message}`,
+        );
+        return {
+          run: false,
+          reason: `if: ${expr.trim()} (not evaluated: ${error.message})`,
+        };
+      }
+    };
+    /**
+     * `ask_if:` — ask the operator, default no. Records the answer, the
+     * condition text and who answered (`condition_answered`).
+     */
+    const askIfHolds = async (
+      text: string,
+      tag: StepSite['tag'],
+    ): Promise<boolean> => {
+      console.log(`\n    ❓ Condition: ${text}`);
+      const holds = await confirmKey(
+        '    Does it hold? [y=yes, run it / N=no, skip it]: ',
+      );
+      logger.emit({
+        type: 'condition_answered',
+        ...tag,
+        condition: text,
+        answer: holds,
+        actor: state.context.operator,
+      });
+      if (!holds) console.log('    ⏭  Condition does not hold — skipped.');
+      return holds;
+    };
+
+    // Read an external `script:` file relative to the operation file and return
+    // its content for display (mirrors the manual generators). Returns undefined
+    // on a missing/unreadable file so callers can show a graceful message.
+    const readScriptContent = (scriptPath: string): string | undefined => {
+      try {
+        const resolved = join(dirname(operationFile), scriptPath);
+        return readFileSync(resolved, 'utf-8').trimEnd();
+      } catch {
+        return undefined;
+      }
+    };
+
+    // A rollback's entries as the step loop walks them, exactly as the same
+    // YAML would be as a step: `when:` applies at every level; an entry with
+    // no `type:` is `manual` and one with no `name:` is named by its first
+    // line (a step's short form does both); an authored `type:` (`approval`,
+    // `automatic` for the ↵-send bar of a spawned tmux session) is kept. The
+    // owning step's variables sit under the entry's own. Then flattened with
+    // labels like the run's steps.
+    const rollbackPlan = (
+      rbSteps: RollbackStep[],
+      ownerVars?: Record<string, any>,
+    ): FlatStep[] => {
+      const asStep = (
+        rb: RollbackStep,
+        scope: Record<string, any> | undefined,
+      ): Step => {
+        const variables = { ...scope, ...rb.variables };
+        const nested = !!rb.sub_steps?.length;
+        const firstLine = (text?: string) =>
+          text
+            ?.split('\n')
+            .find((l) => l.trim())
+            ?.trim();
+        return {
+          ...rb,
+          name:
+            rb.name ??
+            firstLine(rb.command) ??
+            firstLine(rb.instruction)?.slice(0, 60) ??
+            (rb.script ? `Run ${rb.script}` : 'Rollback'),
+          type: rb.type ?? 'manual',
+          ...(Object.keys(variables).length ? { variables } : {}),
+          ...(nested
+            ? {
+                sub_steps: (rb.sub_steps ?? []).map((sub) =>
+                  asStep(sub, variables),
+                ),
+              }
+            : {}),
+        } as Step;
+      };
+      // Not pre-filtered: entries for other environments are marked (and
+      // skipped silently), so the others keep their authored numbers.
+      const entries = rbSteps.map((rb) => asStep(rb, ownerVars));
+      return flattenAndMarkForEnv(entries, targetEnv).map((flat) => {
+        const name = substituteVariables(
+          flat.step.name,
+          vars,
+          flat.step.variables,
+        );
+        return name === flat.step.name
+          ? flat
+          : {
+              ...flat,
+              authoredName: flat.step.name,
+              step: { ...flat.step, name },
+            };
+      });
+    };
+
+    // What a rollback will walk, for the "run it?" previews of `[g]` and the
+    // nearest-upstream fallback: one line per entry, with its label.
+    const printRollbackPreview = (flat: FlatStep[]): void => {
+      for (const f of flat) {
+        if (f.filteredByEnv) continue;
+        const { step } = f;
+        const cmd = tryResolve(
+          step.command ?? (step.script ? `bash ${step.script}` : undefined),
+          step.variables,
+        );
+        // A gated entry's command is shown only once its condition holds
+        // (`if:` / `ask_if:` are decided before the command appears).
+        const gate = step.ask_if
+          ? `(asks first: ${tryResolve(step.ask_if, step.variables)})`
+          : step.if !== undefined
+            ? `(if: ${step.if.trim()})`
+            : undefined;
+        const what = step.sub_steps?.length
+          ? (gate ?? '')
+          : gate
+            ? gate
+            : step.type === 'approval'
+              ? '(approval)'
+              : cmd
+                ? `$ ${cmd}`
+                : step.instruction
+                  ? `(manual) ${tryResolve(step.instruction, step.variables)}`
+                  : '';
+        console.log(
+          `      ${f.label}  ${step.name}${what ? ` — ${what}` : ''}`.trimEnd(),
+        );
+      }
+    };
+
+    // Every rollback ([r], nearest-upstream, [g]) is walked by the step loop
+    // (walkSteps) with its own executor: an entry has every gate a step has.
+    // The `rollback_start` / `rollback_step` / `rollback_complete` envelope
+    // is kept, so reports and older consumers read it as before. Nothing is
+    // sent without an operator key: in a spawned tmux session an automatic
+    // entry waits for ↵ (send), like an automatic step.
+    let rollbackRuns = 0;
+    const runRollback = async (
+      rbSteps: RollbackStep[],
+      stepIndex: number,
+      context: RollbackContext,
+      ownerVars?: Record<string, any>,
+    ): Promise<RollbackStatus> => {
+      const flat = rollbackPlan(rbSteps, ownerVars);
+      rollbackRuns += 1;
+      const run = rollbackRuns;
+      const rbExecutor = new OperationExecutor(
+        { ...operation, steps: flat.map((f) => f.step) },
+        { ...state.context },
+      );
+      rbExecutor.excludeSteps(envFilteredIndices(flat));
+      rbExecutor.startInteractive();
+      const site = (k: number): StepSite => ({
+        index: k,
+        tag: { step: stepIndex, index: k, context },
+        key: `rollback:${run}:${k}`,
+        where: `rollback:${run}:${k}`,
+        context,
+      });
+      logger.emit({
+        type: 'rollback_start',
+        step: stepIndex,
+        triggered_by: state.context.operator,
+        context,
+      });
+      const ended = await walkSteps({
+        executor: rbExecutor,
+        flat,
+        site,
+        depGraph: depGraphOf(flat, 'rollback'),
+        persist: () => {},
+        context,
+      });
+
+      // Sections (entries with sub-steps) are headings, not work: not counted.
+      const states = rbExecutor.getState().steps;
+      const counted = flat.flatMap((f, k) =>
+        f.filteredByEnv || f.step.sub_steps?.length ? [] : [k],
+      );
+      const executed = counted.filter(
+        (k) => states[k].status === 'completed',
+      ).length;
+      // Entries whose `if:` / `ask_if:` did not hold were not part of this
+      // rollback: it is complete when every entry that applied was run.
+      const notApplicable = counted.filter((k) =>
+        conditionSkipped.has(site(k).key),
+      ).length;
+      const skipped =
+        counted.filter((k) => states[k].status === 'skipped').length -
+        notApplicable;
+      const total = counted.length;
+      const applicable = total - notApplicable;
+      const aborted = ended === 'aborted' || ended === 'rejected';
+      const status: RollbackStatus =
+        applicable > 0 && executed === applicable && !aborted
+          ? 'completed'
+          : executed === 0
+            ? 'not_executed'
+            : 'partial';
+      const notApplicableNote = notApplicable
+        ? `, ${notApplicable} skipped by condition`
+        : '';
+      logger.emit({
+        type: 'rollback_complete',
+        step: stepIndex,
+        status,
+        context,
+        executed,
+        skipped,
+        total,
+        ...(notApplicable ? { not_applicable: notApplicable } : {}),
+        ...(ended === 'aborted' ? { aborted: true } : {}),
+        ...(ended === 'rejected' ? { rejected: true } : {}),
+      });
+      console.log(
+        applicable === 0 && notApplicable > 0
+          ? `    ↩  Nothing rolled back — no entry's condition held (${notApplicable} skipped by condition).`
+          : status === 'completed'
+            ? `    ↩  Rollback complete — ${executed}/${applicable} step(s) run by the operator${notApplicableNote}.`
+            : `    ⚠️  Rollback NOT complete — ${executed}/${applicable} step(s) confirmed run${skipped ? `, ${skipped} skipped` : ''}${notApplicableNote}${ended === 'aborted' ? ', aborted' : ended === 'rejected' ? ', approval rejected' : ''}.`,
+      );
+      return status;
+    };
+
+    // True when a rollback walk ran. False (nothing ran: declined, or none
+    // to run) keeps the caller on its bar: before, the automatic bars and
+    // the step bar moved on to the next step, leaving this one unrun and
+    // unlogged. `ask: false` for a step picked by number (completion screen).
+    const doRollback = async (
+      step: Step,
+      i: number,
+      ask = true,
+    ): Promise<boolean> => {
+      // The rollback entries that apply to this environment (at every level).
+      const envRollback = filterRollbackByEnv(step.rollback ?? [], targetEnv);
+      const stateSteps = executor.getState().steps;
+
+      if (envRollback.length > 0) {
+        // One key used to start the walk: `r` sits on the primary bar, and
+        // the key after "any key: stop waiting" lands there. Preview and ask,
+        // as [g] and the nearest-upstream rollback already do.
+        console.log("\n    ↩  This step's rollback:");
+        printRollbackPreview(rollbackPlan(step.rollback ?? [], step.variables));
+        if (
+          ask &&
+          !(await askDefaultNo("    Run this step's rollback? [y/N]: "))
+        ) {
+          console.log('    ↩  Rollback not started — back at the step.');
+          return false;
+        }
+        console.log('    🔄 Initiating rollback...');
+        await runRollback(step.rollback ?? [], i, 'rollback', step.variables);
+        return true;
+      }
+
+      // This step has no rollback applicable to this environment — offer the
+      // nearest upstream step's rollback (needs chain first, else document
+      // order; only completed steps qualify).
+      const nearest = findNearestRollbackSource(
+        stateSteps.map((s) => s.step),
+        i,
+        { graph: depGraph, isCandidate: stepIsCompleted, targetEnv },
+      );
+      if (!nearest) {
+        console.log('    ℹ️  No rollback defined for this step.');
+        return false;
+      }
+      const sourceStep = stateSteps[nearest.stepIndex].step;
+      const label = flatSteps[nearest.stepIndex].label;
+      console.log('\n    This step has no rollback.');
+      printRollbackPreview(
+        rollbackPlan(sourceStep.rollback ?? [], sourceStep.variables),
+      );
+      const ans = (
+        await question(
+          `    Nearest rollback comes from step [${label}] "${sourceStep.name}" — run it? [y/N]: `,
+        )
+      )
+        .trim()
+        .toLowerCase();
+      if (ans === 'y' || ans === 'yes') {
+        await runRollback(
+          sourceStep.rollback ?? [],
+          i,
+          'nearest',
+          sourceStep.variables,
+        );
+        return true;
+      }
+      console.log('    ↩  Rollback not started — back at the step.');
+      return false;
     };
 
     // Jump to the global rollback: build the consolidated recovery from the
@@ -914,7 +2635,7 @@ class OperationRunner {
         .steps.filter((s) => s.status === 'completed')
         .map((s) => s.step);
       const rbSteps = buildEffectiveRollback(operation.rollback, completed);
-      if (rbSteps.length === 0) {
+      if (filterRollbackByEnv(rbSteps, targetEnv).length === 0) {
         console.log(
           '    ℹ️  Nothing to roll back globally (no rollback plan and no completed steps with rollback).',
         );
@@ -924,52 +2645,21 @@ class OperationRunner {
       console.log(
         '\n    🔄 Global rollback will run the following (reverse order):',
       );
-      for (const rb of flattenRollbackSteps(rbSteps)) {
-        const cmd = rb.command
-          ? `$ ${tryResolve(rb.command)}`
-          : rb.instruction
-            ? `(manual) ${tryResolve(rb.instruction)}`
-            : '';
-        const label = rb.name ?? '';
-        console.log(
-          `      • ${label}${label && cmd ? ' — ' : ''}${cmd}`.trimEnd(),
-        );
-      }
+      printRollbackPreview(rollbackPlan(rbSteps));
 
-      const confirm = (
-        await question(
+      if (
+        !(await confirmKey(
           '\n    Run global rollback and abort the operation? [y/N]: ',
-        )
-      )
-        .trim()
-        .toLowerCase();
-      if (confirm !== 'y' && confirm !== 'yes') {
+        ))
+      ) {
         console.log('    ↩  Global rollback cancelled.');
         return false;
       }
 
-      if (controller && tmuxSession) {
-        console.log('    🔄 Running global rollback...');
-        await controller.runRollbackSteps(
-          rbSteps,
-          i,
-          state.context.operator,
-          'global',
-        );
-        console.log('    ↩  Global rollback complete.');
-      } else {
-        // No tmux to send through — commands were listed above; record audit
-        // events so the run log still captures the global rollback.
-        console.log(
-          '    🔄 Run the global rollback commands above manually (no tmux session).',
-        );
-        await controller?.runRollbackSteps(
-          rbSteps,
-          i,
-          state.context.operator,
-          'global',
-        );
-      }
+      console.log('    🔄 Running global rollback...');
+      await runRollback(rbSteps, i, 'global');
+      // A rejected approval inside it already stopped the run.
+      if (stoppedByRejection) return true;
 
       executor.cancel();
       console.log('\n⛔ Operation aborted after global rollback.');
@@ -993,52 +2683,113 @@ class OperationRunner {
     // override (with reason) in the audit log when chosen; leaves rollback/stop
     // handling (which differ by call site — loop continue/break vs. a void
     // return) to the caller.
+    //
+    // Enter never ends the run (operators read ↵ as "done/advance"
+    // everywhere else): in `[v]` it goes back to the step bar, and where the
+    // caller would stop the run (`quitKey`) only `q` does.
     const promptAssertFailureAction = async (
-      stepIndex: number,
+      site: StepSite,
       opts?: {
         allowReVerify?: boolean;
         allowMore?: boolean;
         // When set, offer `c=copy command` so the operator can re-copy the
         // (already ${VAR}-resolved) command and re-run it after a failed check.
         commandToCopy?: string;
+        // Sidecar with a pane: `y=re-run` pastes the command again, presses
+        // the guarded Enter and re-verifies — the one-key path for a check
+        // that waits on a state change (an environment still "Launching").
+        allowRerun?: boolean;
+        // The pane is not back at its prompt (paneLooksBusy): the output is
+        // not final, so lead with `v` and title it as "still running", not
+        // as a failure. `y=re-run` is withheld — a paste would land in the
+        // running program.
+        stillRunning?: () => boolean;
+        // The caller stops the whole run on 'stop': ask for `q`, not Enter.
+        quitKey?: boolean;
       },
-    ): Promise<'override' | 'rollback' | 'stop' | 'reverify' | 'more'> => {
+    ): Promise<
+      'override' | 'rollback' | 'stop' | 'reverify' | 'more' | 'rerun'
+    > => {
       // Loop so copying the command re-renders the prompt rather than
       // consuming the operator's choice — copy is not a terminal action.
       while (true) {
-        const extras = [
+        const running = opts?.stillRunning?.() ?? false;
+        const allowRerun = !!opts?.allowRerun && !running;
+        // Single key, like the action bar: each choice fires on press.
+        // A rollback entry has no rollback of its own.
+        const canRollback = !site.context;
+        const keys = new Set(canRollback ? ['o', 'r'] : ['o']);
+        if (opts?.commandToCopy) keys.add('c');
+        if (opts?.allowMore) keys.add('m');
+        if (opts?.allowReVerify) keys.add('v');
+        if (allowRerun) keys.add('y');
+        if (opts?.quitKey) keys.add('q');
+        const reverify = opts?.allowReVerify ? ['v=re-verify'] : [];
+        const labels = [
+          ...(running ? reverify : []),
+          ...(allowRerun ? ['y=re-run'] : []),
+          'o=override with reason',
+          ...(canRollback ? ['r=rollback'] : []),
           ...(opts?.commandToCopy ? ['c=copy command'] : []),
           ...(opts?.allowMore ? ['m=more'] : []),
-          ...(opts?.allowReVerify ? ['v=re-verify'] : []),
+          ...(running ? [] : reverify),
+          opts?.quitKey ? 'q=stop the run' : 'Enter=back to step',
         ];
-        const extraLabel = extras.length ? ` / ${extras.join(' / ')}` : '';
-        const overrideAns = await question(
-          `    ⚠️  Assertion failed. [o=override with reason / r=rollback${extraLabel} / Enter=stop]: `,
+        const title = running
+          ? '⏳ Command may still be running — output not final yet.'
+          : '⚠️  Assertion failed.';
+        const overrideAns = await readActionKey(
+          keys,
+          `    ${title} [${labels.join(' / ')}]: `,
         );
         const oc = overrideAns.trim().toLowerCase();
+        if (allowRerun && (oc === 'y' || oc === 're-run' || oc === 'rerun'))
+          return 'rerun';
         if (opts?.commandToCopy && (oc === 'c' || oc === 'copy')) {
           await copyCommand(opts.commandToCopy, '    ');
           continue;
         }
         if (oc === 'o' || oc === 'override') {
-          const reason = await question('    Reason for override: ');
+          const reason = (
+            await question('    Reason for override (Enter = cancel): ')
+          ).trim();
+          // `o` then a stray Enter accepted a failed check with no reason.
+          // An override is a decision the report must explain: no reason,
+          // no override.
+          if (!reason) {
+            console.log('    ↩  No reason given — not overridden.');
+            if (rlClosed) return 'stop';
+            continue;
+          }
           logger.emit({
             type: 'user_input',
             action: 'override',
-            step: stepIndex,
+            ...site.tag,
             actor: state.context.operator,
-            reason: reason.trim(),
+            reason,
           });
           console.log('    ⚠️  Override accepted.');
           return 'override';
         }
-        if (isRollback(oc)) return 'rollback';
+        if (canRollback && isRollback(oc)) return 'rollback';
         if (opts?.allowMore && (oc === 'm' || oc === 'more')) return 'more';
         if (
           opts?.allowReVerify &&
           (oc === 'v' || oc === 're-verify' || oc === 'reverify')
         )
           return 'reverify';
+        if (opts?.quitKey && !isQuit(oc) && !rlClosed) {
+          console.log(
+            '    ℹ️  Enter does not stop the run here — press q to stop it, o to override.',
+          );
+          continue;
+        }
+        if (
+          opts?.quitKey &&
+          isQuit(oc) &&
+          !(await abortGoesAhead(oc, site.context ? 'rollback' : 'run'))
+        )
+          continue;
         return 'stop';
       }
     };
@@ -1046,9 +2797,10 @@ class OperationRunner {
     const promptAction = async (
       hints: Array<{ key: string; label: string }>,
       commandToCopy?: string,
+      keys?: ReadonlySet<string>,
     ): Promise<string> => {
       console.log(`\n${renderKeyHints(hints)}`);
-      const ans = await readActionKey();
+      const ans = await readActionKey(keys);
       const choice = ans.trim().toLowerCase();
       if (commandToCopy && (choice === 'c' || choice === 'copy')) {
         await copyCommand(commandToCopy);
@@ -1057,92 +2809,256 @@ class OperationRunner {
       return choice;
     };
 
-    // Capture a piece of evidence (terminal output, a file/screenshot/image, or
-    // typed text) and store it with the session — like attaching a file in
-    // Claude Code: drag the file into the terminal, or type/paste its path.
+    // [e] evidence. ONE prompt takes whatever the operator has: a bare Enter
+    // captures the pane, a dragged/typed path attaches the file, a URL is
+    // recorded as a link and anything else as text (a multi-line paste is one
+    // answer). The kind is worked out by `classifyEvidenceInput`.
+    // The clipboard as it was when the current step started. A Mac terminal
+    // sends NOTHING for Cmd+V when the clipboard holds an image or a copied
+    // file, so the [e] prompt cannot wait for a paste: it compares the
+    // clipboard with this, and an image or file copied since is offered on a
+    // bare Enter. TTY only; never slows a step (probed in the background).
+    let clipboardAtStepStart: Promise<ClipboardProbe | undefined> =
+      Promise.resolve(undefined);
+    const lookAtClipboard = (): Promise<ClipboardProbe | undefined> => {
+      if (!process.stdin.isTTY) return Promise.resolve(undefined);
+      return new Promise((resolve) => {
+        const timer = setTimeout(() => resolve(undefined), 3000);
+        timer.unref();
+        probeClipboard()
+          .catch(() => undefined)
+          .then((probe) => {
+            clearTimeout(timer);
+            resolve(probe);
+          });
+      });
+    };
+    // An image, or a copied file that exists here.
+    const attachable = (
+      probe: ClipboardProbe | undefined,
+    ): ClipboardProbe | undefined =>
+      probe?.kind === 'image' ||
+      (probe?.kind === 'file' && probe.path && existsSync(probe.path))
+        ? probe
+        : undefined;
+
     const captureEvidence = async (
-      stepIndex: number,
+      site: StepSite,
+      evidenceConfig: Step['evidence'],
       captureSinceStepStart: () => string | undefined,
+      // The pane's rendered screen — offered when nothing new was printed
+      // since the step started: a "record the result" step usually follows
+      // the step whose output it records, and that output is on screen.
+      captureScreen?: () => string | undefined,
     ): Promise<void> => {
-      const captured = captureSinceStepStart();
+      const sinceStart = captureSinceStepStart();
+      const screen =
+        sinceStart !== undefined && !sinceStart.trim()
+          ? captureScreen?.()
+          : undefined;
+      const fromScreen = !!screen?.trim();
+      const captured = fromScreen ? screen : sinceStart;
+      const captureLabel = fromScreen
+        ? 'capture the pane screen (no new output this step)'
+        : 'capture pane output since step start';
 
+      const [clipBefore, clipAtOpen] = await Promise.all([
+        clipboardAtStepStart,
+        lookAtClipboard(),
+      ]);
+      const onClipboard = attachable(clipAtOpen);
       console.log(
-        `\n${renderKeyHints([
-          ...(captured !== undefined
-            ? [{ key: '↵', label: 'capture terminal output' }]
-            : []),
-          { key: 'f', label: 'file or image' },
-          { key: 't', label: 'type/paste text' },
-        ])}`,
+        `\n${evidencePromptLines({
+          wanted: wantedEvidenceTypes(evidenceConfig),
+          captureLabel: captured !== undefined ? captureLabel : undefined,
+          clipboard: onClipboard && {
+            kind: onClipboard.kind as 'image' | 'file',
+            fresh: !!attachable(copiedSince(clipBefore, clipAtOpen)),
+            name: onClipboard.path ? basename(onClipboard.path) : undefined,
+          },
+        }).join('\n')}`,
       );
-      const sourceAns = (await question('    Evidence source > '))
-        .trim()
-        .toLowerCase();
+      const answer = await readMultiline('    Evidence > ', {
+        clipboardKey: true,
+      });
+      if (answer === undefined) {
+        console.log('    ↩ Cancelled — no evidence recorded.');
+        return;
+      }
 
-      let evidenceType: EvidenceType = 'command_output';
-      let content: string | Buffer = '';
-      let filename: string | undefined;
-      let storedPath: string | undefined;
-      let automatic = false;
-
-      if (
-        captured !== undefined &&
-        (sourceAns === '' || sourceAns === 'capture')
-      ) {
-        if (!captured || !captured.trim()) {
-          console.log(
-            '    ⚠️  No new output captured in this pane since the step started.',
-          );
-          return;
-        }
-        console.log(`\n${renderCodeBlock(captured)}`);
-        content = captured;
-        automatic = true;
-      } else if (sourceAns === 'f' || sourceAns === 'file') {
+      // The old two-step menu (`f` then a path, `t` then text) still works.
+      const word = answer.trim().toLowerCase();
+      const isClipboardKey =
+        answer === CLIPBOARD_KEY || word === 'v' || word === 'clipboard';
+      // ↵ alone: an image or file copied since the step started (looked at
+      // again now: it may have been copied after [e] opened, then Cmd+V sent
+      // nothing). Ctrl+V / v: a copied FILE is attached as that file; reading
+      // it as an image would record the file's icon.
+      const clipNow =
+        word === '' || isClipboardKey ? await lookAtClipboard() : undefined;
+      const fromClipboard = isClipboardKey
+        ? clipNow?.kind === 'file'
+          ? attachable(clipNow)
+          : undefined
+        : word === ''
+          ? attachable(copiedSince(clipBefore, clipNow))
+          : undefined;
+      // Taken once: a second [e] does not offer the same copy again.
+      if (isClipboardKey || fromClipboard)
+        clipboardAtStepStart = Promise.resolve(clipNow);
+      let input: EvidenceInput | { kind: 'clipboard' };
+      if (fromClipboard) {
+        input =
+          fromClipboard.kind === 'file' && fromClipboard.path
+            ? { kind: 'file', path: fromClipboard.path }
+            : { kind: 'clipboard' };
+      } else if (word === 'f' || word === 'file') {
         const rawPath = await question(
           '    Path (drag & drop into terminal): ',
         );
-        const resolvedPath = resolveDroppedPath(rawPath);
-        if (!resolvedPath || !existsSync(resolvedPath)) {
-          console.log(`    ⚠️  File not found: ${rawPath.trim()}`);
+        const path = resolveDroppedPath(rawPath);
+        input =
+          path && existsSync(path)
+            ? { kind: 'file', path }
+            : { kind: 'missing_file', path: rawPath.trim() };
+      } else if (word === 't' || word === 'text') {
+        const typed = await readMultiline('    Text > ');
+        if (typed === undefined) {
+          console.log('    ↩ Cancelled — no evidence recorded.');
           return;
         }
-        try {
-          content = readFileSync(resolvedPath);
-        } catch (err: any) {
-          console.log(`    ⚠️  Could not read file: ${err.message}`);
-          return;
-        }
-        filename = basename(resolvedPath);
-        evidenceType = inferEvidenceTypeFromExtension(filename);
-
-        const evidenceDir = getSessionEvidenceDir(state.context.sessionId);
-        storedPath = join(evidenceDir, `${randomUUID()}-${filename}`);
-        copyFileSync(resolvedPath, storedPath);
-      } else {
-        content = await question('    Paste/type evidence content: ');
-        if (Buffer.byteLength(content, 'utf-8') > MAX_PASTED_EVIDENCE_BYTES) {
+        input = typed.trim()
+          ? { kind: 'text', text: typed.trimEnd() }
+          : { kind: 'empty' };
+      } else if (word === 'l' || word === 'link') {
+        const url = (await question('    URL: ')).trim();
+        if (!isEvidenceUrl(url)) {
           console.log(
-            '    ⚠️  Pasted content exceeds 10 MB — attach it as a file instead.',
+            '    ⚠️  Not an http(s) URL — nothing recorded. Press [e] and paste it as text if that is what you meant.',
           );
           return;
         }
+        input = { kind: 'link', url };
+      } else if (isClipboardKey) {
+        input = { kind: 'clipboard' };
+      } else if (word === 'capture') {
+        input = { kind: 'empty' };
+      } else {
+        input = classifyEvidenceInput(answer);
       }
 
+      let evidenceType: EvidenceType = 'command_output';
+      let content = '';
+      let filename: string | undefined;
+      let storedPath: string | undefined;
+      let size = 0;
+      let automatic = false;
+      let source: string | undefined;
+      const id = randomUUID();
+
+      switch (input.kind) {
+        case 'empty': {
+          // Clean like the verify evidence: the raw pipe slice carries ANSI
+          // colours and cursor moves that would show up as junk in the record.
+          const text =
+            captured !== undefined ? cleanTerminalOutput(captured).trim() : '';
+          if (!text) {
+            console.log(
+              captured !== undefined
+                ? '    ⚠️  Nothing in this pane to capture — press [e] again and give a file, a URL or text.'
+                : '    ⚠️  Nothing entered — no evidence recorded.',
+            );
+            return;
+          }
+          console.log(`\n${renderCodeBlock(text)}`);
+          content = text;
+          automatic = true;
+          break;
+        }
+        case 'missing_file':
+          console.log(`    ⚠️  File not found: ${input.path}`);
+          return;
+        case 'file': {
+          filename = basename(input.path);
+          evidenceType = inferEvidenceTypeFromExtension(filename);
+          // Beside report.md, so the report can link to it and the run
+          // directory is complete on its own.
+          storedPath = join(
+            getRunEvidenceDir(operationFile, state.context.sessionId),
+            storedEvidenceName(filename, id),
+          );
+          try {
+            copyFileSync(input.path, storedPath);
+            size = statSync(storedPath).size;
+          } catch (err: any) {
+            console.log(`    ⚠️  Could not read file: ${err.message}`);
+            return;
+          }
+          break;
+        }
+        case 'clipboard': {
+          // A terminal paste is text only: the image is fetched from the OS
+          // clipboard by a helper program, straight into the run directory.
+          filename = 'clipboard.png';
+          evidenceType = 'screenshot';
+          storedPath = join(
+            getRunEvidenceDir(operationFile, state.context.sessionId),
+            storedEvidenceName(filename, id),
+          );
+          const image = readClipboardImage(storedPath);
+          if (image.ok === false) {
+            console.log(`    ⚠️  No image taken: ${image.reason}.`);
+            return;
+          }
+          size = image.bytes;
+          source = 'clipboard';
+          break;
+        }
+        case 'link':
+          evidenceType = 'link';
+          content = input.url;
+          break;
+        case 'text':
+          evidenceType = 'text';
+          content = input.text;
+          break;
+      }
+
+      if (!storedPath) size = Buffer.byteLength(content, 'utf-8');
+      if (size > MAX_PASTED_EVIDENCE_BYTES && !storedPath) {
+        console.log(
+          '    ⚠️  Pasted content exceeds 10 MB — attach it as a file instead.',
+        );
+        return;
+      }
+
+      const lineCount = content.split('\n').length;
+      const what =
+        source === 'clipboard'
+          ? `screenshot from the clipboard, ${Math.ceil(size / 1024)} KB`
+          : storedPath
+            ? `${evidenceType} ${filename}`
+            : evidenceType === 'link'
+              ? `link ${content}`
+              : automatic
+                ? `pane output, ${lineCount} line${lineCount === 1 ? '' : 's'}`
+                : `text, ${lineCount} line${lineCount === 1 ? '' : 's'}`;
+      console.log(`    Recording ${what}`);
       const description =
-        (await question('    Description (optional): ')).trim() || undefined;
+        (await question('    Description (optional, ↵ to skip): ')).trim() ||
+        undefined;
 
-      const size = Buffer.isBuffer(content)
-        ? content.length
-        : Buffer.byteLength(content, 'utf-8');
-      const format = detectMimeType(evidenceType, content, filename);
+      const format =
+        evidenceType === 'link'
+          ? 'text/uri-list'
+          : detectMimeType(evidenceType, content, filename);
 
-      // For file/image/video evidence the bytes already live on disk under the
-      // session's evidence directory (copied above) — reference that path
-      // rather than duplicating the raw content into the persisted session.
+      // A file's bytes live on disk in the run's evidence directory (copied
+      // above) — reference that path rather than duplicating the content
+      // into the persisted session.
       const item: EvidenceItem = {
-        id: randomUUID(),
-        step_id: String(stepIndex),
+        id,
+        step_id: site.key,
         type: evidenceType,
         content: storedPath ?? content,
         filename,
@@ -1153,7 +3069,8 @@ class OperationRunner {
         metadata: {
           size,
           format,
-          source: automatic ? 'tmux' : storedPath ? 'file' : 'manual',
+          source:
+            source ?? (automatic ? 'tmux' : storedPath ? 'file' : 'manual'),
           ...(storedPath ? { original_path: storedPath } : {}),
         },
         description,
@@ -1163,84 +3080,38 @@ class OperationRunner {
 
       logger.emit({
         type: 'evidence_captured',
-        step: stepIndex,
+        ...site.tag,
         evidence_id: item.id,
         evidence_type: evidenceType,
         automatic,
         description,
-        ...(storedPath
-          ? { filename, path: storedPath }
-          : { content: typeof content === 'string' ? content : undefined }),
+        ...(storedPath ? { filename, path: storedPath } : { content }),
       });
 
-      const summary = storedPath
-        ? `${evidenceType}, saved to ${storedPath}`
-        : `${evidenceType}, ${item.metadata.size} bytes`;
-      console.log(`    📎 Evidence captured (${summary}).`);
+      console.log(
+        `    📎 Evidence recorded: ${what}${storedPath ? ` → ${storedPath}` : ''}`,
+      );
+      const mismatch = evidenceTypeMismatch(evidenceConfig, evidenceType);
+      if (mismatch) console.log(`    ℹ️  ${mismatch}`);
     };
 
-    const stepEvidence = (stepIndex: number): EvidenceItem[] =>
+    const stepEvidence = (site: StepSite): EvidenceItem[] =>
       (
         sessionManager.getSession(state.context.sessionId)?.evidence ?? []
-      ).filter((e) => e.step_id === String(stepIndex));
+      ).filter((e) => e.step_id === site.key);
 
     // Whether step i requires evidence, none has been captured yet, and
     // enforcement is enabled (default on; --no-require-evidence disables it).
-    const needsEvidenceGate = (stepIndex: number, s: Step): boolean =>
+    const needsEvidenceGate = (site: StepSite, s: Step): boolean =>
       requireEvidence &&
       !!s.evidence?.required &&
-      stepEvidence(stepIndex).length === 0;
-
-    // Block completing a step whose evidence.required is true but has no
-    // captured evidence: offer inline [e] capture (reusing captureEvidence)
-    // or [o] override-with-reason, logged the same way as the failed-assertion
-    // override in promptAssertFailureAction so both appear identically in the
-    // audit log/report. Returns true when the caller may proceed with
-    // completion; false when the operator backed out (Enter) — the caller
-    // must not complete the step.
-    const confirmEvidenceGate = async (
-      stepIndex: number,
-      captureSinceStepStart: () => string | undefined = () => undefined,
-    ): Promise<boolean> => {
-      while (true) {
-        console.log(
-          '\n    ⚠️  This step requires evidence and none has been captured yet.',
-        );
-        const ans = (
-          await question(
-            '    [e=capture evidence / o=override with reason / Enter=back]: ',
-          )
-        )
-          .trim()
-          .toLowerCase();
-        if (ans === 'e' || ans === 'evidence') {
-          await captureEvidence(stepIndex, captureSinceStepStart);
-          if (stepEvidence(stepIndex).length > 0) return true;
-          continue;
-        }
-        if (ans === 'o' || ans === 'override') {
-          const reason = await question('    Reason for override: ');
-          logger.emit({
-            type: 'user_input',
-            action: 'override',
-            step: stepIndex,
-            actor: state.context.operator,
-            reason: reason.trim(),
-          });
-          console.log(
-            '    ⚠️  Override accepted — proceeding without evidence.',
-          );
-          return true;
-        }
-        return false;
-      }
-    };
+      stepEvidence(site).length === 0;
 
     // Remove a previously captured evidence item from the current step — lists
     // the step's evidence, lets the operator pick one, and deletes any copied
     // file from the session's evidence directory along with the session record.
-    const removeStepEvidence = async (stepIndex: number): Promise<void> => {
-      const items = stepEvidence(stepIndex);
+    const removeStepEvidence = async (site: StepSite): Promise<void> => {
+      const items = stepEvidence(site);
       if (items.length === 0) {
         console.log('    ⚠️  No evidence captured for this step yet.');
         return;
@@ -1279,10 +3150,15 @@ class OperationRunner {
       // directory — never touch the operator's original source file. Compare
       // parent directories rather than a string prefix so trailing slashes or
       // relative segments can't produce a false match.
-      const evidenceDir = getSessionEvidenceDir(state.context.sessionId);
+      // (Runs made before evidence moved beside the report kept it under
+      // ~/.samaritan/sessions/<id>/evidence.)
+      const evidenceDirs = [
+        getRunEvidenceDir(operationFile, state.context.sessionId),
+        getSessionEvidenceDir(state.context.sessionId),
+      ];
       if (
         removed.metadata.original_path &&
-        dirname(removed.metadata.original_path) === evidenceDir &&
+        evidenceDirs.includes(dirname(removed.metadata.original_path)) &&
         existsSync(removed.metadata.original_path)
       ) {
         try {
@@ -1294,7 +3170,7 @@ class OperationRunner {
 
       logger.emit({
         type: 'evidence_removed',
-        step: stepIndex,
+        ...site.tag,
         evidence_id: removed.id,
         evidence_type: removed.type,
         description: removed.description,
@@ -1310,18 +3186,18 @@ class OperationRunner {
     // re-assert), or show the full (non-truncated) output.
     // Steps whose passing verify already auto-captured evidence — so repeated
     // [v] presses don't record duplicate command_output items.
-    const autoVerifiedSteps = new Set<number>();
+    const autoVerifiedSteps = new Set<string>();
 
     // Close the loop between expect and evidence: a PASSING [v] verify records
     // the verified pane output as command_output evidence (once per step), so
     // the output you checked also becomes the output you keep.
     const captureVerifiedEvidence = (
-      stepIndex: number,
+      site: StepSite,
       output: string,
       captureScreen?: () => string | undefined,
     ): void => {
-      if (autoVerifiedSteps.has(stepIndex) || !output.trim()) return;
-      autoVerifiedSteps.add(stepIndex);
+      if (autoVerifiedSteps.has(site.key) || !output.trim()) return;
+      autoVerifiedSteps.add(site.key);
 
       // Prefer the pane's rendered SCREEN (capture-pane -p -J) over the raw
       // pipe-pane slice used for assertion: the screen is clean text with no
@@ -1332,7 +3208,7 @@ class OperationRunner {
       if (!evidenceOutput) return;
 
       const item = buildVerifiedEvidenceItem(
-        stepIndex,
+        site.key,
         evidenceOutput,
         state.context.operator,
       );
@@ -1340,7 +3216,7 @@ class OperationRunner {
       sessionManager.addEvidence(state.context.sessionId, item);
       logger.emit({
         type: 'evidence_captured',
-        step: stepIndex,
+        ...site.tag,
         evidence_id: item.id,
         evidence_type: 'command_output',
         automatic: true,
@@ -1352,7 +3228,7 @@ class OperationRunner {
 
     const verifyManualOutput = async (
       step: Step,
-      stepIndex: number,
+      site: StepSite,
       captureSinceStepStart: () => string | undefined,
       // ${VAR}-resolved copy of step.expect, used only for rendering the
       // checklist so it matches the "Expected:" line. The assertion itself
@@ -1364,6 +3240,15 @@ class OperationRunner {
       // Captures the pane's rendered screen for the auto-recorded evidence, so
       // the report keeps clean output instead of the raw pipe-pane slice.
       captureScreen?: () => string | undefined,
+      // Reads the pane's current prompt line so the trailing prompt is
+      // stripped exactly before line-based checks (see stripTrailingPrompt).
+      readPromptLine?: () => string | undefined,
+      // Sidecar with a pane: paste + guarded Enter + wait, again. True when
+      // the command ran to the end (verify again); false = back to the bar.
+      rerun?: () => Promise<boolean>,
+      // True while the pane is not back at the prompt this step's command
+      // was pasted at (paneLooksBusy) — a failed check is then "not final".
+      paneBusy?: () => boolean,
     ): Promise<void> => {
       if (!step.expect) return;
 
@@ -1378,14 +3263,23 @@ class OperationRunner {
           return;
         }
 
+        if (!output.trim()) {
+          console.log(
+            '    ℹ️  Nothing captured from the pane since this step started — run the command there first, then [v].',
+          );
+        }
         console.log('    🔍 Checking expected output...');
         const { assertResult, detailed } = controller.verifyOutput(
           step,
-          stepIndex,
+          site.tag.step,
           output,
+          commandToCopy,
+          readPromptLine?.(),
+          rollbackTagOf(site),
         );
 
         if (!assertResult || !detailed) return;
+        verifyResults.set(site.key, assertResult.pass);
 
         console.log(
           renderVerifyOutcome(detailed, displayExpect ?? step.expect, {
@@ -1394,18 +3288,43 @@ class OperationRunner {
         );
 
         if (assertResult.pass) {
-          captureVerifiedEvidence(stepIndex, output, captureScreen);
+          captureVerifiedEvidence(site, output, captureScreen);
+          verifyPassedStep = site.key;
           console.log(
-            '    ✅ Verify passed — press [v] again any time to re-check.',
+            advanceOnPass
+              ? '    ✅ Verify passed.'
+              : '    ✅ Verify passed. The step is not done yet: ↵ completes it ([v] re-checks).',
           );
           return;
         }
 
-        const action = await promptAssertFailureAction(stepIndex, {
+        // A `$NAME` still in a failing check survived interpolation, so it is
+        // not an operation variable and was compared as literal text.
+        const literalShellVars = [
+          ...new Set(
+            detailed.checks
+              .filter((c) => !c.pass)
+              .flatMap((c) => findShellVarRefs(c.needle ?? c.expected)),
+          ),
+        ];
+        if (literalShellVars.length > 0) {
+          console.log(
+            `    ℹ️  ${literalShellVars.map((n) => `$${n}`).join(', ')} compared literally — expect does not expand shell variables; use \${VAR} with a variables:/--var value.`,
+          );
+        }
+
+        const action = await promptAssertFailureAction(site, {
           allowReVerify: true,
           allowMore: !expand,
           commandToCopy,
+          allowRerun: !!rerun,
+          stillRunning: paneBusy,
         });
+        if (action === 'rerun' && rerun) {
+          expand = false;
+          if (await rerun()) continue;
+          return;
+        }
         if (action === 'more') {
           expand = true;
           continue;
@@ -1414,10 +3333,11 @@ class OperationRunner {
           expand = false;
           continue;
         }
-        if (action === 'rollback') {
-          await doRollback(step, stepIndex);
+        if (action === 'rollback' && !site.context) {
+          await doRollback(step, site.index);
         } else if (action === 'stop') {
-          console.log('    ❌ Stopping due to failed assertion.');
+          // Back to the step bar — the run goes on; the step is not done.
+          console.log('    ↩  Back to the step — not marked done.');
         }
         return;
       }
@@ -1496,17 +3416,264 @@ class OperationRunner {
     process.on('SIGINT', onAbortSignal);
     rl.on('SIGINT', onAbortSignal);
 
-    try {
-      const steps = executor.getState().steps;
+    // The step numbers of one walked list (the run's steps, or a rollback's
+    // entries): ONE number per step, the manual's label (`flat[k].label`).
+    // Every picker, message, event note and the report use it via `ref`.
+    const makeStepNav = (
+      flat: FlatStep[],
+      noun: string,
+      siteOf: (k: number) => StepSite,
+    ) => {
+      const pickableSteps = toPositioned(flat);
+      const ref = (k: number): string => stepRef(pickableSteps, k, noun);
+      const labelOf = (k: number): string =>
+        pickableSteps[k]?.label ?? String(k + 1);
+
+      // The [b] / [j] / completion-rollback step picker. The answer is a
+      // number, an id, or part of a name/id: several matches narrow the list
+      // to them and ask again, a miss asks again, Enter cancels. Re-asking is
+      // TTY-only: piped stdin gets one answer (readline batch gotcha).
+      const pickStep = async (
+        title: string,
+        allowed: number[],
+        statusOf?: (k: number) => string | undefined,
+      ): Promise<number | undefined> => {
+        let offered = allowed;
+        console.log(`\n    ${title}`);
+        for (const row of renderStepPickerRows(
+          pickableSteps,
+          offered,
+          statusOf,
+        ))
+          console.log(row);
+        for (;;) {
+          const ans = (await question(STEP_PICK_PROMPT)).trim();
+          if (!ans) {
+            console.log('    ↩  Cancelled.');
+            return undefined;
+          }
+          const pick = resolveStepPick(ans, pickableSteps, offered);
+          if (!('error' in pick)) return pick.index;
+          if (pick.matches) {
+            offered = pick.matches;
+            console.log(`    🔎 ${pick.matches.length} steps match "${ans}":`);
+            for (const row of renderStepPickerRows(
+              pickableSteps,
+              offered,
+              statusOf,
+            ))
+              console.log(row);
+          } else {
+            console.log(`    ⚠️  ${pick.error}`);
+          }
+          if (!process.stdin.isTTY || rlClosed) return undefined;
+        }
+      };
 
       // Record a step as skipped in the black box so the report/step_log shows
       // it (StepRecord.status 'skipped'). Used by [j] jump and run --from-step.
-      const logSkip = (k: number): void => {
+      // A rollback entry also ends with its `rollback_step` (the envelope).
+      // `reason`: skipped by its `if:` / `ask_if:` (never by the operator).
+      const logSkip = (k: number, reason?: string): void => {
+        const site = siteOf(k);
+        if (reason) conditionSkipped.add(site.key);
         logger.emit({
           type: 'step_skip',
-          step: k,
-          name: flatSteps[k].step.name,
+          ...site.tag,
+          label: labelOf(k),
+          name: flat[k].step.name,
+          ...(reason ? { reason } : {}),
+          // A rollback entry skipped by its condition is never started: its
+          // record still says what was not run.
+          ...(reason && site.context ? skippedEntryWhat(flat[k].step) : {}),
         });
+        if (site.context && !flat[k].step.sub_steps?.length)
+          logger.emit({
+            type: 'rollback_step',
+            ...site.tag,
+            outcome: 'skipped',
+            ...(reason ? { reason } : {}),
+            actor: state.context.operator,
+          });
+      };
+      return { ref, labelOf, pickStep, logSkip };
+    };
+
+    // Set when an approval is rejected, in the run or in a rollback walked
+    // from it: the run stops there (fail closed) and is saved, so `resume`
+    // asks for the approval again. Nothing after the rejected step runs.
+    let stoppedByRejection: string | undefined;
+    const stopForRejection = (site: StepSite, what: string): void => {
+      stoppedByRejection = what;
+      logger.emit({
+        type: 'run_stopped',
+        reason: 'approval_rejected',
+        ...site.tag,
+        actor: state.context.operator,
+      });
+      if (site.context)
+        logger.emit({
+          type: 'rollback_step',
+          ...site.tag,
+          outcome: 'rejected',
+          actor: state.context.operator,
+        });
+      // The RUN's executor: a rejection inside a rollback stops the run too.
+      executor.cancel();
+      persistProgress();
+      console.log(
+        `\n⛔ Approval rejected at ${what}${site.context ? ' (in a rollback)' : ''} — the run stops here; nothing after it runs.`,
+      );
+      console.log(
+        site.context
+          ? '   Once it is approved, resume this session: the run is back at the step the rollback started from, and the rollback can be run again.'
+          : '   Once it is approved, resume this session: the approval is asked again.',
+      );
+    };
+
+    // The latest verify result per step / rollback entry (site key), for the
+    // `verified` field of a rollback entry's `rollback_step`.
+    const verifyResults = new Map<string, boolean>();
+
+    // ONE loop for everything the operator walks: the run's steps, and each
+    // rollback's entries ([r], nearest-upstream, [g]). A rollback entry gets
+    // what a step gets (approval, evidence, verify, confirm, [p]/[y]/[!],
+    // [b]/[j], --pic focus, needs, sub-step labels) because it IS walked as a
+    // step; its events carry the rollback's context (StepSite) so they fold
+    // into the rollback record. There is no rollback of a rollback.
+    const walkSteps = async (track: StepTrack): Promise<WalkEnd> => {
+      // The walked list's executor, steps, graph and progress-save shadow
+      // the run's: for the forward walk they ARE the run's.
+      const { executor, flat: flatSteps, depGraph } = track;
+      const persistProgress = track.persist;
+      const inRollback = !!track.context;
+      const noun = inRollback ? 'Rollback' : 'Step';
+      const stepIsCompleted = (idx: number): boolean =>
+        executor.getState().steps[idx]?.status === 'completed';
+      const steps = executor.getState().steps;
+      const { ref, labelOf, pickStep, logSkip } = makeStepNav(
+        flatSteps,
+        noun,
+        track.site,
+      );
+      let end: WalkEnd = 'done';
+
+      // In a rollback, `q` (or `a`, the old rollback key) aborts the
+      // rollback, not the run.
+      const barKeys = inRollback
+        ? new Set([...IMMEDIATE_ACTION_CHARS, 'a'])
+        : IMMEDIATE_ACTION_CHARS;
+      const isQuitHere = (c: string): boolean =>
+        isQuit(c) || (inRollback && (c === 'a' || c === 'abort'));
+      // What a `q` here ends (the abort question names it).
+      const walkKind: AbortTarget = inRollback ? 'rollback' : 'run';
+      const quitMenuItem = {
+        key: 'q',
+        label: inRollback ? 'abort rollback' : 'quit',
+      };
+      const rollbackMenuItems = inRollback
+        ? []
+        : [{ key: 'r', label: 'rollback' }, ...globalRollbackMenuItem];
+      // `r` / `g` on a rollback entry: refused, the bar asks again.
+      const rollbackRefused = (c: string): boolean => {
+        if (!inRollback || !(isRollback(c) || isGlobalRollback(c)))
+          return false;
+        console.log(
+          '    ⚠️  This is a rollback entry: a rollback has no rollback of its own. q aborts the rollback.',
+        );
+        return true;
+      };
+      // promptAction for a bar that is asked once: a refused key asks again,
+      // and so does a single-letter abort the operator did not confirm.
+      // `r` / `g` run here: the choice comes back only once a rollback ran
+      // (then the run moves on, as before). Declined, or nothing to roll
+      // back, asks again: it used to move on to the next step unrun.
+      const promptBarAction = async (
+        hints: Array<{ key: string; label: string }>,
+        commandToCopy: string | undefined,
+        step: Step,
+        i: number,
+      ): Promise<string> => {
+        for (;;) {
+          const choice = await promptAction(hints, commandToCopy);
+          if (rollbackRefused(choice)) continue;
+          if (isQuitHere(choice) && !(await abortGoesAhead(choice, walkKind)))
+            continue;
+          if (isGlobalRollback(choice) && !(await doGlobalRollback(i)))
+            continue;
+          if (isRollback(choice) && !(await doRollback(step, i))) continue;
+          return choice;
+        }
+      };
+      const abortWalk = (k: number): void => {
+        if (inRollback)
+          logger.emit({
+            type: 'rollback_step',
+            ...track.site(k).tag,
+            outcome: 'aborted',
+            actor: state.context.operator,
+          });
+        executor.cancel();
+        console.log(
+          inRollback
+            ? '\n    ⛔ Rollback aborted by operator.'
+            : '\n⛔ Execution aborted by operator.',
+        );
+      };
+      // A step / entry is done. A rollback entry also ends with its
+      // `rollback_step` (outcome + verify), the envelope reports read.
+      const emitStepComplete = (s: StepSite): void => {
+        logger.emit({ type: 'step_complete', ...s.tag });
+        if (s.context && !flatSteps[s.index]?.step.sub_steps?.length) {
+          const verified = verifyResults.get(s.key);
+          logger.emit({
+            type: 'rollback_step',
+            ...s.tag,
+            outcome: 'executed',
+            actor: state.context.operator,
+            ...(verified !== undefined ? { verified } : {}),
+          });
+        }
+      };
+
+      // A condition that does not hold skips the step AND, for a section
+      // (a step with sub-steps), everything under it. Returns the last flat
+      // index skipped, so the loop continues after it.
+      // A rollback entry's `if:` reads the entries of its own list: the one
+      // just before (sections are headings, not work) and earlier ones by id.
+      const walkStatus = (k: number): string =>
+        statusForCondition(executor.getState().steps[k].status);
+      const isEntry = (k: number): boolean =>
+        !flatSteps[k].filteredByEnv && !flatSteps[k].step.sub_steps?.length;
+      const previousEntryStatus = (i: number): string | undefined => {
+        for (let k = i - 1; k >= 0; k--) if (isEntry(k)) return walkStatus(k);
+        return undefined;
+      };
+      const earlierEntryStatus = (
+        i: number,
+        id: string,
+      ): string | undefined => {
+        for (let k = i - 1; k >= 0; k--)
+          if (flatSteps[k].step.id === id) return walkStatus(k);
+        return undefined;
+      };
+      const skipForCondition = (i: number, reason: string): number => {
+        executor.skipStep(i);
+        logSkip(i, reason);
+        const prefix = `${labelOf(i)}.`;
+        let last = i;
+        for (
+          let k = i + 1;
+          k < flatSteps.length && flatSteps[k].label.startsWith(prefix);
+          k++
+        ) {
+          last = k;
+          if (flatSteps[k].filteredByEnv) continue;
+          executor.skipStep(k);
+          logSkip(k, `section ${ref(i)} skipped`);
+        }
+        persistProgress();
+        return last;
       };
 
       // run --from-step marks steps before the start index as skipped in the
@@ -1514,16 +3681,279 @@ class OperationRunner {
       // skips up front so they appear in the report. Resume marks prior steps
       // 'completed' instead, so this only fires for a startup jump.
       const startIndex = executor.getState().currentStepIndex;
-      for (let k = 0; k < startIndex; k++) {
-        if (steps[k].status === 'skipped') logSkip(k);
+      for (let k = 0; k < startIndex && !inRollback; k++) {
+        // Env-filtered steps were auto-skipped silently — exclude them from
+        // the report's initial skip list to keep the log clean.
+        if (steps[k].status === 'skipped' && !flatSteps[k].filteredByEnv)
+          logSkip(k);
       }
 
-      for (let i = startIndex; i < steps.length; i++) {
+      // Where to come back to once the step being run out of order is done:
+      // [b] → "re-run only" (#117) and a `needs` prerequisite run before the
+      // step that needs it. The steps in between keep their status. A stack
+      // (innermost last), recorded on every navigation event so `resume`
+      // comes back too (`pendingReturns`).
+      const returns: ReturnFrame[] = [...(track.returns ?? [])];
+      const returnStack = (): ReturnFrame[] => returns.map((f) => ({ ...f }));
+      // A step that needs others → the prerequisites already run for it in
+      // this detour (each is offered once, so a skipped one cannot bounce
+      // the loop back forever).
+      const prerequisitesRun = new Map<number, number[]>();
+      // A prerequisite being run → the step that needs it (report note).
+      const prerequisiteOf = new Map<number, number>();
+      // Resumed in the middle of a detour: the step waiting for its needs
+      // still says which ran first (the prerequisite's own note is in the
+      // record already).
+      for (const f of returns)
+        if (f.needs)
+          prerequisitesRun.set(f.to, [
+            ...(prerequisitesRun.get(f.to) ?? []),
+            f.revisiting,
+          ]);
+
+      stepLoop: for (let i = startIndex; i < steps.length; i++) {
+        // An approval rejected here, or in a rollback walked from here,
+        // stops the run (fail closed): nothing after it runs.
+        if (stoppedByRejection) {
+          end = 'rejected';
+          break;
+        }
+        // A paste armed for [y] never carries over to another step (or back
+        // to this one via [b]).
+        armedEnter = undefined;
+        // Wait until the loop has moved PAST the step run out of order (done,
+        // skipped or rolled back), then go straight back. A return already
+        // behind the loop (a [j] past it) is dropped.
+        while (
+          returns.length > 0 &&
+          i > (returns.at(-1) as ReturnFrame).revisiting
+        ) {
+          const frame = returns.pop() as ReturnFrame;
+          // Jumped past it: nothing to come back to.
+          if (i > frame.to) continue;
+          const back = frame.to;
+          if (i === back) {
+            // The step run out of order sat right before this one: the loop
+            // is back already. Recorded, so `resume` has no return pending.
+            logger.emit({
+              type: 'user_input',
+              action: 'rerun_return',
+              ...track.site(back).tag,
+              actor: state.context.operator,
+              notes: `back at ${ref(back)}`,
+              return_stack: returnStack(),
+            });
+            console.log(`\n    ↪  Back at ${ref(back)}.`);
+            continue;
+          }
+          executor.returnToStep(back);
+          persistProgress();
+          logger.emit({
+            type: 'user_input',
+            action: 'rerun_return',
+            ...track.site(back).tag,
+            actor: state.context.operator,
+            notes: `back at ${ref(back)}`,
+            return_stack: returnStack(),
+          });
+          console.log(
+            `\n    ↪  Back at ${ref(back)}. The steps in between keep their status.`,
+          );
+          i = back - 1;
+          continue stepLoop;
+        }
         const { step } = steps[i];
-        const stepNum = `[${flatSteps[i].label}/${steps.length}]`;
+        const site = track.site(i);
+        // Heading uses the single-env manual's dotted number (`Step 10.2`)
+        // plus the flat progress position, so the sidecar maps 1:1 onto the
+        // `generate manual --env` output the operator has open.
+        const position = describeStepPosition(
+          flatSteps.map((f) => ({ ...f, name: f.step.name })),
+          i,
+          noun,
+        );
+        const stepNum = position.heading;
         const typeLabel = step.type.toUpperCase();
 
+        // Env-filtered steps: authored step numbers are preserved in flatSteps
+        // even when a step is excluded by its `when` field.  Auto-skip silently
+        // so the report only shows work that was relevant to this environment.
+        if (flatSteps[i].filteredByEnv) {
+          executor.skipStep(i);
+          persistProgress();
+          continue;
+        }
+
+        // Focus mode (`run --pic <name>`): auto-skip steps assigned to a
+        // DIFFERENT operator so the focused operator only walks their own (and
+        // shared, no-PIC) steps. Section-header parents are structural — never
+        // filtered. Reuses the same skip plumbing as [j]/--from-step so the
+        // step lands in the report as ⏭ (skipped). `--no-skip-others` keeps
+        // other operators' steps visible (they're annotated below instead).
+        if (
+          focusPic &&
+          skipOthers &&
+          !(step.sub_steps && step.sub_steps.length > 0) &&
+          !stepBelongsToFocus(step, focusPic)
+        ) {
+          console.log(`\n${DIVIDER}`);
+          console.log(`${stepNum} ${typeLabel}: ${step.name}`);
+          console.log(
+            `    ⏭  Skipped (assigned to ${step.pic}; focus: ${focusPic})`,
+          );
+          executor.skipStep(i);
+          logSkip(i);
+          persistProgress();
+          continue;
+        }
+
+        // `if:` — decided before anything about the step is offered (its
+        // needs, its command). False → skipped with the expression and the
+        // values it read as the recorded reason. In a rollback, `success()`
+        // reads the entry just before and `steps.<id>` an earlier entry of
+        // this list, else a forward step.
+        const machine = evaluateIf(step.if, {
+          previous: inRollback
+            ? previousEntryStatus(i)
+            : previousForwardStatus(i),
+          stepStatus: inRollback
+            ? (id) => earlierEntryStatus(i, id) ?? forwardStatusById(id)
+            : forwardStatusById,
+          variable: (name) => conditionVars(step.variables)[name],
+        });
+        if (!machine.run) {
+          console.log(`\n${DIVIDER}`);
+          console.log(`${stepNum} ${typeLabel}: ${step.name}`);
+          console.log(`    ⏭  Skipped — condition not met: ${machine.reason}`);
+          i = skipForCondition(i, machine.reason);
+          continue;
+        }
+
+        // `needs`: a prerequisite this run has not completed (skipped by [j]
+        // or --from-step, never reached, skipped by hand) is run first, then
+        // the loop comes back here. Run-once: a completed prerequisite is
+        // never run again, so a value it recorded stays the one it recorded.
+        // Skipped ≠ completed. The operator may start anyway ([y]).
+        let needsNote: { action: string; notes: string } | undefined;
+        const missing = unmetNeeds(depGraph, i, stepIsCompleted);
+        if (missing.length > 0) {
+          const alreadyRun = prerequisitesRun.get(i);
+          const runnable = prerequisitesToRun(
+            depGraph,
+            i,
+            stepIsCompleted,
+          ).filter((k) => !flatSteps[k].filteredByEnv);
+          const next = runnable.find((k) => !alreadyRun?.includes(k));
+          const missingLabels = missing
+            .map((k) => `${ref(k)} (${steps[k].status})`)
+            .join(', ');
+          const goToPrerequisite = (target: number): void => {
+            prerequisitesRun.set(i, [...(alreadyRun ?? []), target]);
+            prerequisiteOf.set(target, i);
+            returns.push({ to: i, revisiting: target, needs: true });
+            executor.revisitStep(target);
+            persistProgress();
+            logger.emit({
+              type: 'user_input',
+              action: 'needs_goto',
+              ...site.tag,
+              target,
+              actor: state.context.operator,
+              notes: `running ${ref(target)} first (needed by ${ref(i)})`,
+              return_stack: returnStack(),
+            });
+            console.log(
+              `    ⛓  Running ${ref(target)} first. ${ref(i)} comes next.`,
+            );
+          };
+          if (next !== undefined && alreadyRun) {
+            // Back from one prerequisite with another still to run: the
+            // operator already chose to run them first.
+            console.log(`\n${DIVIDER}`);
+            console.log(`${stepNum} ${typeLabel}: ${step.name}`);
+            console.log(`    ⛓  Still needs: ${missingLabels}`);
+            goToPrerequisite(next);
+            i = next - 1;
+            continue;
+          }
+          console.log(`\n${DIVIDER}`);
+          console.log(`${stepNum} ${typeLabel}: ${step.name}`);
+          console.log(`    ⛓  This step needs: ${missingLabels}`);
+          const unreachable = missing.filter((k) => flatSteps[k].filteredByEnv);
+          if (unreachable.length > 0)
+            console.log(
+              `    ⚠️  Not in this environment (when:): ${unreachable.map(ref).join(', ')}`,
+            );
+          const offer = next ?? runnable[0];
+          let answer = '';
+          if (rlClosed) {
+            // stdin is gone: run what can run (once each), then go on.
+            answer = next !== undefined ? '' : 'y';
+          } else {
+            for (;;) {
+              answer = (
+                await question(
+                  offer !== undefined
+                    ? `    Start anyway? [y=start without it / Enter=run ${ref(offer)} first, then come back]: `
+                    : '    Start anyway? [y=start without it / q=quit]: ',
+                )
+              )
+                .trim()
+                .toLowerCase();
+              if (
+                isQuitHere(answer) &&
+                !(await abortGoesAhead(answer, walkKind))
+              )
+                continue;
+              if (
+                offer !== undefined ||
+                answer === 'y' ||
+                answer === 'yes' ||
+                isQuitHere(answer)
+              )
+                break;
+              if (rlClosed) {
+                answer = 'y';
+                break;
+              }
+            }
+          }
+          if (isQuitHere(answer)) {
+            abortWalk(i);
+            break;
+          }
+          if (offer !== undefined && answer !== 'y' && answer !== 'yes') {
+            goToPrerequisite(offer);
+            i = offer - 1;
+            continue;
+          }
+          needsNote = {
+            action: 'needs_override',
+            notes: `⚠️ Started without its needs: ${missingLabels}`,
+          };
+        } else if (prerequisitesRun.has(i)) {
+          needsNote = {
+            action: 'needs_satisfied',
+            notes: `⛓ Its needs ran first: ${(prerequisitesRun.get(i) ?? []).map(ref).join(', ')}`,
+          };
+        }
+        prerequisitesRun.delete(i);
+        const neededBy = prerequisiteOf.get(i);
+        prerequisiteOf.delete(i);
+        if (neededBy !== undefined && !needsNote)
+          needsNote = {
+            action: 'needs_prerequisite',
+            notes: `⛓ Run first: ${ref(neededBy)} needs it`,
+          };
+
         const resolvedCommand = tryResolve(step.command, step.variables);
+        // A script-only step has no inline command; its runnable action is
+        // `bash <path>`. runnableCommand is what the operator can copy/paste
+        // ([c]/[p]) and defaults to the inline command when present.
+        const scriptRunHint = step.script
+          ? tryResolve(`bash ${step.script}`, step.variables)
+          : undefined;
+        const runnableCommand = resolvedCommand ?? scriptRunHint;
         const resolvedInstruction = tryResolve(
           step.instruction,
           step.variables,
@@ -1534,29 +3964,137 @@ class OperationRunner {
         // instead of leaking raw ${VAR}. The assertion path interpolates
         // separately (sessionState) inside controller.verifyOutput.
         const resolvedExpect = step.expect
-          ? substituteExpectVars(step.expect, vars, step.variables)
+          ? substituteExpectVars(
+              step.expect,
+              { ...getBuiltinVariables({ startTime: runStartedAt }), ...vars },
+              step.variables,
+            )
           : undefined;
+
+        // `sessions` shows where the run is by the manual's number, also
+        // when it is aborted before any step completes.
+        if (!inRollback)
+          sessionManager.setCurrentStepLabel(
+            state.context.sessionId,
+            labelOf(i),
+          );
+
+        // What is on the clipboard now: [e] offers what is copied after this.
+        clipboardAtStepStart = lookAtClipboard();
 
         // Emit step_start for every step so the report can reconstruct the timeline
         logger.emit({
           type: 'step_start',
-          step: i,
+          ...site.tag,
+          label: labelOf(i),
           name: step.name,
           pic: step.pic,
           reviewer: step.reviewer,
+          // A rollback entry's record lists what it asked for, as the old
+          // rollback record did (command, or its instruction).
+          ...(inRollback
+            ? {
+                // The pane it is shown for (`tmux pane …:app.0`) when one
+                // is attached, as the rollback record always said.
+                session:
+                  attachedPaneTarget(step.session ?? 'default') ??
+                  step.session ??
+                  'default',
+                ...(runnableCommand
+                  ? { command: runnableCommand }
+                  : resolvedInstruction
+                    ? { command: resolvedInstruction, instruction: true }
+                    : {}),
+                ...(step.sub_steps?.length ? { section: true } : {}),
+              }
+            : {}),
         });
+        // What `needs` did on the way here, as a note on this step's record.
+        if (needsNote)
+          logger.emit({
+            type: 'user_input',
+            action: needsNote.action,
+            ...site.tag,
+            actor: state.context.operator,
+            notes: needsNote.notes,
+          });
 
         console.log(`\n${DIVIDER}`);
         console.log(`${stepNum} ${typeLabel}: ${step.name}`);
+        if (position.parent) console.log(`    Section  : ${position.parent}`);
+        const returnFrame = returns.at(-1);
+        console.log(
+          returnFrame && i === returnFrame.revisiting
+            ? returnFrame.needs
+              ? `    Next     : back to ${ref(returnFrame.to)} (it needs this step)`
+              : `    Next     : back to ${ref(returnFrame.to)} (re-running this step only)`
+            : position.next
+              ? `    Next     : ${position.next} (${position.remaining} remaining)`
+              : '    Next     : — last step',
+        );
         if (step.description)
           console.log(`    ${tryResolve(step.description, step.variables)}`);
-        if (step.pic) console.log(`    PIC      : ${step.pic}`);
+        if (step.pic) {
+          // Under focus mode, mark whether this step is the operator's own.
+          // (Other operators' steps are only reachable here with
+          // `--no-skip-others`; otherwise they're auto-skipped above.)
+          const focusTag = focusPic
+            ? stepBelongsToFocus(step, focusPic)
+              ? '  ★ your step'
+              : '  (assigned elsewhere)'
+            : '';
+          console.log(`    PIC      : ${step.pic}${focusTag}`);
+        } else if (focusPic) {
+          console.log('    PIC      : (shared — no PIC)');
+        }
         if (step.reviewer) console.log(`    Reviewer : ${step.reviewer}`);
         if (step.session) console.log(`    Session  : ${step.session}`);
+        const evidenceLine = evidenceHeaderLine(step.evidence, {
+          enforced: requireEvidence,
+        });
+        if (evidenceLine) console.log(`    ${evidenceLine}`);
         if (step.ticket)
           console.log(
             `    Ticket   : ${Array.isArray(step.ticket) ? step.ticket.join(', ') : step.ticket}`,
           );
+
+        // `resume` picked this step up again after the run stopped on it:
+        // say what was done on it before (a command sent from samaritan may
+        // already have run), once, and record it on the step for report.md.
+        if (
+          !inRollback &&
+          resumed?.recap &&
+          resumed.recap.index === i &&
+          !resumedRecapShown
+        ) {
+          resumedRecapShown = true;
+          console.log('');
+          for (const line of recapLines(resumed.recap)) {
+            console.log(`    ${line}`);
+          }
+          logger.emit({
+            type: 'user_input',
+            action: 'resumed_after_abort',
+            ...site.tag,
+            actor: state.context.operator,
+            notes: recapNote(resumed.recap),
+            pasted: resumed.recap.pastedAt !== undefined,
+            enter_sent: resumed.recap.enterSentAt !== undefined,
+            ...(resumed.recap.verify
+              ? { verified: resumed.recap.verify.pass }
+              : {}),
+          });
+        }
+
+        // `ask_if:` — a person decides, before the command is shown or
+        // [p]/[y]/[!] is offered. Default (Enter) is no: skipped.
+        if (step.ask_if) {
+          const asked = tryResolve(step.ask_if, step.variables) ?? '';
+          if (!(await askIfHolds(asked, site.tag))) {
+            i = skipForCondition(i, `ask_if: ${asked} — answered no`);
+            continue;
+          }
+        }
 
         // Parent steps (those with sub_steps) are section headers — show any
         // instruction as context then auto-advance; the sub_steps follow.
@@ -1565,7 +4103,7 @@ class OperationRunner {
           console.log('    ▶  (section — sub-steps follow)');
           await executor.executeStepManually(i, 'section header');
           persistProgress();
-          logger.emit({ type: 'step_complete', step: i });
+          emitStepComplete(site);
           continue;
         }
 
@@ -1578,39 +4116,47 @@ class OperationRunner {
         if (step.type === 'automatic' && !isSidecarAutomatic) {
           if (resolvedCommand)
             console.log(`\n${renderCodeBlock(resolvedCommand)}`);
+          else if (step.script) {
+            console.log(`\n    Script: ${step.script}`);
+            const scriptBody = readScriptContent(step.script);
+            if (scriptBody) console.log(renderCodeBlock(scriptBody));
+            else console.log(`    ⚠️  Script file not found: ${step.script}`);
+          }
 
           if (controller && step.session && resolvedCommand) {
             // tmux-backed automatic step
-            const choice = await promptAction(
+            const choice = await promptBarAction(
               [
                 { key: '↵', label: 'send' },
                 { key: 'c', label: 'copy' },
                 { key: 's', label: 'skip' },
-                { key: 'r', label: 'rollback' },
-                ...globalRollbackMenuItem,
-                { key: 'q', label: 'quit' },
+                ...rollbackMenuItems,
+                quitMenuItem,
               ],
               resolvedCommand,
+              step,
+              i,
             );
-            if (isQuit(choice)) {
-              executor.cancel();
-              console.log('\n⛔ Execution aborted by operator.');
+            if (isQuitHere(choice)) {
+              abortWalk(i);
               break;
             }
-            if (isGlobalRollback(choice)) {
-              if (await doGlobalRollback(i)) break;
-              continue;
-            }
-            if (isRollback(choice)) {
-              await doRollback(step, i);
-              continue;
-            }
+            // [g] / [r] already ran inside promptBarAction.
+            if (isGlobalRollback(choice)) break;
+            if (isRollback(choice)) continue;
             if (isSkip(choice)) {
               executor.skipStep(i);
+              // Logged, or the report shows an operator skip as an unfinished step.
+              logSkip(i);
               console.log('    ⏭  Skipped.');
               continue;
             }
-            await controller.sendCommand(step.session, resolvedCommand, i);
+            await controller.sendCommand(
+              step.session,
+              resolvedCommand,
+              i,
+              rollbackTagOf(site),
+            );
             await executor.executeStepManually(
               i,
               `sent via tmux [${step.session}]`,
@@ -1624,17 +4170,26 @@ class OperationRunner {
                 `    🔍 Checking expected output for: ${resolvedCommand ?? step.command}`,
               );
               const { state: vState, assertResult } =
-                await controller.runVerify(step, i);
+                await controller.runVerify(
+                  step,
+                  site.tag.step,
+                  rollbackTagOf(site),
+                );
               if (assertResult) {
+                verifyResults.set(site.key, assertResult.pass);
                 console.log(renderAssertOutcome(assertResult));
                 if (!assertResult.pass) {
-                  const action = await promptAssertFailureAction(i, {
-                    commandToCopy: resolvedCommand,
-                  });
-                  if (action === 'rollback') {
-                    await doRollback(step, i);
-                    continue;
-                  }
+                  const askAction = () =>
+                    promptAssertFailureAction(site, {
+                      commandToCopy: resolvedCommand,
+                      quitKey: true,
+                    });
+                  let action = await askAction();
+                  // A rollback that did not run (declined, none to run)
+                  // asks again instead of moving on to the next step.
+                  while (action === 'rollback' && !(await doRollback(step, i)))
+                    action = await askAction();
+                  if (action === 'rollback') continue;
                   if (action === 'stop') {
                     console.log('    ❌ Stopping due to failed assertion.');
                     break;
@@ -1645,39 +4200,36 @@ class OperationRunner {
               logger.emit({
                 type: 'user_input',
                 action: 'verify_ok',
-                step: i,
+                ...site.tag,
                 actor: state.context.operator,
               });
             }
-            controller.completeStep(i);
+            emitStepComplete(site);
           } else {
             // prompt-only automatic step
-            const choice = await promptAction(
+            const choice = await promptBarAction(
               [
                 { key: '↵', label: 'confirm' },
                 ...(resolvedCommand ? [{ key: 'c', label: 'copy' }] : []),
                 { key: 's', label: 'skip' },
-                { key: 'r', label: 'rollback' },
-                ...globalRollbackMenuItem,
-                { key: 'q', label: 'quit' },
+                ...rollbackMenuItems,
+                quitMenuItem,
               ],
               resolvedCommand,
+              step,
+              i,
             );
-            if (isQuit(choice)) {
-              executor.cancel();
-              console.log('\n⛔ Execution aborted by operator.');
+            if (isQuitHere(choice)) {
+              abortWalk(i);
               break;
             }
-            if (isGlobalRollback(choice)) {
-              if (await doGlobalRollback(i)) break;
-              continue;
-            }
-            if (isRollback(choice)) {
-              await doRollback(step, i);
-              continue;
-            }
+            // [g] / [r] already ran inside promptBarAction.
+            if (isGlobalRollback(choice)) break;
+            if (isRollback(choice)) continue;
             if (isSkip(choice)) {
               executor.skipStep(i);
+              // Logged, or the report shows an operator skip as an unfinished step.
+              logSkip(i);
               console.log('    ⏭  Skipped.');
               continue;
             }
@@ -1686,10 +4238,10 @@ class OperationRunner {
             logger.emit({
               type: 'user_input',
               action: 'confirmed',
-              step: i,
+              ...site.tag,
               actor: state.context.operator,
             });
-            logger.emit({ type: 'step_complete', step: i });
+            emitStepComplete(site);
             console.log('    ✅ Step marked complete.');
           }
         } else if (step.type === 'manual' || isSidecarAutomatic) {
@@ -1697,12 +4249,15 @@ class OperationRunner {
           if (resolvedCommand) {
             if (isSidecarAutomatic) {
               // Sidecar: display command prominently — operator runs it themselves
-              console.log('\n    Run this command in your terminal:');
-              console.log(renderCodeBlock(resolvedCommand));
+              // (or [p] pastes it when a pane is attached — say so up front).
               const sessionName = step.session ?? 'default';
+              console.log(
+                `\n    ${runCommandHeader({ paneTarget: attachedPaneTarget(sessionName), canRun: paneCanRun(sessionName) })}`,
+              );
+              console.log(renderCodeBlock(resolvedCommand));
               logger.emit({
                 type: 'command_displayed',
-                step: i,
+                ...site.tag,
                 session: sessionName,
                 command: resolvedCommand,
               });
@@ -1710,83 +4265,406 @@ class OperationRunner {
               console.log('\n    Command reference:');
               console.log(renderCodeBlock(resolvedCommand));
             }
+          } else if (step.script) {
+            // A script-only step: show the path + embedded content, and the
+            // `bash <path>` invocation the operator runs (or [c]/[p] to copy).
+            console.log(`\n    Script: ${step.script}`);
+            const scriptBody = readScriptContent(step.script);
+            if (scriptBody) console.log(renderCodeBlock(scriptBody));
+            else console.log(`    ⚠️  Script file not found: ${step.script}`);
+            if (isSidecarAutomatic)
+              console.log(
+                `\n    ${runCommandHeader({
+                  paneTarget: attachedPaneTarget(step.session ?? 'default'),
+                  canRun: paneCanRun(step.session ?? 'default'),
+                  script: true,
+                })}`,
+              );
+            else console.log('\n    Run:');
+            if (runnableCommand) console.log(renderCodeBlock(runnableCommand));
+            if (isSidecarAutomatic && runnableCommand) {
+              const sessionName = step.session ?? 'default';
+              logger.emit({
+                type: 'command_displayed',
+                ...site.tag,
+                session: sessionName,
+                command: runnableCommand,
+              });
+            }
           }
 
           // Baseline the capture offset at the start of each step.
           // Uses captureRef so [t] can swap the backend and this closure stays fresh.
           const sessionName = step.session ?? 'default';
+          // Repair a stolen/closed pipe BEFORE baselining, so this step's
+          // output is captured in full. A new step also forgets the previous
+          // paste anchor: its command has not been pasted yet.
+          repairCapture(sessionName);
+          captureRef.interrupted = false;
+          captureRef.pasteAnchor = undefined;
           captureRef.stepOffset = captureRef.backend?.hasTarget(sessionName)
             ? captureRef.backend.currentOffset(sessionName)
             : 0;
           const captureSinceStepStart = (): string | undefined => {
-            const { backend, stepOffset } = captureRef;
+            const { backend } = captureRef;
             if (!backend || !backend.hasTarget(sessionName)) return undefined;
-            return backend.readOutput(sessionName, stepOffset);
+            if (repairCapture(sessionName)) captureRef.interrupted = true;
+            // [v] judges only output after this step's last [p] paste: text
+            // from an earlier attempt (or a resumed run from a previous day)
+            // is stale. Without a paste (the operator typed the command) the
+            // step-start baseline applies.
+            const from = captureRef.pasteAnchor
+              ? Math.max(
+                  captureRef.stepOffset,
+                  captureRef.pasteAnchor.pipeOffset,
+                )
+              : captureRef.stepOffset;
+            const slice = backend.readOutput(sessionName, from);
+            if (!captureRef.interrupted) return slice;
+            // The pipe missed part of this step: read the pane's scrollback
+            // from the line the command was pasted on (a deterministic anchor),
+            // falling back to the last echo of the command when there was no
+            // paste or the anchor scrolled off — that older fallback may
+            // include an earlier attempt's output.
+            const history = backend.captureHistory?.(sessionName);
+            const fromPaste = sliceFromPaneLine(
+              history?.text ?? '',
+              captureRef.pasteAnchor?.startLine,
+              history?.baseLine,
+              runnableCommand,
+            );
+            if (fromPaste !== undefined) {
+              console.log(
+                '    ℹ️  Pipe capture was interrupted this step — reading the pane scrollback from the paste point.',
+              );
+              return fromPaste.trimEnd();
+            }
+            const echoed = sliceFromLastCommandEcho(
+              history?.text ?? '',
+              runnableCommand,
+            );
+            if (echoed === undefined) return slice;
+            // Screen rows below the prompt are padding, not output — trim so
+            // the prompt is the last line again (stripTrailingPrompt).
+            console.log(
+              '    ℹ️  Pipe capture was interrupted this step — reading the pane scrollback from the last echo of the command (no paste anchor; an earlier attempt may be included).',
+            );
+            return echoed.trimEnd();
+          };
+
+          // [p] — paste the resolved command (or `bash <script>` for a
+          // script-only step) into the attached pane WITHOUT executing it (no
+          // Enter). Operator reviews it, then presses Enter there or [y] here
+          // (guarded — see pressArmedEnter), then [v] to verify. Multi-line
+          // commands paste without asking: bracketed paste lands them as one
+          // un-run block. Only available once a pane is attached (spawn-own
+          // session or [t]/--attach). True when something was pasted.
+          const pasteStepCommand = async (
+            // 'run' / 'rerun': the guarded Enter follows at once, so the
+            // message does not ask the operator to press anything.
+            purpose: 'paste' | 'run' | 'rerun' = 'paste',
+          ): Promise<boolean> => {
+            const backend = captureRef.backend;
+            if (
+              !runnableCommand ||
+              !backend?.hasTarget(sessionName) ||
+              !backend.pasteCommand
+            ) {
+              console.log(
+                '    ⚠️  No tmux pane attached — press [t] to attach a pane first.',
+              );
+              return false;
+            }
+            if (blockedByUnrunPaste()) return false;
+            if (stillRunning(backend, sessionName)) {
+              console.log(
+                `    ⏳ ${backend.describeTarget(sessionName)} is not back at its prompt: the last command may still be running, and a paste would go to it.`,
+              );
+              if (!(await askDefaultNo('    Paste anyway? [y/N]: '))) {
+                console.log(
+                  '    ↩  Nothing pasted. Wait for it, or [v] to check it.',
+                );
+                return false;
+              }
+              lastRun = undefined;
+            }
+            const beforePaste = backend.paneState?.(sessionName);
+            // Anchor [v] to this paste: only output after it counts.
+            recordPasteAnchor(backend, sessionName, beforePaste);
+            backend.pasteCommand(sessionName, runnableCommand);
+            lastPaste = {
+              backend,
+              sessionName,
+              command: runnableCommand,
+              where: site.where,
+              name: step.name,
+            };
+            // Recorded as a user_input breadcrumb (not command_sent): sidecar
+            // never executes, so folding it into the step's command list would
+            // render a misleading duplicate "Command sent" row in the report.
+            logger.emit({
+              type: 'user_input',
+              action: 'send_to_pane',
+              ...site.tag,
+              session: sessionName,
+              command: runnableCommand,
+              actor: state.context.operator,
+            });
+            const armed = await armAfterPaste(
+              backend,
+              sessionName,
+              runnableCommand,
+              site.where,
+              beforePaste,
+            );
+            const target = backend.describeTarget(sessionName);
+            if (purpose !== 'paste')
+              console.log(
+                armed
+                  ? `    ⌨️  Pasted${purpose === 'rerun' ? ' again' : ''} into ${target}.`
+                  : `    ⌨️  Pasted${purpose === 'rerun' ? ' again' : ''} into ${target}, but could not confirm it is on the input line — press Enter there to run, then [v] to verify.`,
+              );
+            else
+              console.log(
+                armed
+                  ? `    ⌨️  Pasted into ${target} — review it there, then [y] to run it${step.expect ? ' (verify follows)' : ''}.`
+                  : `    ⌨️  Pasted into ${target} — review it, press Enter there to run, then [v] to verify.`,
+              );
+            return true;
+          };
+          // [y] — the guarded Enter for this step's armed paste, then wait for
+          // the command to finish. `undefined` = Enter not sent.
+          const runArmedStepPaste = async (): Promise<
+            'prompt' | 'quiet' | 'gone' | 'key' | undefined
+          > => {
+            const backend = captureRef.backend;
+            const watch = pressArmedEnter(site);
+            if (!watch || !backend) return undefined;
+            return waitForCommand(backend, sessionName, watch, !!step.expect);
+          };
+          // `y=re-run` on a failed verify: paste the same command again and
+          // press the same guarded Enter — one key instead of Enter (back to the bar), [p],
+          // [y]. Offered only when both writes are possible on this pane.
+          const canRerun = (): boolean => {
+            return !!runnableCommand && paneCanRun(sessionName);
+          };
+          const rerunStepCommand = async (): Promise<boolean> => {
+            if (!(await pasteStepCommand('rerun'))) return false;
+            if (!isArmedAt(site.where)) return false;
+            const end = await runArmedStepPaste();
+            return end === 'prompt' || end === 'quiet';
+          };
+          // After a verify: with run.advance_on_pass a PASS completes the step.
+          const verifyThenMaybeAdvance = async (): Promise<boolean> => {
+            verifyPassedStep = undefined;
+            await verifyStep();
+            return advanceOnPass && verifyPassedStep === site.key;
+          };
+          const verifyStep = (): Promise<void> =>
+            verifyManualOutput(
+              step,
+              site,
+              captureSinceStepStart,
+              resolvedExpect,
+              runnableCommand,
+              () => captureRef.backend?.captureScreen?.(sessionName),
+              () => captureRef.backend?.promptLine?.(sessionName),
+              canRerun() ? rerunStepCommand : undefined,
+              () =>
+                paneLooksBusy(
+                  captureRef.pasteAnchor,
+                  captureRef.backend?.paneState?.(sessionName),
+                ),
+            );
+          // Stray-Enter guard: ↵ on a sidecar step whose pane shows nothing
+          // pasted and nothing run since the step started (typically the
+          // second Enter after a verify PASS landing on the NEXT step). A
+          // command typed by hand produces output, so it never asks.
+          // `resume`: this step's command ran before the run stopped and its
+          // output, still in the pane, passed its expect (see below).
+          let verifiedBeforeStop = false;
+          const confirmDoneWithNothingRun = async (): Promise<boolean> => {
+            const backend = captureRef.backend;
+            if (verifiedBeforeStop) return true;
+            if (
+              mode !== 'sidecar' ||
+              !runnableCommand ||
+              captureRef.pasteAnchor ||
+              !backend?.hasTarget(sessionName)
+            )
+              return true;
+            const output = captureSinceStepStart();
+            if (output === undefined || output.trim()) return true;
+            console.log(
+              `\n    ⚠️  Nothing was pasted or run in ${backend.describeTarget(sessionName)} since this step started.`,
+            );
+            if (!(await confirmKey('    Mark done anyway? [y / n=go back]: ')))
+              return false;
+            logger.emit({
+              type: 'user_input',
+              action: 'done_without_run',
+              ...site.tag,
+              actor: state.context.operator,
+            });
+            return true;
           };
 
           let manualNotes = '';
+          // [r] ran this step's rollback from the bar (the run then moves on).
+          let rolledBack = false;
           // Set by the [b] back / [j] jump actions: the index to navigate to.
           // Handled right after the inner loop so step execution is bypassed.
           // navIsJump distinguishes a forward jump (skip intermediate steps)
           // from a backward rewind (reset later steps to pending).
           let navTarget: number | undefined;
           let navIsJump = false;
+          // [b] → re-run only the picked step, then come back (#117).
+          let navRerunOnly = false;
+          const earlierPaste = unrunPaste(lastPaste);
+          if (earlierPaste && earlierPaste.where !== site.where) {
+            console.log(
+              `\n    ⚠️  ${earlierPaste.backend.describeTarget(earlierPaste.sessionName)} still has the paste from "${earlierPaste.name}" on its input line, not run: ${pastePreview(earlierPaste.command)}`,
+            );
+          }
+          const stepConfirm = normalizeConfirm(
+            step.confirm,
+            (text) => tryResolve(text, step.variables) ?? text,
+          );
+          // Set when run.advance_on_pass completes the step after a PASS: the
+          // next pass through the bar acts as ↵ without reading a key, so
+          // every completion gate below still applies.
+          let advance = false;
+          // `resume` on a step whose command samaritan had sent before the
+          // run stopped: it may have run. Before anyone runs it again, check
+          // the output it left in the pane's scrollback against this step's
+          // expect (the same verify as [v]). A PASS lets ↵ complete the step
+          // without running the command twice; anything else is the normal
+          // step, with the recap above it. Once per resume.
+          if (
+            !inRollback &&
+            resumed?.recap?.index === i &&
+            !resumedVerifyDone &&
+            (resumed.recap.enterSentAt || resumed.recap.pastedAt) &&
+            step.expect
+          ) {
+            resumedVerifyDone = true;
+            const backend = captureRef.backend;
+            const fromScrollback = (): string | undefined => {
+              const history = captureRef.backend?.captureHistory?.(sessionName);
+              return sliceFromLastCommandEcho(
+                history?.text ?? '',
+                runnableCommand,
+              )?.trimEnd();
+            };
+            // The echo of the command plus at least one more line (its
+            // output, or the prompt it returned to). A lone line is the
+            // command still un-run on the input line.
+            const left = backend?.hasTarget(sessionName)
+              ? fromScrollback()
+              : undefined;
+            if (!backend?.hasTarget(sessionName)) {
+              console.log(
+                '    ℹ️  Attach the pane it ran in ([t]), then [v] checks the output it left there.',
+              );
+            } else if (!left || left.split('\n').length < 2) {
+              console.log(
+                '    ℹ️  No output of it is left in the pane to check. Look at the system before running it again.',
+              );
+            } else {
+              console.log(
+                "    🔍 Checking the output it left in the pane against this step's expect...",
+              );
+              verifyPassedStep = undefined;
+              await verifyManualOutput(
+                step,
+                site,
+                fromScrollback,
+                resolvedExpect,
+                runnableCommand,
+                () => captureRef.backend?.captureScreen?.(sessionName),
+                () => captureRef.backend?.promptLine?.(sessionName),
+              );
+              if (verifyPassedStep === site.key) {
+                verifiedBeforeStop = true;
+                advance = advanceOnPass;
+                console.log(
+                  '    ↻  It already ran and passed: no need to run it again.',
+                );
+              }
+            }
+          }
           while (true) {
-            const evidenceForStep = stepEvidence(i);
-            if (step.expect) {
+            // Stopped from inside this bar (a rejection in a rollback walked
+            // from a failed verify): nothing more on this step.
+            if (executor.getState().status === 'cancelled') break;
+            const evidenceForStep = stepEvidence(site);
+            if (stepConfirm && !advance) {
+              console.log(
+                `\n    ☑️  Confirm before done: ${stepConfirm.prompt}${stepConfirm.result === 'required' ? ' (result required)' : ''}`,
+              );
+            }
+            if (step.expect && !advance) {
               console.log(
                 `\n    Expected: ${renderExpectDescription(resolvedExpect)}`,
               );
             }
-            console.log(
-              '\n' +
-                renderKeyHints([
-                  { key: '↵', label: 'done' },
-                  ...(resolvedCommand ? [{ key: 'c', label: 'copy' }] : []),
-                  { key: 'n', label: 'note' },
-                  { key: 'e', label: 'evidence' },
-                  ...(evidenceForStep.length
-                    ? [{ key: 'x', label: 'remove evidence' }]
-                    : []),
-                  ...(step.expect ? [{ key: 'v', label: 'verify' }] : []),
-                  ...(mode === 'sidecar'
-                    ? [{ key: 't', label: 'attach pane' }]
-                    : []),
-                  ...(mode === 'sidecar' && resolvedCommand
-                    ? [{ key: 'p', label: 'send to pane' }]
-                    : []),
-                  ...(i > 0 ? [{ key: 'b', label: 'back' }] : []),
-                  ...(i < steps.length - 1
-                    ? [{ key: 'j', label: 'jump' }]
-                    : []),
-                  { key: 's', label: 'skip' },
-                  { key: 'r', label: 'rollback' },
-                  ...globalRollbackMenuItem,
-                  { key: 'abort', label: 'abort' },
-                ]),
-            );
-            const input = await readActionKey();
+            // Compact bar: the usual flow keys + `?` for the rest. Every key
+            // works whether shown or not (see src/lib/step-actions.ts).
+            const barContext = {
+              sidecar: mode === 'sidecar',
+              armed: isArmedAt(site.where),
+              hasCommand: !!runnableCommand,
+              hasExpect: !!step.expect,
+              paneAttached: !!captureRef.backend?.hasTarget(sessionName),
+              canRun: canRerun(),
+              hasEvidence: evidenceForStep.length > 0,
+              evidenceMissing: needsEvidenceGate(site, step),
+              canGoBack: i > 0,
+              canJump: i < steps.length - 1,
+              hasGlobalRollback: hasGlobalRollback && !inRollback,
+              inRollback,
+            };
+            const hints = stepActionHints(barContext);
+            const legend =
+              flowLegendShown || advance
+                ? undefined
+                : sidecarFlowLegend(barContext);
+            if (legend) {
+              flowLegendShown = true;
+              console.log(`\n    ${legend}`);
+            }
+            if (!advance) console.log(`\n${renderKeyHints(hints.primary)}`);
+            const input = advance ? '' : await readActionKey(barKeys);
+            if (advance) {
+              advance = false;
+              console.log('    ⏩ Completing the step (run.advance_on_pass).');
+            }
             const inputChoice = input.trim().toLowerCase();
-            if (isQuit(inputChoice)) {
-              executor.cancel();
-              console.log('\n⛔ Execution aborted by operator.');
+            if (inputChoice === '?' || inputChoice === 'more') {
+              console.log(renderKeyHints(hints.more));
+              continue;
+            }
+            if (isQuitHere(inputChoice)) {
+              if (!(await abortGoesAhead(inputChoice, walkKind))) continue;
+              abortWalk(i);
               manualNotes = '';
               break;
             }
+            if (rollbackRefused(inputChoice)) continue;
             if (
-              resolvedCommand &&
+              runnableCommand &&
               (inputChoice === 'c' || inputChoice === 'copy')
             ) {
-              await copyCommand(resolvedCommand);
+              await copyCommand(runnableCommand);
               continue;
             }
             if (inputChoice === 'n' || inputChoice === 'note') {
-              const note = (await question('    Note: ')).trim();
+              const note = (await readMultiline('    Note: '))?.trim();
               if (note) {
                 logger.emit({
                   type: 'user_input',
                   action: 'note',
-                  step: i,
+                  ...site.tag,
                   actor: state.context.operator,
                   notes: note,
                 });
@@ -1795,28 +4673,26 @@ class OperationRunner {
               continue;
             }
             if (inputChoice === 'e' || inputChoice === 'evidence') {
-              await captureEvidence(i, captureSinceStepStart);
+              await captureEvidence(
+                site,
+                step.evidence,
+                captureSinceStepStart,
+                () => captureRef.backend?.captureScreen?.(sessionName),
+              );
               continue;
             }
             if (
               evidenceForStep.length &&
               (inputChoice === 'x' || inputChoice === 'remove')
             ) {
-              await removeStepEvidence(i);
+              await removeStepEvidence(site);
               continue;
             }
             if (
               step.expect &&
               (inputChoice === 'v' || inputChoice === 'verify')
             ) {
-              await verifyManualOutput(
-                step,
-                i,
-                captureSinceStepStart,
-                resolvedExpect,
-                resolvedCommand,
-                () => captureRef.backend?.captureScreen?.(sessionName),
-              );
+              advance = await verifyThenMaybeAdvance();
               continue;
             }
             if (
@@ -1824,36 +4700,10 @@ class OperationRunner {
               (inputChoice === 't' || inputChoice === 'attach')
             ) {
               // [t] — attach (or swap) a tmux pane for capture. Offer a
-              // numbered picker of existing panes; typing a raw target
-              // (e.g. mysession:0.0 or %3) still works.
-              const panes = listTmuxPanes();
-              let targetAns: string;
-              if (panes.length > 0) {
-                console.log('\n    Available tmux panes:');
-                panes.forEach((p, idx) => {
-                  const cmd = p.currentCommand ? `  ${p.currentCommand}` : '';
-                  const self = p.isSelf ? '  (this pane — samaritan)' : '';
-                  console.log(`      ${idx + 1}) ${p.target}${cmd}${self}`);
-                });
-                targetAns = (
-                  await question(
-                    '    Select pane [number or target, Enter to cancel]: ',
-                  )
-                ).trim();
-                const picked = Number.parseInt(targetAns, 10);
-                if (
-                  Number.isInteger(picked) &&
-                  picked >= 1 &&
-                  picked <= panes.length &&
-                  String(picked) === targetAns
-                ) {
-                  targetAns = panes[picked - 1].target;
-                }
-              } else {
-                targetAns = (
-                  await question('    Tmux pane target (Enter to cancel): ')
-                ).trim();
-              }
+              // numbered picker of existing panes by name; typing a raw
+              // target (e.g. mysession:deploy.0 or %3) still works. The
+              // answer is resolved against a fresh list-panes (resolvePanePick).
+              const targetAns = await pickTmuxPane(question);
               if (!targetAns) {
                 console.log('    ↩  Cancelled.');
                 continue;
@@ -1872,8 +4722,24 @@ class OperationRunner {
                 `${state.context.sessionId}-${i}`,
                 targetAns,
               );
-              newCapture.attach();
+              const newPaneId = newCapture.resolvePaneId();
+              if (isOwnPane(newPaneId)) {
+                console.log(
+                  '    ⚠️  That is the pane samaritan runs in — pick the pane where you run commands.',
+                );
+                continue;
+              }
+              const { previousOwner } = newCapture.attach();
+              if (previousOwner)
+                console.warn(`  ${paneTakeoverWarning(previousOwner)}`);
               captureRef.backend = newCapture;
+              captureRef.interrupted = false;
+              // A different pane: its command has not been pasted yet.
+              captureRef.pasteAnchor = undefined;
+              sessionManager.setAttachTarget(
+                state.context.sessionId,
+                newPaneId ?? targetAns,
+              );
               // Re-baseline the step offset on the new backend
               captureRef.stepOffset = newCapture.currentOffset(sessionName);
               logger.emit({
@@ -1888,65 +4754,57 @@ class OperationRunner {
             }
             if (
               mode === 'sidecar' &&
-              resolvedCommand &&
+              runnableCommand &&
               (inputChoice === 'p' || inputChoice === 'send')
             ) {
-              // [p] — paste the resolved command into the attached pane WITHOUT
-              // executing it (no Enter). Operator reviews it, presses Enter
-              // themselves, then [v] to verify. Only available once a pane is
-              // attached (spawn-own session or [t]/--attach).
-              const backend = captureRef.backend;
-              if (!backend?.hasTarget(sessionName) || !backend.pasteCommand) {
-                console.log(
-                  '    ⚠️  No tmux pane attached — press [t] to attach a pane first.',
-                );
-                continue;
+              // [p] — paste without Enter (see pasteStepCommand).
+              await pasteStepCommand();
+              continue;
+            }
+            if (
+              mode === 'sidecar' &&
+              (inputChoice === 'y' || inputChoice === 'run')
+            ) {
+              // [y] — press Enter in the pane for THIS step's [p] paste, only
+              // while the pane provably still holds it unrun (pressArmedEnter),
+              // then wait for it to finish and auto-verify `expect`.
+              const end = await runArmedStepPaste();
+              if (step.expect && (end === 'prompt' || end === 'quiet'))
+                advance = await verifyThenMaybeAdvance();
+              continue;
+            }
+            if (mode === 'sidecar' && runnableCommand && inputChoice === '!') {
+              // [!] — paste + the same guarded Enter in one key (the command
+              // is already on screen above). Its own key, not `y`: a `y`
+              // meant for a y/n prompt must never start a command.
+              if (!isArmedAt(site.where)) {
+                if (!(await pasteStepCommand('run'))) continue;
+                if (!isArmedAt(site.where)) continue;
               }
-              backend.pasteCommand(sessionName, resolvedCommand);
-              // Recorded as a user_input breadcrumb (not command_sent): sidecar
-              // never executes, so folding it into the step's command list would
-              // render a misleading duplicate "Command sent" row in the report.
-              logger.emit({
-                type: 'user_input',
-                action: 'send_to_pane',
-                step: i,
-                session: sessionName,
-                command: resolvedCommand,
-                actor: state.context.operator,
-              });
-              console.log(
-                `    ⌨️  Pasted into ${backend.describeTarget(sessionName)} — review it, press Enter there to run, then [v] to verify.`,
-              );
+              const end = await runArmedStepPaste();
+              if (step.expect && (end === 'prompt' || end === 'quiet'))
+                advance = await verifyThenMaybeAdvance();
               continue;
             }
             if (i > 0 && (inputChoice === 'b' || inputChoice === 'back')) {
               // [b] — go back to an earlier (already-processed) step and re-run
               // from there. Single sub-prompt (number) keeps within the readline
               // batch-stdin constraint (Gotcha #3).
-              console.log('\n    Go back to which step?');
-              for (let k = 0; k < i; k++) {
-                console.log(
-                  `      ${k + 1}) [${flatSteps[k].label}] ${steps[k].step.name} (${steps[k].status})`,
+              const picked = await pickStep(
+                'Go back to which step?',
+                Array.from({ length: i }, (_, k) => k),
+                (k) => steps[k].status,
+              );
+              if (picked === undefined) continue;
+              navTarget = picked;
+              // With steps in between, a rewind would reset all of them (and
+              // a [j] back over them would record them skipped). Offer to
+              // re-run only the picked step and come back here instead.
+              if (navTarget < i - 1) {
+                navRerunOnly = await confirmKey(
+                  `    Re-run only ${ref(navTarget)}, then come back to ${ref(i)}? [y / n=rewind: everything from ${noun} ${labelOf(navTarget)} to ${noun} ${labelOf(i)} runs again]: `,
                 );
               }
-              const ans = (
-                await question('    Step number [Enter to cancel]: ')
-              ).trim();
-              if (!ans) {
-                console.log('    ↩  Cancelled.');
-                continue;
-              }
-              const picked = Number.parseInt(ans, 10);
-              if (
-                !Number.isInteger(picked) ||
-                picked < 1 ||
-                picked > i ||
-                String(picked) !== ans
-              ) {
-                console.log('    ⚠️  Invalid step.');
-                continue;
-              }
-              navTarget = picked - 1;
               break;
             }
             if (
@@ -1956,40 +4814,104 @@ class OperationRunner {
               // [j] — jump forward to a later step. Steps in between are marked
               // skipped (see executor.jumpToStep). Single sub-prompt (number)
               // keeps within the readline batch-stdin constraint (Gotcha #3).
-              console.log(
-                '\n    Jump to which step? (steps in between are marked skipped)',
+              const picked = await pickStep(
+                'Jump to which step? (steps in between are marked skipped)',
+                Array.from(
+                  { length: steps.length - i - 1 },
+                  (_, k) => i + 1 + k,
+                ),
+                (k) => steps[k].status,
               );
-              for (let k = i + 1; k < steps.length; k++) {
-                console.log(
-                  `      ${k + 1}) [${flatSteps[k].label}] ${steps[k].step.name} (${steps[k].status})`,
-                );
-              }
-              const ans = (
-                await question('    Step number [Enter to cancel]: ')
-              ).trim();
-              if (!ans) {
-                console.log('    ↩  Cancelled.');
-                continue;
-              }
-              const picked = Number.parseInt(ans, 10);
-              if (
-                !Number.isInteger(picked) ||
-                picked < i + 2 ||
-                picked > steps.length ||
-                String(picked) !== ans
-              ) {
-                console.log('    ⚠️  Invalid step.');
-                continue;
-              }
-              navTarget = picked - 1;
+              if (picked === undefined) continue;
+              navTarget = picked;
               navIsJump = true;
               break;
             }
-            if (hasGlobalRollback && isGlobalRollback(inputChoice)) {
+            if (
+              hasGlobalRollback &&
+              !inRollback &&
+              isGlobalRollback(inputChoice)
+            ) {
               if (await doGlobalRollback(i)) {
                 manualNotes = '';
                 break;
               }
+              continue;
+            }
+            // [r] runs here: nothing ran (declined, none to roll back) stays
+            // on the bar; it used to move on to the next step, not done.
+            if (!inRollback && isRollback(inputChoice)) {
+              if (!(await doRollback(step, i))) continue;
+              rolledBack = true;
+              break;
+            }
+            // A known action key that does not apply here ([v] without
+            // expect, [p] without a command, …) used to fall through to
+            // "done". Say why and stay on the bar.
+            const unavailable = unavailableKeyMessage(inputChoice, barContext);
+            if (unavailable) {
+              console.log(`    ⚠️  ${unavailable}`);
+              continue;
+            }
+            // ↵ / notes / `s` while the command `[y]` started from THIS step
+            // is still in front (the operator stopped waiting): a stray key
+            // there would finish or skip a step whose command has not
+            // finished. A passed verify already saw its output.
+            const leaving = input.trim().toLowerCase();
+            if (
+              !isRollback(leaving) &&
+              leaving !== 'abort' &&
+              verifyResults.get(site.key) !== true &&
+              stillRunning(captureRef.backend, sessionName, site.where)
+            ) {
+              console.log(
+                `\n    ⏳ The command started in ${captureRef.backend?.describeTarget(sessionName)} is not back at its prompt — it may still be running.`,
+              );
+              const yes = await askDefaultNo(
+                isSkip(leaving)
+                  ? '    Skip anyway? [y/N]: '
+                  : '    Mark done anyway? [y/N]: ',
+              );
+              if (yes === false) {
+                console.log(
+                  '    ↩  Back to the step. Wait for it, or [v] to check it.',
+                );
+                continue;
+              }
+            }
+            // About to complete this step (any non-action input = confirm or
+            // free-text notes). If it requires evidence and none is captured,
+            // refuse inline and stay on THIS bar — no sub-menu, no step
+            // re-entry. Skip/rollback/abort still fall through to break.
+            const pending = input.trim().toLowerCase();
+            if (
+              !isSkip(pending) &&
+              !isRollback(pending) &&
+              pending !== 'abort' &&
+              needsEvidenceGate(site, step)
+            ) {
+              console.log(
+                `\n    ${evidenceGateMessage(!!captureRef.backend?.hasTarget(sessionName), wantedEvidenceTypes(step.evidence))}`,
+              );
+              continue; // re-render only the bar; header/command stay put
+            }
+            if (
+              !isSkip(pending) &&
+              !isRollback(pending) &&
+              pending !== 'abort' &&
+              !(await confirmDoneWithUnrunPaste(site))
+            ) {
+              continue;
+            }
+            if (pending === '' && !(await confirmDoneWithNothingRun())) {
+              continue;
+            }
+            if (
+              !isSkip(pending) &&
+              !isRollback(pending) &&
+              pending !== 'abort' &&
+              !(await askConfirm(site, stepConfirm))
+            ) {
               continue;
             }
             manualNotes = input;
@@ -2009,23 +4931,33 @@ class OperationRunner {
               // Record the jumped-over steps (current step i through the target)
               // as skipped in the black box, so the report reflects them.
               for (let k = i; k < navTarget; k++) logSkip(k);
+            } else if (navRerunOnly) {
+              executor.revisitStep(navTarget);
+              // Back here once it is done; an outer return stays below it.
+              returns.push({ to: i, revisiting: navTarget });
             } else {
               executor.goToStep(navTarget);
+              returns.length = 0;
             }
             persistProgress();
             logger.emit({
               type: 'user_input',
-              action: navIsJump ? 'jump' : 'back',
-              step: i,
+              action: navIsJump ? 'jump' : navRerunOnly ? 'rerun' : 'back',
+              ...site.tag,
               actor: state.context.operator,
               notes: navIsJump
-                ? `jumped to step ${navTarget + 1}`
-                : `re-running from step ${navTarget + 1}`,
+                ? `jumped to ${ref(navTarget)}`
+                : navRerunOnly
+                  ? `re-running ${ref(navTarget)} only, then back to ${ref(i)}`
+                  : `re-running from ${ref(navTarget)}`,
+              return_stack: returnStack(),
             });
             console.log(
               navIsJump
-                ? `    ⏭  Jumping to step ${navTarget + 1} — steps in between marked skipped.`
-                : `    ↩  Going back to step ${navTarget + 1} — re-running from there.`,
+                ? `    ⏭  Jumping to ${ref(navTarget)} — steps in between marked skipped.`
+                : navRerunOnly
+                  ? `    ↩  Re-running ${ref(navTarget)} only. ${ref(i)} comes next.`
+                  : `    ↩  Going back to ${ref(navTarget)} — re-running from there.`,
             );
             i = navTarget - 1;
             continue;
@@ -2033,29 +4965,20 @@ class OperationRunner {
 
           const choice = manualNotes.trim().toLowerCase();
           if (choice === 'abort') {
-            executor.cancel();
-            console.log('\n⛔ Execution aborted by operator.');
+            abortWalk(i);
             break;
           }
-          if (isRollback(choice)) {
-            await doRollback(step, i);
-            continue;
-          }
+          // The step's rollback ran from the bar: the run moves on.
+          if (rolledBack) continue;
           if (isSkip(choice)) {
             executor.skipStep(i);
+            // Logged, or the report shows an operator skip as an unfinished step.
+            logSkip(i);
             console.log('    ⏭  Skipped.');
             continue;
           }
-          if (needsEvidenceGate(i, step)) {
-            const proceed = await confirmEvidenceGate(i, captureSinceStepStart);
-            if (!proceed) {
-              console.log(
-                '    ↩  Step not completed — capture evidence or override to proceed.',
-              );
-              i--;
-              continue;
-            }
-          }
+          // Evidence-required completion is gated inline in the action loop
+          // above (stay-on-the-bar warning) — nothing to check here.
           await executor.executeStepManually(
             i,
             manualNotes.trim() || 'confirmed',
@@ -2064,58 +4987,187 @@ class OperationRunner {
           logger.emit({
             type: 'user_input',
             action: 'confirmed',
-            step: i,
+            ...site.tag,
             actor: state.context.operator,
             notes: manualNotes.trim() || undefined,
           });
-          logger.emit({ type: 'step_complete', step: i });
+          emitStepComplete(site);
           console.log('    ✅ Step marked complete.');
         } else if (step.type === 'approval') {
           if (resolvedInstruction) console.log(`\n    ${resolvedInstruction}`);
-          const choice = await promptAction([
-            { key: 'approve', label: 'approve' },
-            { key: 'reject', label: 'reject' },
-            { key: 'r', label: 'rollback' },
-            ...globalRollbackMenuItem,
-            { key: 's', label: 'skip' },
-          ]);
-          if (isGlobalRollback(choice)) {
-            if (await doGlobalRollback(i)) break;
-            continue;
-          }
-          if (isRollback(choice)) {
-            await doRollback(step, i);
-            continue;
-          }
-          if (choice === 'approve') {
-            if (needsEvidenceGate(i, step)) {
-              const proceed = await confirmEvidenceGate(i);
-              if (!proceed) {
+          // An approval is a gate, and a gate that cannot tell never passes:
+          // only `approve` completes it. `reject` stops the run (resumable:
+          // `resume` asks again). `s` skips it only when the step says
+          // `approval.allow_skip: true`. Anything else (a bare ↵, a typo)
+          // asks again. Evidence and notes happen on this same bar.
+          const allowSkip = step.approval?.allow_skip === true;
+          while (true) {
+            if (executor.getState().status === 'cancelled') break stepLoop;
+            const choice = await promptAction(
+              [
+                { key: 'approve↵', label: 'approve' },
+                { key: 'reject↵', label: 'reject (stops the run)' },
+                { key: 'e', label: 'evidence' },
+                { key: 'n', label: 'note' },
+                ...(inRollback
+                  ? []
+                  : [
+                      { key: 'r↵', label: 'rollback' },
+                      ...(hasGlobalRollback
+                        ? [{ key: 'g↵', label: 'global rollback' }]
+                        : []),
+                    ]),
+                ...(allowSkip ? [{ key: 's', label: 'skip' }] : []),
+                quitMenuItem,
+              ],
+              undefined,
+              APPROVAL_ACTION_KEYS,
+            );
+            if (choice === 'e' || choice === 'evidence') {
+              await captureEvidence(site, step.evidence, () => undefined);
+              continue;
+            }
+            if (choice === 'n' || choice === 'note') {
+              const note = (await readMultiline('    Note: '))?.trim();
+              if (note) {
+                logger.emit({
+                  type: 'user_input',
+                  action: 'note',
+                  ...site.tag,
+                  actor: state.context.operator,
+                  notes: note,
+                });
+                console.log('    📝 Note recorded.');
+              }
+              continue;
+            }
+            if (isQuitHere(choice) || choice === 'abort') {
+              if (!(await abortGoesAhead(choice, walkKind))) continue;
+              abortWalk(i);
+              break stepLoop;
+            }
+            if (rollbackRefused(choice)) continue;
+            // [r] / [g] roll back and come back to THIS bar: the approval
+            // is still undecided, so the run must not move past it.
+            if (hasGlobalRollback && isGlobalRollback(choice)) {
+              if (await doGlobalRollback(i)) break stepLoop;
+              continue;
+            }
+            if (isRollback(choice)) {
+              await doRollback(step, i);
+              continue;
+            }
+            if (choice === 'approve') {
+              if (needsEvidenceGate(site, step)) {
                 console.log(
-                  '    ↩  Approval withheld — capture evidence or override to proceed.',
+                  `\n    ${evidenceGateMessage(false, wantedEvidenceTypes(step.evidence))}`,
                 );
-                i--;
                 continue;
               }
+              await recordApprovalDecision(site, step, true);
+              await executor.executeStepManually(i, 'approved');
+              persistProgress();
+              emitStepComplete(site);
+              console.log('    ✅ Approved.');
+              break;
             }
-            await recordApprovalDecision(i, step, true);
-            await executor.executeStepManually(i, 'approved');
-            persistProgress();
-            logger.emit({ type: 'step_complete', step: i });
-            console.log('    ✅ Approved.');
-          } else if (choice === 'reject') {
-            await recordApprovalDecision(i, step, false);
-            executor.skipStep(i);
-            persistProgress();
-            console.log('    ❌ Rejected — step skipped.');
-          } else {
-            executor.skipStep(i);
-            console.log('    ⏭  Skipped.');
+            if (choice === 'reject') {
+              await recordApprovalDecision(site, step, false);
+              stopForRejection(site, ref(i));
+              end = 'rejected';
+              break stepLoop;
+            }
+            if (isSkip(choice)) {
+              if (!allowSkip) {
+                console.log(
+                  '    ⚠️  This approval cannot be skipped: type approve or reject, or q to stop. (A step that may be skipped says approval.allow_skip: true.)',
+                );
+                continue;
+              }
+              executor.skipStep(i);
+              // Logged, or the report shows an operator skip as an unfinished step.
+              logSkip(i);
+              persistProgress();
+              console.log('    ⏭  Skipped (approval.allow_skip).');
+              break;
+            }
+            console.log(
+              `    ⚠️  Not a decision${choice ? ` ("${choice}")` : ''}: type approve or reject, then ↵.`,
+            );
           }
         } else {
           await executor.executeStepManually(i, 'confirmed');
           persistProgress();
-          logger.emit({ type: 'step_complete', step: i });
+          emitStepComplete(site);
+        }
+      }
+
+      if (stoppedByRejection) return 'rejected';
+      if (end === 'done' && executor.getState().status === 'cancelled')
+        return 'aborted';
+      return end;
+    };
+
+    try {
+      const { pickStep } = makeStepNav(flatSteps, 'Step', forwardSite);
+      await walkSteps({
+        executor,
+        flat: flatSteps,
+        site: forwardSite,
+        depGraph,
+        persist: persistProgress,
+        returns: resumed?.returns,
+      });
+
+      // Finishing the last step must not close the door on rollback: offer
+      // [r]/[g] on a completion screen. Shown only when something can be rolled
+      // back and stdin is still readable (piped/scripted runs end as before).
+      const finalSteps = executor.getState().steps;
+      const rollbackable = finalSteps.flatMap((s, idx) =>
+        s.status === 'completed' &&
+        filterRollbackByEnv(s.step.rollback ?? [], targetEnv).length > 0
+          ? [idx]
+          : [],
+      );
+      const ranToEnd =
+        executor.getState().status !== 'cancelled' &&
+        finalSteps.every((s) => s.status !== 'pending');
+      if (
+        ranToEnd &&
+        !rlClosed &&
+        (hasGlobalRollback || rollbackable.length > 0)
+      ) {
+        const lastIndex = finalSteps.length - 1;
+        while (true) {
+          console.log(`\n${DIVIDER}`);
+          console.log('✅ All steps done.');
+          console.log(
+            `\n${renderKeyHints([
+              { key: '↵', label: 'finish' },
+              ...(rollbackable.length
+                ? [{ key: 'r', label: 'roll back a step' }]
+                : []),
+              ...globalRollbackMenuItem,
+            ])}`,
+          );
+          const choice = (await readActionKey(COMPLETION_KEYS))
+            .trim()
+            .toLowerCase();
+          if (hasGlobalRollback && isGlobalRollback(choice)) {
+            if (await doGlobalRollback(lastIndex)) break;
+            continue;
+          }
+          if (rollbackable.length && isRollback(choice)) {
+            const picked = await pickStep(
+              'Roll back which step?',
+              rollbackable,
+            );
+            if (picked !== undefined)
+              await doRollback(finalSteps[picked].step, picked, false);
+            if (stoppedByRejection) break;
+            continue;
+          }
+          break;
         }
       }
 
@@ -2132,11 +5184,16 @@ class OperationRunner {
     return logger.path;
   }
 
-  private async parseOperationFile(filePath: string): Promise<Operation> {
+  private async parseOperationFile(
+    filePath: string,
+    group?: string,
+  ): Promise<Operation> {
     if (!existsSync(filePath)) {
       throw new Error(`Operation file not found: ${filePath}`);
     }
-    return await parseOperation(filePath);
+    // Sessions are inherited once, here, for everything a run reads: the
+    // flat steps, `[r]`, `[g]` (plan + aggregated step rollbacks) and resume.
+    return withInheritedSessions(await parseOperationForGroup(filePath, group));
   }
 
   private parseVariables(variableStrings: string[]): Record<string, any> {
@@ -2162,14 +5219,20 @@ class OperationRunner {
     environment: any,
     context: any,
     mode: ExecutionMode,
+    /** Steps left out because their `when:` names other environments. */
+    notForThisEnv = 0,
   ): void {
     console.log(`\n📋 Operation Summary:`);
     console.log(`   Name: ${operation.name} v${operation.version}`);
-    console.log(`   Description: ${operation.description}`);
+    console.log(
+      `   Description: ${summarizeDescription(operation.description)}`,
+    );
     console.log(
       `   Environment: ${environment.name} (${environment.description})`,
     );
-    console.log(`   Steps: ${operation.steps.length}`);
+    console.log(
+      `   Steps: ${operation.steps.length - notForThisEnv}${notForThisEnv > 0 ? ` (${notForThisEnv} only for other environments)` : ''}`,
+    );
     console.log(`   Execution mode: ${mode}`);
     console.log(`   Dry run: ${context.dryRun ? 'Yes' : 'No'}`);
 
@@ -2215,42 +5278,134 @@ class OperationRunner {
     executor.on('operation_paused', () => {
       console.log('\n⏸️  Operation paused');
     });
-    executor.on('operation_completed', () => {
-      console.log('\n🎉 Operation completed successfully!');
-    });
+    // A dry run completes nothing: its own summary says what it did.
+    if (!options.dryRun) {
+      executor.on('operation_completed', () => {
+        console.log('\n🎉 Operation completed successfully!');
+      });
+    }
     executor.on('operation_failed', (event) => {
       console.log(`\n💥 Operation failed: ${event.error}`);
     });
   }
 }
 
-// Resolve a path the operator drags into the terminal or types — strips the
-// surrounding quotes and backslash-escapes most terminals add on drag-and-drop,
-// and expands a leading `~`.
-function resolveDroppedPath(raw: string): string | undefined {
-  let p = raw.trim();
-  if (!p) return undefined;
-  if (
-    (p.startsWith("'") && p.endsWith("'")) ||
-    (p.startsWith('"') && p.endsWith('"'))
-  ) {
-    p = p.slice(1, -1);
+/**
+ * Attach a sidecar capture to an operator-owned pane (`run --attach`, `resume`):
+ * validates the target, attaches, warns on a takeover from another live run,
+ * and remembers the pane on the session so a later `resume` re-attaches.
+ * Returns undefined when the target is not a live tmux pane.
+ */
+/**
+ * The `[t]` picker: list panes by name, read the answer, and resolve it
+ * against `list-panes` read AGAIN at that moment — the printed list is a
+ * snapshot. `r` re-lists; a pane that closed meanwhile re-lists with a
+ * warning. Returns the target to attach (a pane id for a listed pane), or ''
+ * to cancel.
+ */
+async function pickTmuxPane(
+  question: (prompt: string) => Promise<string>,
+): Promise<string> {
+  let shown = listTmuxPanes();
+  if (shown.length === 0)
+    return (await question('    Tmux pane target (Enter to cancel): ')).trim();
+  while (true) {
+    console.log('\n    Available tmux panes:');
+    shown.forEach((p, idx) => {
+      console.log(renderPaneRow(p, idx));
+    });
+    const answer = await question(
+      '    Select pane [number, name or target · r=refresh · Enter=cancel]: ',
+    );
+    const live = listTmuxPanes();
+    const pick = resolvePanePick(answer, shown, live);
+    if (pick.kind === 'cancel') return '';
+    if (pick.kind === 'target') return pick.target;
+    if (pick.kind === 'pane') return pick.pane.id;
+    if (pick.kind === 'gone')
+      console.log(
+        `    ⚠️  ${pick.pane.name} (${pick.pane.id}) is gone — the pane list changed. Current panes:`,
+      );
+    shown = live;
+    if (shown.length === 0)
+      return (
+        await question('    Tmux pane target (Enter to cancel): ')
+      ).trim();
   }
-  p = p.replace(/\\(.)/g, '$1');
-  if (p.startsWith('~')) {
-    p = join(homedir(), p.slice(1));
-  }
-  return p;
 }
 
-const IMAGE_EXTENSIONS = ['png', 'jpg', 'jpeg', 'webp', 'gif'];
-const VIDEO_EXTENSIONS = ['mp4', 'webm', 'mov'];
+/**
+ * The banner's one-line description: an operation's `description` is often a
+ * page of usage notes, which pushed the first step off the screen.
+ */
+export function summarizeDescription(description: string | undefined): string {
+  const lines = (description ?? '').split('\n').map((line) => line.trim());
+  const first = lines.findIndex((line) => line !== '');
+  if (first === -1) return '';
+  const end = lines.findIndex((line, idx) => idx > first && line === '');
+  const paragraph = lines.slice(first, end === -1 ? undefined : end).join(' ');
+  const more = end !== -1 && lines.slice(end).some((line) => line !== '');
+  return more ? `${paragraph} […]` : paragraph;
+}
 
-function inferEvidenceTypeFromExtension(filename: string): EvidenceType {
-  const ext = filename.split('.').pop()?.toLowerCase();
-  if (ext && IMAGE_EXTENSIONS.includes(ext)) return 'screenshot';
-  if (ext && VIDEO_EXTENSIONS.includes(ext)) return 'video';
-  return 'file';
+function attachSidecarPane(
+  sessionId: string,
+  target: string,
+  verb: 'Attached' | 'Re-attached',
+  sessions?: Operation['sessions'],
+): TmuxPaneCapture | undefined {
+  if (!validateTmuxTarget(target)) return undefined;
+  const capture = new TmuxPaneCapture(sessionId, target);
+  const paneId = capture.resolvePaneId();
+  if (isOwnPane(paneId)) {
+    console.warn(
+      `⚠️  "${target}" is the pane samaritan itself runs in — attach the pane where you run commands (press [t] to pick one).\n`,
+    );
+    return undefined;
+  }
+  const { previousOwner } = capture.attach();
+  // Save the stable pane id, never the positional target: after a pane closes
+  // `work:0.0` can renumber onto a different pane (even samaritan's own).
+  sessionManager.setAttachTarget(sessionId, paneId ?? target);
+  console.log(`🔗 ${verb} capture to tmux pane: ${target}`);
+  const names = Object.keys(sessions ?? {});
+  if (names.length > 0) {
+    // One attached pane serves every step: `sessions:` are not spawned and a
+    // step's `session:` does not pick a different pane.
+    console.log(
+      `   ℹ️  sessions: (${names.join(', ')}) are not spawned with an attached pane — every step's [v]/[p] uses this pane. Press [t] to switch panes for a step.`,
+    );
+    // Their `env` is only set in panes samaritan spawns: say so, by name,
+    // so nobody runs kubectl here believing KUBECONFIG came from the YAML.
+    const envNames = [
+      ...new Set(
+        Object.values(sessions ?? {}).flatMap((c) => Object.keys(c?.env ?? {})),
+      ),
+    ];
+    if (envNames.length > 0) {
+      console.log(
+        `   ⚠️  Their env is NOT set in this pane: ${envNames.join(', ')}. Export it here yourself if the steps need it.`,
+      );
+    }
+  }
+  if (previousOwner) console.warn(paneTakeoverWarning(previousOwner));
+  console.log('');
+  return capture;
+}
+
+/** True when `paneId` is the tmux pane this samaritan process runs in. */
+function isOwnPane(paneId: string | undefined): boolean {
+  return !!paneId && paneId === process.env.TMUX_PANE;
+}
+
+/** `samaritan session <id> (pid N)` — names the run that owns a pane's pipe. */
+function describePaneOwner(owner: PaneOwner): string {
+  return `samaritan session ${owner.captureId} (pid ${owner.pid})`;
+}
+
+/** Warning printed when attaching takes a pane over from another live run. */
+function paneTakeoverWarning(owner: PaneOwner): string {
+  return `⚠️  This pane was captured by ${describePaneOwner(owner)} — tmux allows one capture per pane, so that run's [v] now re-attaches and warns. Use one samaritan run per pane.`;
 }
 
 // ─── CLI commands ─────────────────────────────────────────────────────────────
@@ -2267,11 +5422,26 @@ const runCommand = new Command('run')
   .argument('<operation>', 'Operation file path')
   .option('-e, --env <environment>', 'Target environment')
   .option('--environment <environment>', 'Target environment (alias for --env)')
+  .option(
+    '-g, --group <group>',
+    'Run one group of an operation that defines groups',
+  )
   .option('--auto-approve', 'Auto-approve all manual steps and approvals')
-  .option('--dry-run', 'Preview full operation plan without executing')
+  .option(
+    '--dry-run',
+    "Run and send nothing: print each step's resolved command and session, then the `validate --env` findings (lint included) and what was not checked. Exit 1 only on a validate error",
+  )
   .option(
     '--mock',
     'Replay each step expect against its evidence.results output (no tmux); non-zero exit on failure',
+  )
+  .option(
+    '--fail-on-skipped',
+    'With --mock: exit 1 when a step with an expect was skipped (no or unreadable evidence) or nothing was evaluated',
+  )
+  .option(
+    '--min-evaluated <n>',
+    'With --mock: exit 1 when fewer than <n> steps had their expect evaluated',
   )
   .option(
     '-m, --mode <mode>',
@@ -2289,19 +5459,35 @@ const runCommand = new Command('run')
   )
   .option(
     '--no-prompt',
-    'Do not interactively prompt for missing variables (warn instead)',
+    'Never ask for variables nothing defines: warn and leave them unresolved (a run only asks on a terminal)',
   )
   .option('-v, --verbose', 'Verbose output')
   .option('--continue-on-error', 'Continue execution even if steps fail')
-  .option('--report <dir>', 'Write Markdown evidence report to directory')
   .option(
-    '--from-step <number>',
-    'Start at a specific step number; earlier steps are recorded as skipped',
-    parseInt,
+    '--report <dir>',
+    'Write an extra copy of the evidence report to directory (format: --report-format)',
+  )
+  .addOption(
+    new Option(
+      '--report-format <format>',
+      'Format of the --report copy; html is one self-contained file with screenshot/photo evidence embedded (default: markdown)',
+    ).choices(REPORT_FORMATS),
+  )
+  .option(
+    '--from-step <step>',
+    'Start at this step: its number in the manual (e.g. 2.7), its id, or its name; earlier steps are recorded as skipped',
   )
   .option(
     '--no-require-evidence',
     'Allow completing a step whose evidence.required is true without capturing evidence',
+  )
+  .option(
+    '--pic [name]',
+    "Focus on steps assigned to this PIC (default: $USER); other operators' steps are auto-skipped",
+  )
+  .option(
+    '--no-skip-others',
+    "In --pic focus mode, keep other operators' steps visible/runnable instead of auto-skipping",
   )
   .action(async (operation: string, options: RunOptions) => {
     try {
@@ -2314,6 +5500,12 @@ const runCommand = new Command('run')
         );
         process.exit(1);
       }
+      if (options.reportFormat && !options.report) {
+        console.error(
+          '❌ --report-format sets the format of the --report copy; add --report <dir>.',
+        );
+        process.exit(1);
+      }
       const runner = new OperationRunner();
       if (options.mock) {
         await runner.runMock(operation, options);
@@ -2321,20 +5513,38 @@ const runCommand = new Command('run')
         await runner.runOperation(operation, options);
       }
     } catch (error: any) {
-      console.error(`❌ Execution failed: ${error.message}`);
+      console.error(`❌ Execution failed: ${describeParseError(error)}`);
       process.exit(1);
     }
   });
 
 const resumeCommand = new Command('resume')
   .description('Resume a paused or failed operation session')
-  .argument('<session-id>', 'Session ID to resume')
+  .argument(
+    '<session-id>',
+    'Session ID to resume, or a unique leading part of it (as `sessions` prints it)',
+  )
   .option('-v, --verbose', 'Verbose output')
   .option('--auto-approve', 'Auto-approve remaining manual steps')
-  .option('--from-step <number>', 'Resume from specific step number', parseInt)
+  .option(
+    '--from-step <step>',
+    'Resume from this step: its number in the manual (e.g. 2.7), its id, or its name',
+  )
+  .option(
+    '--attach <tmux-target>',
+    'Sidecar: capture from this tmux pane (default: the pane the run was attached to)',
+  )
   .option(
     '--no-require-evidence',
     'Allow completing a step whose evidence.required is true without capturing evidence',
+  )
+  .option(
+    '--pic [name]',
+    "Focus on steps assigned to this PIC (default: $USER); other operators' steps are auto-skipped (not persisted — re-supply on resume)",
+  )
+  .option(
+    '--no-skip-others',
+    "In --pic focus mode, keep other operators' steps visible/runnable instead of auto-skipping",
   )
   .action(async (sessionId: string, options: ResumeOptions) => {
     try {

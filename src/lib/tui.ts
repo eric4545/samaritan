@@ -1,4 +1,4 @@
-import type { ExpectConfig, RollbackStep, Step } from '../models/operation';
+import type { ExpectConfig, Step } from '../models/operation';
 import {
   type AssertResult,
   assertOutput,
@@ -7,8 +7,11 @@ import {
   compileRegex,
   isPrimitiveExpectShorthand,
   renderExpectParts,
+  stripCommandEcho,
+  stripTrailingPrompt,
 } from './assertions';
 import type { EventLogger } from './event-logger';
+import { substituteTemplateLiterals } from './line-templates';
 import { extractRetryConfig, parseInterval, shouldRetry } from './retry-assert';
 import type { SessionState } from './session-state';
 import type { TmuxSession } from './tmux-session';
@@ -38,20 +41,13 @@ export interface StepControllerOptions {
 }
 
 /**
- * Flatten a rollback step list (depth-first) so nested `sub_steps` are included
- * in execution order. Used by the global-rollback runner and the no-tmux
- * display path, both of which need the full command sequence, not just the
- * top-level steps.
+ * Marks an event as belonging to a rollback entry: `index` is the entry's
+ * position in the rollback being walked, `context` which rollback (`[r]`,
+ * nearest-upstream, `[g]`). Spread into the event; omitted for forward steps.
  */
-export function flattenRollbackSteps(steps: RollbackStep[]): RollbackStep[] {
-  const out: RollbackStep[] = [];
-  for (const rb of steps) {
-    out.push(rb);
-    if (rb.sub_steps && rb.sub_steps.length > 0) {
-      out.push(...flattenRollbackSteps(rb.sub_steps));
-    }
-  }
-  return out;
+export interface RollbackEventTag {
+  index?: number;
+  context?: string;
 }
 
 export class StepController {
@@ -99,10 +95,16 @@ export class StepController {
     sessionName: string,
     command: string,
     _stepIndex: number,
+    tag?: RollbackEventTag,
   ): Promise<void> {
     const { logger, tmux, autoExec } = this.opts;
 
-    logger.emit({ type: 'command_sent', session: sessionName, command });
+    logger.emit({
+      type: 'command_sent',
+      session: sessionName,
+      command,
+      ...tag,
+    });
 
     if (tmux) {
       tmux.send(sessionName, command, autoExec);
@@ -112,6 +114,7 @@ export class StepController {
   async runVerify(
     step: Step,
     stepIndex: number,
+    tag?: RollbackEventTag,
   ): Promise<{
     state: StepState;
     assertResult?: ReturnType<typeof assertOutput>;
@@ -135,6 +138,7 @@ export class StepController {
       type: 'command_sent',
       session: sessionName,
       command,
+      ...tag,
     });
 
     const offset = tmux.currentOffset(sessionName);
@@ -146,15 +150,27 @@ export class StepController {
       type: 'pane_captured',
       session: sessionName,
       output,
+      ...tag,
     });
 
     if (!isSSH && step.expect) {
-      let { assertResult } = this.verifyOutput(step, stepIndex, output);
+      let { assertResult } = this.verifyOutput(
+        step,
+        stepIndex,
+        output,
+        command,
+        tmux.promptLine?.(sessionName),
+        tag,
+      );
 
       // expect.retry: poll for eventual consistency. On a failed assertion,
       // wait `interval` and re-capture/re-assert up to `max` times. A `while`
       // guard makes only transient failures retryable (otherwise fail fast).
-      const retry = extractRetryConfig(step.expect);
+      // Use the interpolated expect so ${VAR} in retry.while is resolved.
+      const interpolatedExpect = sessionState
+        ? interpolateExpect(step.expect, sessionState)
+        : step.expect;
+      const retry = extractRetryConfig(interpolatedExpect);
       if (retry && assertResult && !assertResult.pass) {
         const sleep =
           this.opts.sleep ??
@@ -173,11 +189,15 @@ export class StepController {
             type: 'pane_captured',
             session: sessionName,
             output: latest,
+            ...tag,
           });
           assertResult = this.verifyOutput(
             step,
             stepIndex,
             latest,
+            command,
+            tmux.promptLine?.(sessionName),
+            tag,
           ).assertResult;
           attempt += 1;
         }
@@ -201,6 +221,16 @@ export class StepController {
     step: Step,
     stepIndex: number,
     output: string,
+    // ${VAR}-resolved command that produced this capture. When given, its
+    // echoed copy is stripped from the pane slice so the assertion and the
+    // highlighted output target the command's OUTPUT, not the command text.
+    command?: string,
+    // The pane's current prompt line (cursor line). When given, the trailing
+    // prompt is stripped exactly; otherwise a prompt-sigil heuristic is used.
+    promptLine?: string,
+    // Set when verifying a rollback entry: the event then folds into that
+    // entry of the open rollback record, not the forward step.
+    tag?: RollbackEventTag,
   ): {
     assertResult?: ReturnType<typeof assertOutput>;
     detailed?: ReturnType<typeof assertOutputDetailed>;
@@ -213,11 +243,20 @@ export class StepController {
       ? interpolateExpect(step.expect, sessionState)
       : step.expect;
     // Pane captures are raw terminal bytes — strip ANSI codes and resolve
-    // \r overwrites so assertions match what the operator actually sees.
-    const cleaned = cleanTerminalOutput(output);
+    // \r overwrites so assertions match what the operator actually sees, then
+    // drop the echoed command so checks/highlights hit the output, not the echo,
+    // and the trailing shell prompt so line-based checks count output lines only.
+    const cleaned = stripTrailingPrompt(
+      stripCommandEcho(cleanTerminalOutput(output), command),
+      promptLine,
+    );
     const result = assertOutput(cleaned, expect);
     const detailed = assertOutputDetailed(cleaned, expect);
+    const checkedOutput = cleaned.trim();
 
+    // One event per verify attempt, carrying the full checklist and the output
+    // once (a check's `actual` is kept only when it differs from that output,
+    // e.g. a line count) so the report can render the final state.
     logger.emit({
       type: 'assert_result',
       step: stepIndex,
@@ -225,109 +264,18 @@ export class StepController {
       actual: result.actual,
       expected: result.expected,
       assertion_type: result.type,
+      output: checkedOutput,
+      ...tag,
+      checks: detailed.checks.map((c) => ({
+        pass: c.pass,
+        type: c.type,
+        expected: c.expected,
+        ...(c.pattern ? { pattern: c.pattern } : {}),
+        ...(c.actual !== checkedOutput ? { actual: c.actual } : {}),
+      })),
     });
 
     return { assertResult: result, detailed };
-  }
-
-  async rollback(
-    step: Step,
-    stepIndex: number,
-    triggeredBy: string,
-  ): Promise<void> {
-    const { logger, tmux } = this.opts;
-
-    logger.emit({
-      type: 'rollback_start',
-      step: stepIndex,
-      triggered_by: triggeredBy,
-    });
-
-    const rollbackSteps = step.rollback ?? [];
-
-    for (const rb of rollbackSteps) {
-      const sessionName = rb.session ?? step.session ?? 'default';
-
-      logger.emit({
-        type: 'command_sent',
-        session: sessionName,
-        command: rb.command,
-        context: 'rollback',
-      });
-
-      if (tmux) {
-        tmux.send(sessionName, rb.command);
-        // Wait for operator to confirm each rollback step
-        await tmux.waitForPrompt(sessionName, 60_000);
-        const output = tmux.readOutput(sessionName, 0);
-        logger.emit({
-          type: 'pane_captured',
-          session: sessionName,
-          output,
-          context: 'rollback',
-        });
-      }
-    }
-
-    logger.emit({
-      type: 'rollback_complete',
-      step: stepIndex,
-      status: 'success',
-    });
-  }
-
-  /**
-   * Run an arbitrary list of rollback steps (e.g. the aggregated global
-   * rollback) rather than a single step's `rollback`. Unlike `rollback()`, this
-   * flattens nested `sub_steps` so the whole recovery is sent, and tags the
-   * audit events with `context` (defaults to 'global'). Steps with no `command`
-   * (instruction-only) are recorded but not sent to tmux.
-   */
-  async runRollbackSteps(
-    steps: RollbackStep[],
-    stepIndex: number,
-    triggeredBy: string,
-    context = 'global',
-  ): Promise<void> {
-    const { logger, tmux } = this.opts;
-
-    logger.emit({
-      type: 'rollback_start',
-      step: stepIndex,
-      triggered_by: triggeredBy,
-      context,
-    });
-
-    for (const rb of flattenRollbackSteps(steps)) {
-      if (!rb.command) continue;
-      const sessionName = rb.session ?? 'default';
-
-      logger.emit({
-        type: 'command_sent',
-        session: sessionName,
-        command: rb.command,
-        context,
-      });
-
-      if (tmux) {
-        tmux.send(sessionName, rb.command);
-        await tmux.waitForPrompt(sessionName, 60_000);
-        const output = tmux.readOutput(sessionName, 0);
-        logger.emit({
-          type: 'pane_captured',
-          session: sessionName,
-          output,
-          context,
-        });
-      }
-    }
-
-    logger.emit({
-      type: 'rollback_complete',
-      step: stepIndex,
-      status: 'success',
-      context,
-    });
   }
 
   async waitForCompletion(
@@ -344,8 +292,8 @@ export class StepController {
     );
   }
 
-  completeStep(stepIndex: number): void {
-    this.opts.logger.emit({ type: 'step_complete', step: stepIndex });
+  completeStep(stepIndex: number, tag?: RollbackEventTag): void {
+    this.opts.logger.emit({ type: 'step_complete', step: stepIndex, ...tag });
   }
 
   failStep(stepIndex: number, reason: string): void {
@@ -390,6 +338,21 @@ export function interpolateExpect(
       result.equals = val;
       delete result.equals_captured;
     }
+  }
+  // retry.while is a string pattern (substring or regex) and participates in
+  // the same ${VAR} interpolation as the other expect string fields.
+  if (result.retry?.while !== undefined) {
+    result.retry = {
+      ...result.retry,
+      while: state.interpolate(result.retry.while),
+    };
+  }
+  // lines_match is a LIST of templates; an interpolated value stays literal
+  // text (a `<` in it does not become a placeholder).
+  if (result.lines_match) {
+    result.lines_match = result.lines_match.map((t) =>
+      substituteTemplateLiterals(t, (text) => state.interpolate(text)),
+    );
   }
   return result;
 }
@@ -705,6 +668,30 @@ function firstLineRegexSpan(
 }
 
 /**
+ * Span of the first line of `actual` whose TRIMMED text matches an anchored
+ * `lines_match` pattern (the check compares trimmed lines), covering the
+ * trimmed text.
+ */
+function wholeLineSpan(
+  actual: string,
+  pattern: string,
+  color: typeof GREEN | typeof RED,
+): HighlightSpan[] {
+  const re = compileRegex(pattern);
+  if (!re) return [];
+  let offset = 0;
+  for (const line of actual.split('\n')) {
+    const text = line.trim();
+    if (text && re.test(text)) {
+      const start = offset + line.indexOf(text);
+      return [{ start, end: start + text.length, color }];
+    }
+    offset += line.length + 1;
+  }
+  return [];
+}
+
+/**
  * Compute highlight spans for a single check against the unstyled `actual`
  * output:
  * - passing `contains` / `any_line_contains` / `matches`: GREEN+INVERSE
@@ -736,6 +723,9 @@ function highlightSpansForCheck(
     }
     if (check.type === 'any_line_matches') {
       return firstLineRegexSpan(actual, check.expected, GREEN);
+    }
+    if (check.type === 'lines_match' && check.pattern) {
+      return wholeLineSpan(actual, check.pattern, GREEN);
     }
     return [];
   }
@@ -892,6 +882,15 @@ export function renderVerifyOutcome(
         check.type === 'any_line_matches'
       ) {
         styledLines.push(`${DIM}${RED}missing: ${check.expected}${RESET}`);
+      }
+      // A template failed: no line has its shape. The template stays the
+      // headline (it is what the manual shows); the pattern is the detail.
+      if (check.type === 'lines_match') {
+        styledLines.push(
+          `${DIM}${RED}no line matches: ${check.expected}${RESET}`,
+        );
+        if (check.pattern)
+          styledLines.push(`${DIM}  pattern: ${check.pattern}${RESET}`);
       }
     }
 

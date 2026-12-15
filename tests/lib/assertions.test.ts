@@ -6,6 +6,11 @@ import {
   cleanTerminalOutput,
   renderExpectDescription,
   renderExpectParts,
+  sliceFromLastCommandEcho,
+  sliceFromPaneLine,
+  stripCommandEcho,
+  stripControlChars,
+  stripTrailingPrompt,
 } from '../../src/lib/assertions';
 import { SessionState } from '../../src/lib/session-state';
 
@@ -56,6 +61,18 @@ describe('assertOutput (issue #12)', () => {
   it('not_empty - passes on non-empty output', () => {
     const r = assertOutput('something', { not_empty: true });
     assert.strictEqual(r.pass, true);
+  });
+
+  it('not_empty: false is no check (it used to check the same as true)', () => {
+    assert.strictEqual(assertOutput('', { not_empty: false }).pass, true);
+    const detailed = assertOutputDetailed('', {
+      not_empty: false,
+      contains: '',
+    });
+    assert.deepStrictEqual(
+      detailed.checks.map((c) => c.type),
+      ['contains'],
+    );
   });
 
   it('not_empty - fails on empty output', () => {
@@ -493,6 +510,21 @@ describe('SessionState.extractCapture — invalid pattern (security hardening)',
 });
 
 describe('cleanTerminalOutput — raw tmux pipe-pane capture normalization', () => {
+  it('drops NUL, SI, charset-select and keypad escapes (plain text only)', () => {
+    const e = '\u001b';
+    assert.strictEqual(
+      cleanTerminalOutput(`ok\u0000 ${e}(B\u000fdone`),
+      'ok done',
+    );
+    assert.strictEqual(cleanTerminalOutput(`${e}=${e}7x${e}8`), 'x');
+    assert.strictEqual(cleanTerminalOutput(`${e}P1$r0m${e}\\x`), 'x');
+    assert.strictEqual(cleanTerminalOutput('a\u007f\u0085b\tc'), 'ab\tc');
+  });
+
+  it('applies backspaces like the terminal (readline erase)', () => {
+    assert.strictEqual(cleanTerminalOutput('ab\b \bc'), 'ac');
+  });
+
   it('strips ANSI color codes wrapped around expected text', () => {
     const raw = '\u001b[32msuccessfully rolled out\u001b[0m';
     assert.strictEqual(cleanTerminalOutput(raw), 'successfully rolled out');
@@ -533,6 +565,76 @@ describe('cleanTerminalOutput — raw tmux pipe-pane capture normalization', () 
   it('leaves plain text untouched', () => {
     const raw = 'deployment.apps/web created\npod/web-0 Running';
     assert.strictEqual(cleanTerminalOutput(raw), raw);
+  });
+});
+
+describe('stripCommandEcho — drop the echoed command from a pane capture', () => {
+  const command = [
+    'aws ec2 describe-instances --no-cli-pager --region us-east-1 \\',
+    '  --filters "Name=tag:Name,Values=web-server-1" "Name=instance-state-name,Values=stopped" \\',
+    "  --query 'Reservations[].Instances[].{Name:Tags[?Key==`Name`].Value|[0],State:State.Name,InstanceId:InstanceId}' | jq",
+  ].join('\n');
+
+  it('returns output unchanged when no command is given', () => {
+    const out = 'pod/web-0 Running\npod/web-1 Running';
+    assert.strictEqual(stripCommandEcho(out), out);
+    assert.strictEqual(stripCommandEcho(out, ''), out);
+    assert.strictEqual(stripCommandEcho(out, '   \n  '), out);
+  });
+
+  it('strips the prompt-prefixed multi-line command, keeping the output', () => {
+    const captured = [
+      `[demo|user@host]$ ${command.split('\n')[0]}`,
+      command.split('\n')[1],
+      command.split('\n')[2],
+      '',
+      '{',
+      '  "State": "stopped"',
+      '}',
+    ].join('\n');
+    const stripped = stripCommandEcho(captured, command);
+    assert.ok(!stripped.includes('describe-instances'), 'echo removed');
+    assert.ok(stripped.includes('"State": "stopped"'), 'output kept');
+  });
+
+  it('skips redraw-duplicated echoes by matching the LAST command block', () => {
+    const echo = `[demo|user@host]$ ${command.split('\n')[0]}\n${command
+      .split('\n')
+      .slice(1)
+      .join('\n')}`;
+    // The command block appears twice (readline/SSH redraw), then the output.
+    const captured = [echo, echo, '', '{', '  "State": "stopped"', '}'].join(
+      '\n',
+    );
+    const stripped = stripCommandEcho(captured, command);
+    assert.ok(!stripped.includes('describe-instances'), 'both echoes removed');
+    assert.ok(stripped.includes('"State": "stopped"'), 'output kept');
+  });
+
+  it('strips a single-line command echoed after the prompt', () => {
+    const captured = 'user@host:~$ kubectl get pods\npod/web-0 Running';
+    assert.strictEqual(
+      stripCommandEcho(captured, 'kubectl get pods'),
+      'pod/web-0 Running',
+    );
+  });
+
+  it('returns output unchanged when the command is not found (safe fallback)', () => {
+    const out = 'pod/web-0 Running\npod/web-1 Running';
+    assert.strictEqual(stripCommandEcho(out, 'kubectl get svc'), out);
+  });
+
+  it('keeps a result line that merely ends with a short command', () => {
+    // The echo precedes its output, so anchor on the FIRST occurrence. A result
+    // line ending with the command (`file1.ls` ends with `ls`) must NOT be
+    // mistaken for the echo and dropped.
+    const captured = 'user@host:~$ ls\nfile1.ls\nfile2.txt';
+    const stripped = stripCommandEcho(captured, 'ls');
+    assert.strictEqual(stripped, 'file1.ls\nfile2.txt');
+    assert.strictEqual(
+      assertOutput(stripped, { contains: 'file1.ls' }).pass,
+      true,
+    );
   });
 });
 
@@ -636,5 +738,154 @@ describe('assertOutput still short-circuits on array expect', () => {
     ]);
     assert.strictEqual(r.pass, true);
     assert.strictEqual(r.type, 'all');
+  });
+});
+
+describe('stripTrailingPrompt — drop the shell prompt after the output', () => {
+  it('removes the exact pane prompt from the unterminated last line', () => {
+    assert.strictEqual(
+      stripTrailingPrompt('a\nb\nroot@vm:/srv# ', 'root@vm:/srv# '),
+      'a\nb',
+    );
+  });
+
+  it('keeps output that lacked a trailing newline (printf abc)', () => {
+    assert.strictEqual(
+      stripTrailingPrompt('abcroot@vm:/srv# ', 'root@vm:/srv# '),
+      'abc',
+    );
+  });
+
+  it('leaves a newline-terminated capture alone (no prompt captured yet)', () => {
+    assert.strictEqual(stripTrailingPrompt('a\nb\n', 'x$ '), 'a\nb\n');
+    assert.strictEqual(stripTrailingPrompt('a\nb\n'), 'a\nb\n');
+  });
+
+  it('does not strip a last line that is not the pane prompt', () => {
+    assert.strictEqual(
+      stripTrailingPrompt('a\nstill running', 'root@vm:/srv# '),
+      'a\nstill running',
+    );
+  });
+
+  it('falls back to prompt sigils when the pane prompt is unknown', () => {
+    for (const prompt of ['user@host:~$ ', 'root# ', 'host% ', '❯ ', '> ']) {
+      assert.strictEqual(stripTrailingPrompt(`a\nb\n${prompt}`), 'a\nb');
+    }
+    assert.strictEqual(
+      stripTrailingPrompt('a\nprogress 40'),
+      'a\nprogress 40',
+      'no sigil → kept',
+    );
+  });
+
+  it('treats an empty pane prompt as unknown', () => {
+    assert.strictEqual(stripTrailingPrompt('a\nb\n$ ', '   '), 'a\nb');
+  });
+});
+
+describe('stripControlChars', () => {
+  it('keeps LF/TAB/CR, drops other C0, DEL and C1', () => {
+    assert.strictEqual(
+      stripControlChars('a\u0000b\n\tc\r\u007f\u009bd'),
+      'ab\n\tc\rd',
+    );
+  });
+});
+
+describe('sliceFromLastCommandEcho — scrollback fallback for a lost pipe', () => {
+  const screen = [
+    '$ echo MARK',
+    'old MARK',
+    '$ ls',
+    'a b',
+    '$ echo MARK',
+    'MARK',
+    '$ ',
+  ].join('\n');
+
+  it('starts at the LAST echo of the command', () => {
+    assert.strictEqual(
+      sliceFromLastCommandEcho(screen, 'echo MARK'),
+      '$ echo MARK\nMARK\n$ ',
+    );
+  });
+
+  it('is undefined without a command or when it was never run', () => {
+    assert.strictEqual(sliceFromLastCommandEcho(screen), undefined);
+    assert.strictEqual(
+      sliceFromLastCommandEcho(screen, 'kubectl get pods'),
+      undefined,
+    );
+  });
+});
+
+describe('sliceFromPaneLine — paste-anchored scrollback slice for a lost pipe', () => {
+  // A `-S -N` scrollback capture whose first row is pane-absolute line 40
+  // (baseLine). The command was [p]asted at absolute line 44; a previous
+  // attempt of the same command sits at 42-43 and must be excluded — the
+  // failure seen in a real run, where stale output of an earlier run
+  // tripped `not_contains` on the fresh output.
+  const history = [
+    'older scrollback',
+    'still older',
+    '$ aws route53 list-resource-record-sets',
+    'stale env row carrying the old CNAME',
+    '$ aws route53 list-resource-record-sets',
+    'live env row',
+    '$ ',
+  ].join('\n');
+
+  it('starts at the absolute paste line, excluding earlier attempts', () => {
+    assert.strictEqual(
+      sliceFromPaneLine(history, 44, 40),
+      '$ aws route53 list-resource-record-sets\nlive env row\n$ ',
+    );
+  });
+
+  it('anchors on the first captured row (baseLine itself)', () => {
+    assert.strictEqual(sliceFromPaneLine(history, 40, 40), history);
+  });
+
+  it('is undefined when the anchor fell outside the captured window', () => {
+    // scrolled off the top (before baseLine) / beyond the last row
+    assert.strictEqual(sliceFromPaneLine(history, 39, 40), undefined);
+    assert.strictEqual(sliceFromPaneLine(history, 99, 40), undefined);
+  });
+
+  it('is undefined without a usable anchor line', () => {
+    assert.strictEqual(sliceFromPaneLine(history, undefined, 40), undefined);
+    assert.strictEqual(sliceFromPaneLine(history, Number.NaN, 40), undefined);
+  });
+
+  it('slices from line 0 when the capture base is unknown', () => {
+    assert.strictEqual(
+      sliceFromPaneLine(history, 4, undefined),
+      '$ aws route53 list-resource-record-sets\nlive env row\n$ ',
+    );
+  });
+
+  const cmd = 'aws route53 list-resource-record-sets';
+
+  it('keeps the anchor when its row echoes the command', () => {
+    assert.strictEqual(
+      sliceFromPaneLine(history, 44, 40, cmd),
+      '$ aws route53 list-resource-record-sets\nlive env row\n$ ',
+    );
+  });
+
+  it('walks back to the nearest echo when a full scrollback shifted the anchor', () => {
+    // history-limit reached: history_size stayed put while lines dropped off,
+    // so the recorded line now points at the output, below the live echo
+    // (seen in real tmux: the slice began at `39`, `40`, `$ `). The nearest
+    // earlier echo is the live one, never the stale attempt above it.
+    assert.strictEqual(
+      sliceFromPaneLine(history, 46, 40, cmd),
+      '$ aws route53 list-resource-record-sets\nlive env row\n$ ',
+    );
+  });
+
+  it('is undefined when no echo is at or before the anchor', () => {
+    assert.strictEqual(sliceFromPaneLine(history, 41, 40, cmd), undefined);
   });
 });

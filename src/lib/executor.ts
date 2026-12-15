@@ -4,6 +4,13 @@ import {
 } from '../evidence/collector';
 import type { EvidenceItem } from '../models/evidence';
 import type { Operation, Step } from '../models/operation';
+import { getBuiltinVariables } from './builtin-variables';
+import {
+  conditionSkipReason,
+  evaluateCondition,
+  parseCondition,
+} from './condition';
+import { mergeStepVariables } from './step-resolution';
 
 /**
  * Execution status for operations and steps
@@ -117,6 +124,12 @@ export interface ExecutionEvent {
  */
 export class OperationExecutor {
   private state: OperationExecutionState;
+  /**
+   * Steps that do not apply to this run's environment (`when:`). They stay in
+   * the step list (step numbers and recorded indices are stable) but are not
+   * part of the run: not in `totalSteps`, and passing one is not a skip.
+   */
+  private excluded = new Set<number>();
   private eventHandlers: Map<
     ExecutionEventType,
     Array<(event: ExecutionEvent) => void>
@@ -210,16 +223,71 @@ export class OperationExecutor {
   }
 
   /**
-   * Resume interactive execution from a specific step index (cross-process resume).
-   * Marks all preceding steps as completed and sets the current index.
+   * Leave steps that do not apply to this environment out of the run's
+   * counts. Call before starting; `skipStep` on one then only moves past it.
    */
-  resumeFromIndex(stepIndex: number): void {
+  excludeSteps(indices: number[]): void {
+    for (const i of indices) {
+      if (i < 0 || i >= this.state.steps.length) continue;
+      this.excluded.add(i);
+    }
+    this.state.totalSteps = this.state.steps.length - this.excluded.size;
+  }
+
+  /** Lower the counter for a step's status (excluded steps were never counted). */
+  private uncount(index: number): void {
+    if (this.excluded.has(index)) return;
+    const s = this.state.steps[index];
+    if (s.status === 'completed') {
+      this.state.completedSteps = Math.max(0, this.state.completedSteps - 1);
+    } else if (s.status === 'failed') {
+      this.state.failedSteps = Math.max(0, this.state.failedSteps - 1);
+    } else if (s.status === 'skipped') {
+      this.state.skippedSteps = Math.max(0, this.state.skippedSteps - 1);
+    } else if (s.status === 'waiting') {
+      this.state.waitingSteps = Math.max(0, this.state.waitingSteps - 1);
+    }
+  }
+
+  /**
+   * Resume interactive execution from a specific step index (cross-process resume).
+   * Each preceding step gets the status the run recorded for it
+   * (`recordedStatus`, folded from `events.jsonl`): a skipped step stays
+   * skipped, so `needs` gating still sees it. A step with no record (jumped
+   * over by `resume --from-step`, or an older log) counts as completed.
+   *
+   * `returns`: the run stopped while it ran an earlier step out of order (a
+   * `needs` prerequisite, `[b]` re-run only) and still has to come back to
+   * `recordedUpTo`. The steps after `stepIndex` up to there keep their
+   * recorded status too (no record: still pending), and the steps being run
+   * out of order (`pending`) start over as pending.
+   */
+  resumeFromIndex(
+    stepIndex: number,
+    recordedStatus: (
+      index: number,
+    ) => 'completed' | 'failed' | 'skipped' | 'pending' | undefined = () =>
+      undefined,
+    returns: { recordedUpTo?: number; pending?: number[] } = {},
+  ): void {
     if (this.state.status !== 'pending') {
       throw new Error(`Cannot resume operation in ${this.state.status} state`);
     }
-    for (let i = 0; i < stepIndex && i < this.state.steps.length; i++) {
-      this.state.steps[i].status = 'completed';
-      this.state.completedSteps++;
+    const upTo = Math.max(stepIndex, returns.recordedUpTo ?? 0);
+    const reopened = new Set([stepIndex, ...(returns.pending ?? [])]);
+    for (let i = 0; i < upTo && i < this.state.steps.length; i++) {
+      if (this.excluded.has(i)) {
+        this.state.steps[i].status = 'skipped';
+        continue;
+      }
+      if (reopened.has(i)) continue;
+      const recorded = recordedStatus(i);
+      if (i >= stepIndex && recorded === undefined) continue;
+      const status = recorded ?? 'completed';
+      this.state.steps[i].status = status;
+      if (status === 'completed') this.state.completedSteps++;
+      else if (status === 'skipped') this.state.skippedSteps++;
+      else if (status === 'failed') this.state.failedSteps++;
     }
     this.state.currentStepIndex = stepIndex;
     this.state.status = 'running';
@@ -350,15 +418,20 @@ export class OperationExecutor {
       throw new Error(`Step ${stepIndex} not found`);
     }
 
+    // A step run again no longer counts under its old status (proved in
+    // formal/Samaritan/Executor.lean: counters equal their tallies only if
+    // every status change lowers the old counter first).
+    this.uncount(stepIndex);
     const result = await this.executeStep(stepState, userInput);
+    const counts = !this.excluded.has(stepIndex);
 
     if (result.status === 'completed') {
-      this.state.completedSteps++;
+      if (counts) this.state.completedSteps++;
       this.state.currentStepIndex = stepIndex + 1;
     } else if (result.status === 'failed') {
-      this.state.failedSteps++;
+      if (counts) this.state.failedSteps++;
     } else if (result.status === 'waiting') {
-      this.state.waitingSteps++;
+      if (counts) this.state.waitingSteps++;
     }
 
     return result;
@@ -370,8 +443,11 @@ export class OperationExecutor {
   skipStep(stepIndex: number): void {
     const stepState = this.state.steps[stepIndex];
     if (!stepState) return;
+    // Skipping a step that already counted (done, or skipped before) must
+    // not count it twice.
+    this.uncount(stepIndex);
     stepState.status = 'skipped';
-    this.state.skippedSteps++;
+    if (!this.excluded.has(stepIndex)) this.state.skippedSteps++;
     this.state.currentStepIndex = stepIndex + 1;
     this.emitEvent({
       type: 'step_skipped',
@@ -392,17 +468,8 @@ export class OperationExecutor {
   goToStep(stepIndex: number): void {
     if (stepIndex < 0 || stepIndex >= this.state.steps.length) return;
     for (let k = stepIndex; k < this.state.steps.length; k++) {
-      const s = this.state.steps[k];
-      if (s.status === 'completed') {
-        this.state.completedSteps = Math.max(0, this.state.completedSteps - 1);
-      } else if (s.status === 'failed') {
-        this.state.failedSteps = Math.max(0, this.state.failedSteps - 1);
-      } else if (s.status === 'skipped') {
-        this.state.skippedSteps = Math.max(0, this.state.skippedSteps - 1);
-      } else if (s.status === 'waiting') {
-        this.state.waitingSteps = Math.max(0, this.state.waitingSteps - 1);
-      }
-      s.status = 'pending';
+      this.uncount(k);
+      this.state.steps[k].status = 'pending';
     }
     this.state.currentStepIndex = stepIndex;
     this.emitEvent({
@@ -410,6 +477,41 @@ export class OperationExecutor {
       timestamp: new Date(),
       operationId: this.state.operation.id,
       message: `Re-running from step ${stepIndex + 1}: ${this.state.operation.name}`,
+    });
+  }
+
+  /**
+   * Re-run ONE earlier step (the `[b]` → "re-run only" choice). Unlike
+   * goToStep, only the target is reset to 'pending'. The steps between it and
+   * where the operator was keep their status, so a later returnToStep does
+   * not have to walk (or skip) them again.
+   */
+  revisitStep(stepIndex: number): void {
+    if (stepIndex < 0 || stepIndex >= this.state.steps.length) return;
+    this.uncount(stepIndex);
+    this.state.steps[stepIndex].status = 'pending';
+    this.state.currentStepIndex = stepIndex;
+    this.emitEvent({
+      type: 'operation_started',
+      timestamp: new Date(),
+      operationId: this.state.operation.id,
+      message: `Re-running step ${stepIndex + 1} only: ${this.state.operation.name}`,
+    });
+  }
+
+  /**
+   * Go back to where the operator was before revisitStep, leaving every
+   * step's status as it is (neither skipped like jumpToStep nor reset like
+   * goToStep).
+   */
+  returnToStep(stepIndex: number): void {
+    if (stepIndex < 0 || stepIndex >= this.state.steps.length) return;
+    this.state.currentStepIndex = stepIndex;
+    this.emitEvent({
+      type: 'operation_started',
+      timestamp: new Date(),
+      operationId: this.state.operation.id,
+      message: `Returned to step ${stepIndex + 1}: ${this.state.operation.name}`,
     });
   }
 
@@ -427,7 +529,7 @@ export class OperationExecutor {
       const s = this.state.steps[k];
       if (s.status === 'pending') {
         s.status = 'skipped';
-        this.state.skippedSteps++;
+        if (!this.excluded.has(k)) this.state.skippedSteps++;
         this.emitEvent({
           type: 'step_skipped',
           timestamp: new Date(),
@@ -572,7 +674,8 @@ export class OperationExecutor {
       const stepState = this.state.steps[this.state.currentStepIndex];
 
       // Check if step should be skipped (conditional execution)
-      if (await this.shouldSkipStep(stepState)) {
+      const skipReason = await this.shouldSkipStep(stepState);
+      if (skipReason !== undefined) {
         stepState.status = 'skipped';
         this.state.skippedSteps++;
         this.emitEvent({
@@ -580,7 +683,10 @@ export class OperationExecutor {
           timestamp: new Date(),
           operationId: this.state.operation.id,
           stepId: stepState.step.id,
-          message: `Step skipped: ${stepState.step.name}`,
+          stepIndex: this.state.currentStepIndex,
+          step: stepState.step,
+          reason: skipReason,
+          message: `Step skipped: ${stepState.step.name} (${skipReason})`,
         });
         this.state.currentStepIndex++;
         continue;
@@ -714,8 +820,16 @@ export class OperationExecutor {
           result.status = 'completed';
       }
 
-      // Handle evidence collection
-      if (step.evidence?.required && stepState.evidenceCollector) {
+      // Handle evidence collection. A step the operator completed in the
+      // interactive loop (`userInput`) passed THAT loop's evidence gate
+      // (`needsEvidenceGate`, off with --no-require-evidence); its evidence
+      // is stored on the session, never in this collector, which would
+      // otherwise leave the step `waiting` and the run `paused`.
+      if (
+        step.evidence?.required &&
+        stepState.evidenceCollector &&
+        userInput === undefined
+      ) {
         this.emitEvent({
           type: 'evidence_required',
           timestamp: new Date(),
@@ -768,22 +882,51 @@ export class OperationExecutor {
   }
 
   /**
-   * Check if step should be skipped based on conditions
+   * Why this step is skipped by its condition, or undefined when it runs.
+   * `if:` is evaluated like the interactive loop does (src/lib/condition.ts):
+   * `success()`/`failure()` read the step just before, `steps.<id>.status`
+   * any step, variables the run's plus the step's own. `ask_if:` needs a
+   * person: no one can answer it here, so the step is skipped, never run.
+   * An expression that cannot be evaluated skips the step too (fail closed).
    */
   private async shouldSkipStep(
     stepState: StepExecutionState,
-  ): Promise<boolean> {
+  ): Promise<string | undefined> {
     const { step } = stepState;
+    const steps = this.state.steps;
+    const index = steps.indexOf(stepState);
+    const asCondition = (status: ExecutionStatus): string =>
+      status === 'completed' || status === 'failed' || status === 'skipped'
+        ? status
+        : 'pending';
 
-    // TODO: Implement conditional logic evaluation
-    // For now, just return false (don't skip)
-    if (step.if) {
-      // Parse and evaluate condition expression
-      // This would involve evaluating expressions like ${{ success() }}
-      return false;
+    if (step.if !== undefined) {
+      const vars = mergeStepVariables(
+        {
+          ...getBuiltinVariables({ startTime: this.state.startTime }),
+          ...this.state.context.variables,
+        },
+        step.variables,
+      );
+      try {
+        const result = evaluateCondition(parseCondition(step.if), {
+          previous:
+            index > 0 ? asCondition(steps[index - 1].status) : undefined,
+          stepStatus: (id) => {
+            const found = steps.find((s) => s.step.id === id);
+            return found ? asCondition(found.status) : undefined;
+          },
+          variable: (name) => vars[name],
+        });
+        if (!result.value) return conditionSkipReason(step.if, result);
+      } catch (error: any) {
+        return `if: ${step.if.trim()} (not evaluated: ${error.message})`;
+      }
     }
-
-    return false;
+    if (step.ask_if) {
+      return `ask_if: ${step.ask_if} — not attested (no operator to ask)`;
+    }
+    return undefined;
   }
 
   /**

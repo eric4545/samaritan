@@ -1,13 +1,47 @@
 import { existsSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
 import { Command } from 'commander';
+import { BUILTIN_VARIABLE_NAMES } from '../../lib/builtin-variables';
+import { checkOperationConditions } from '../../lib/condition-check';
+import {
+  findDiscardedVerifyKeysInFile,
+  formatDiscardedVerifyFinding,
+} from '../../lib/deprecated-verify';
+import { lintEvidenceResults } from '../../lib/evidence-lint';
+import {
+  formatExpectMatchFinding,
+  formatExpectShellVarFinding,
+  lintExpectMatches,
+  lintExpectShellVars,
+} from '../../lib/expect-lint';
+import {
+  defaultLintConfig,
+  LintConfigError,
+  loadLintConfig,
+} from '../../lib/lint/config';
+import { LintRuleError, lintOperation } from '../../lib/lint/engine';
+import { LINT_REGISTRY } from '../../lib/lint/rules';
 import { formatRegexFinding, lintOperationRegex } from '../../lib/regex-lint';
+import { hasRollbackContent } from '../../lib/rollback';
 import {
   formatFinding,
   isShellcheckAvailable,
   lintOperationCommands,
 } from '../../lib/shell-lint';
-import type { Operation } from '../../models/operation';
+import { operationNeedsIssues } from '../../lib/step-deps';
+import {
+  capturedVariableNames,
+  duplicateStepIds,
+  formatDuplicateStepId,
+  walkOperationSteps,
+} from '../../lib/step-walk';
+import { resolveVariableChains } from '../../lib/variable-resolver';
+import type { Operation, Step } from '../../models/operation';
 import { parseOperation } from '../../operations/parser';
+import {
+  formatValidationError,
+  type ValidationError,
+} from '../../validation/schema-validator';
 
 interface ValidationResult {
   valid: boolean;
@@ -22,9 +56,12 @@ interface ValidationOptions {
   env?: string;
   verbose?: boolean;
   lint?: boolean;
+  group?: string;
+  /** Internal: suppress the per-parse progress lines (group projections). */
+  quiet?: boolean;
 }
 
-class OperationValidator {
+export class OperationValidator {
   async validateFile(
     filePath: string,
     options: ValidationOptions = {},
@@ -44,12 +81,30 @@ class OperationValidator {
       }
 
       // Parse operation
-      const operation = await parseOperation(filePath);
+      const operation = await parseOperation(filePath, {
+        group: options.group,
+      });
       result.operation = operation;
 
       // Basic validation (already done by parser)
-      console.log('✅ YAML syntax valid');
-      console.log('✅ Operation schema valid');
+      if (!options.quiet) {
+        console.log('✅ YAML syntax valid');
+        console.log('✅ Operation schema valid');
+      }
+
+      // Deprecated `verify:` keys the parser discards. Scanned from the raw YAML —
+      // by this point `operation` no longer carries `verify`, so the loss is
+      // invisible from the parsed model.
+      for (const finding of findDiscardedVerifyKeysInFile(filePath)) {
+        result.warnings.push(formatDiscardedVerifyFinding(finding));
+      }
+
+      for (const warning of lintEvidenceResults(
+        operation,
+        dirname(resolve(filePath)),
+      )) {
+        result.warnings.push(warning);
+      }
 
       // Additional validations
       this.validateOperationStructure(operation, result, options);
@@ -57,6 +112,9 @@ class OperationValidator {
       this.validateSteps(operation, result, options);
       this.validateVariables(operation, result, options);
       this.validateExpectRegex(operation, result, options);
+      this.validateExpectShellVars(operation, result);
+      this.validateConditions(operation, filePath, result);
+      this.validateCommandLint(operation, filePath, result);
 
       if (options.strict) {
         this.strictValidation(operation, result, options);
@@ -70,17 +128,66 @@ class OperationValidator {
         this.lintCommands(operation, filePath, result, options);
       }
     } catch (error: any) {
-      result.errors.push(`Parsing error: ${error.message}`);
+      // The message lists the errors too (for generate/run); keep only its
+      // headline here, since every error is printed below.
+      result.errors.push(
+        `Parsing error: ${String(error.message).split('\n')[0]}`,
+      );
       if (error.errors && Array.isArray(error.errors)) {
-        error.errors.forEach((validationError: any) => {
-          result.errors.push(
-            `  ${validationError.field}: ${validationError.message}`,
-          );
+        error.errors.forEach((validationError: ValidationError) => {
+          result.errors.push(`  ${formatValidationError(validationError)}`);
         });
       }
       result.valid = false;
     }
 
+    result.valid = result.errors.length === 0;
+    return result;
+  }
+
+  /**
+   * Validate an operation; when it declares `groups:` and none was selected,
+   * validate every group's projection instead of the unfiltered file. The
+   * unfiltered step list is not a runbook: its variable checks would flag
+   * every group variable as undefined, and it would miss what only shows once
+   * the other groups' steps are gone (a `needs` on a step the group lacks).
+   * A finding shared by every group is reported once; the rest are prefixed
+   * `[group <name>]`.
+   */
+  async validateFileAndGroups(
+    filePath: string,
+    options: ValidationOptions = {},
+  ): Promise<ValidationResult> {
+    const result = await this.validateFile(filePath, options);
+    const groups = result.operation?.groups ?? [];
+    if (options.group || groups.length === 0) return result;
+
+    const perGroup: { name: string; result: ValidationResult }[] = [];
+    for (const group of groups) {
+      perGroup.push({
+        name: group.name,
+        result: await this.validateFile(filePath, {
+          ...options,
+          group: group.name,
+          quiet: true,
+        }),
+      });
+    }
+    for (const key of ['errors', 'warnings'] as const) {
+      const merged: string[] = [];
+      for (const { name, result: groupResult } of perGroup) {
+        for (const finding of groupResult[key]) {
+          const shared = perGroup.every((g) => g.result[key].includes(finding));
+          const line = shared ? finding : `[group ${name}] ${finding}`;
+          if (!merged.includes(line)) merged.push(line);
+        }
+      }
+      result[key] = merged;
+    }
+    result.lintSkipped = perGroup.some((g) => g.result.lintSkipped);
+    console.log(
+      `✅ Checked ${groups.length} group(s): ${groups.map((g) => g.name).join(', ')}`,
+    );
     result.valid = result.errors.length === 0;
     return result;
   }
@@ -183,42 +290,31 @@ class OperationValidator {
       return;
     }
 
-    const stepNames = new Set<string>();
-    const stepIds = new Set<string>();
+    // Step IDs must be unique: `needs`, `--from-step` and the session record
+    // all address a step by its ID. One error per repeated ID, naming every
+    // step that carries it.
+    for (const dup of duplicateStepIds(operation.steps)) {
+      result.errors.push(formatDuplicateStepId(dup));
+    }
 
-    // First pass: collect all step names and IDs
-    for (let i = 0; i < operation.steps.length; i++) {
-      const step = operation.steps[i];
-      stepNames.add(step.name);
-      if (step.id) {
-        stepIds.add(step.id);
+    // Dependency (`needs`) validation via the shared graph module, forward
+    // flow, per environment and every rollback list:
+    //  - unknown / self / forward ref, cycle, a dependency `when:` leaves
+    //    out of an environment, a rollback entry needing a forward step
+    //                                     → errors (can never be satisfied)
+    //  - ambiguous-ref / sub-step-needs   → warnings
+    for (const issue of operationNeedsIssues(operation)) {
+      if (issue.kind === 'ambiguous-ref' || issue.kind === 'sub-step-needs') {
+        result.warnings.push(issue.message);
+      } else {
+        result.errors.push(issue.message);
       }
     }
 
     for (let i = 0; i < operation.steps.length; i++) {
       const step = operation.steps[i];
 
-      // Check step ID uniqueness
-      if (step.id) {
-        const duplicateId =
-          Array.from(stepIds).filter((id) => id === step.id).length > 1;
-        if (duplicateId) {
-          result.errors.push(`Duplicate step ID: ${step.id}`);
-        }
-      }
-
       // Note: Basic step type validation (command/instruction requirements) is now handled by JSON schema
-
-      // Validate dependencies (check both step names and IDs)
-      if (step.needs) {
-        for (const dep of step.needs) {
-          if (!stepNames.has(dep) && !stepIds.has(dep)) {
-            result.warnings.push(
-              `Step ${i + 1} (${step.name}): dependency '${dep}' not found among step names or IDs`,
-            );
-          }
-        }
-      }
 
       // Evidence validation
       if (
@@ -244,15 +340,16 @@ class OperationValidator {
         );
       }
 
-      // Rollback validation — warn if the first rollback step has neither command nor instruction
-      if (step.rollback && step.rollback.length > 0) {
-        const rb = step.rollback[0];
-        if (!rb.command && !rb.instruction) {
+      // Rollback validation — warn on an entry that gives the operator
+      // nothing to do. A grouping entry (sub-steps), a script, an expect or
+      // an approval gate is something to do.
+      (step.rollback ?? []).forEach((rb, k) => {
+        if (rb.type !== 'approval' && !hasRollbackContent(rb)) {
           result.warnings.push(
-            `Step ${i + 1} (${step.name}): rollback defined but no command or instruction specified`,
+            `Step ${i + 1} (${step.name}): rollback entry ${k + 1} has no command, script, instruction or sub-steps`,
           );
         }
-      }
+      });
     }
   }
 
@@ -261,34 +358,39 @@ class OperationValidator {
     result: ValidationResult,
     _options: ValidationOptions,
   ): void {
-    // Collect all variable references from steps
+    // Plain ${variable} references only — shell parameter expansions
+    // (${X:?}, ${X:-default}, …) are shell constructs, not operation vars.
+    const referencedNames = (text: string): string[] =>
+      [...text.matchAll(/\$\{(\w+)\}/g)].map((m) => m[1]);
+    const isBuiltin = (name: string): boolean =>
+      ['DATE', 'TIME', 'USER', 'environment'].includes(name) ||
+      (BUILTIN_VARIABLE_NAMES as readonly string[]).includes(name);
+    // A step's or sub-step's `capture:` defines its names at run time, so
+    // they need no environment definition.
+    const capturedNames = capturedVariableNames(walkOperationSteps(operation));
+
+    // Collect variable references from steps. A step's own `variables:` are
+    // defined for that step, so they are not reported as missing.
     const usedVariables = new Set<string>();
-
     for (const step of operation.steps) {
-      // Plain ${variable} references only — shell parameter expansions
-      // (${X:?}, ${X:-default}, …) are shell constructs, not operation vars.
-      const variableRegex = /\$\{(\w+)\}/g;
-
+      const own = new Set(Object.keys(step.variables ?? {}));
       [step.command, step.instruction, JSON.stringify(step.env || {})]
         .filter(Boolean)
         .forEach((text) => {
-          let match: RegExpExecArray | null;
-          // biome-ignore lint/suspicious/noAssignInExpressions: regex.exec() pattern requires assignment in loop
-          while ((match = variableRegex.exec(text as string)) !== null) {
-            usedVariables.add(match[1]);
+          for (const name of referencedNames(text as string)) {
+            if (!own.has(name)) usedVariables.add(name);
           }
         });
     }
 
-    // Check if all used variables are defined in environments
     for (const envName of Object.keys(operation.variables)) {
-      const envVariables = new Set(Object.keys(operation.variables[envName]));
+      const envVars = operation.variables[envName];
+      const envVariables = new Set(Object.keys(envVars));
 
       for (const usedVar of usedVariables) {
-        // Skip built-in variables
-        if (['DATE', 'TIME', 'USER', 'environment'].includes(usedVar)) {
-          continue;
-        }
+        // Skip built-in variables (legacy names + run-time built-ins, which are
+        // resolved late and never need an environment definition)
+        if (isBuiltin(usedVar) || capturedNames.has(usedVar)) continue;
 
         if (!envVariables.has(usedVar)) {
           result.warnings.push(
@@ -296,6 +398,59 @@ class OperationValidator {
           );
         }
       }
+
+      // A value may reference another variable (`HOST: cache.${NAMESPACE}…`).
+      // Follow every chain the way manuals and the run do; a name still
+      // unresolved at the end is a typo or a missing variable, and would
+      // reach the pasted command as a literal `${NAME}`.
+      // Each scope: [label, variables in scope, keys to report on].
+      const scopes: Array<[string, Record<string, any>, string[]]> = [
+        ['', envVars, Object.keys(envVars)],
+      ];
+      for (const step of operation.steps) {
+        if (step.variables) {
+          scopes.push([
+            ` (step "${step.name}")`,
+            { ...envVars, ...step.variables },
+            Object.keys(step.variables),
+          ]);
+        }
+      }
+      for (const [where, vars, keys] of scopes) {
+        const resolved = resolveVariableChains(vars);
+        for (const key of keys) {
+          const value = resolved[key];
+          if (typeof value !== 'string') continue;
+          for (const name of referencedNames(value)) {
+            if (Object.hasOwn(vars, name) || isBuiltin(name)) continue;
+            result.warnings.push(
+              `Variable '${key}'${where} references '\${${name}}', which is not defined in environment '${envName}' — add it to variables: or pass --var ${name}=<value> when running`,
+            );
+          }
+        }
+      }
+    }
+
+    // Warn when a user-defined variable shadows a built-in run-time variable.
+    // User vars win (built-ins are defaults), so this is intentional-but-notable.
+    const builtinSet = new Set<string>(BUILTIN_VARIABLE_NAMES);
+    const shadowed = new Set<string>();
+    const checkShadow = (vars: Record<string, any> | undefined) => {
+      for (const key of Object.keys(vars ?? {})) {
+        if (builtinSet.has(key)) shadowed.add(key);
+      }
+    };
+    checkShadow(operation.common_variables);
+    for (const envName of Object.keys(operation.variables)) {
+      checkShadow(operation.variables[envName]);
+    }
+    for (const step of operation.steps) {
+      checkShadow(step.variables);
+    }
+    for (const name of shadowed) {
+      result.warnings.push(
+        `Variable '${name}' shadows a built-in run-time variable; your value will be used instead of the built-in`,
+      );
     }
   }
 
@@ -311,7 +466,12 @@ class OperationValidator {
       );
     }
 
-    if (operation.steps.filter((s) => s.evidence?.required).length === 0) {
+    // Sub-steps count: a group step usually carries no evidence itself.
+    const requiresEvidence = (steps: Step[] | undefined): boolean =>
+      (steps ?? []).some(
+        (s) => !!s.evidence?.required || requiresEvidence(s.sub_steps),
+      );
+    if (!requiresEvidence(operation.steps)) {
       result.warnings.push(
         'No steps require evidence collection (recommended for audit trails)',
       );
@@ -369,6 +529,82 @@ class OperationValidator {
     }
   }
 
+  private validateExpectShellVars(
+    operation: Operation,
+    result: ValidationResult,
+  ): void {
+    // `expect: { contains: $USER }` checks for the literal text "$USER": only
+    // operation variables resolve in expect, never the shell's environment.
+    for (const finding of lintExpectShellVars(operation)) {
+      result.warnings.push(
+        `expect-lint: ${formatExpectShellVarFinding(finding)}`,
+      );
+    }
+    // A substring check that the echoed command line can satisfy, or a bare
+    // number that also matches 12/20: both pass without the real output.
+    for (const finding of lintExpectMatches(operation)) {
+      result.warnings.push(`expect-lint: ${formatExpectMatchFinding(finding)}`);
+    }
+  }
+
+  /** `if:` conditions: syntax, step refs, variables (src/lib/condition-check.ts). */
+  private validateConditions(
+    operation: Operation,
+    filePath: string,
+    result: ValidationResult,
+  ): void {
+    for (const issue of checkOperationConditions(
+      operation,
+      resolve(filePath),
+    )) {
+      (issue.severity === 'error' ? result.errors : result.warnings).push(
+        issue.message,
+      );
+    }
+  }
+
+  private validateCommandLint(
+    operation: Operation,
+    filePath: string,
+    result: ValidationResult,
+  ): void {
+    // Named command rules (`samaritan lint`) report here as warnings only:
+    // they never change `valid` or the exit code. Rules the team config turns
+    // `off` stay off; a broken config is reported and the defaults are used.
+    let config = defaultLintConfig();
+    try {
+      config = loadLintConfig(filePath, LINT_REGISTRY);
+    } catch (error) {
+      if (!(error instanceof LintConfigError)) throw error;
+      result.warnings.push(`lint config ignored: ${error.message}`);
+    }
+    let findings: ReturnType<typeof lintOperation>;
+    try {
+      findings = lintOperation(operation, {
+        operationFile: filePath,
+        config,
+        scope: 'validate',
+      });
+    } catch (error) {
+      // A crashing lint rule must never fail validate: say so and go on.
+      if (!(error instanceof LintRuleError)) throw error;
+      result.warnings.push(`lint skipped: ${error.message}`);
+      return;
+    }
+    for (const finding of findings) {
+      const at =
+        finding.location && finding.location.file === filePath
+          ? ` (${finding.location.line}:${finding.location.column})`
+          : '';
+      const envs = finding.environments
+        ? ` [${finding.environments.join(', ')}]`
+        : '';
+      result.warnings.push(
+        `lint [${finding.ruleId}]${envs}${at}: ${finding.message}`,
+      );
+    }
+  }
+
   private lintCommands(
     operation: Operation,
     filePath: string,
@@ -397,6 +633,10 @@ const validateCommand = new Command('validate')
   .argument('<file>', 'Path to operation YAML file')
   .option('--strict', 'Enable strict validation with best practices')
   .option('-e, --env <environment>', 'Validate for specific environment')
+  .option(
+    '-g, --group <group>',
+    'Validate one group only (default: the whole file, then every group)',
+  )
   .option('-v, --verbose', 'Verbose output')
   .option(
     '--lint',
@@ -408,7 +648,7 @@ const validateCommand = new Command('validate')
     console.log(`🔍 Validating operation: ${file}\n`);
 
     try {
-      const result = await validator.validateFile(file, options);
+      const result = await validator.validateFileAndGroups(file, options);
 
       if (options.verbose && result.operation) {
         console.log(

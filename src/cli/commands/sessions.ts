@@ -1,6 +1,9 @@
 import { Command } from 'commander';
 import { SessionUtils } from '../../lib/session-manager';
-import { listSavedSessions } from '../../lib/session-persistence';
+import {
+  listSavedSessions,
+  shortSessionId,
+} from '../../lib/session-persistence';
 
 const RESUMABLE_STATUSES = new Set(['running', 'paused', 'failed']);
 
@@ -24,19 +27,38 @@ export const sessionsCommand = new Command('sessions')
     }
 
     console.log(`📋 ${sessions.length} session(s):\n`);
+    // Short ids are unique against EVERY saved session, not just the listed
+    // ones, so `resume <short>` never hits a hidden completed session.
+    const allIds = listSavedSessions().map((s) => s.id);
     for (const s of sessions) {
       const emoji = SessionUtils.getSessionStatusEmoji(s.status);
       console.log(`${emoji} ${s.id}`);
       console.log(
-        `   Operation: ${s.operation_id}  Env: ${s.environment}  Mode: ${s.mode ?? '-'}`,
+        `   Operation: ${s.operation_id}  Env: ${s.environment}${s.group ? `  Group: ${s.group}` : ''}  Mode: ${s.mode ?? '-'}`,
       );
       console.log(
-        `   Status: ${s.status}  Step: ${s.current_step_index + 1}  Progress: ${s.completion_percentage ?? 0}%`,
+        `   Status: ${s.status}  Step: ${stepColumn(s)}  Progress: ${s.completion_percentage ?? 0}%`,
       );
       console.log(`   Updated: ${s.updated_at.toISOString()}`);
       if (RESUMABLE_STATUSES.has(s.status)) {
-        console.log(`   Resume:  samaritan resume ${s.id}`);
+        console.log(
+          `   Resume:  samaritan resume ${shortSessionId(s.id, allIds)}`,
+        );
       }
       console.log('');
     }
   });
+
+/**
+ * Where the session is, as the manual numbers it. A completed run has moved
+ * past its last step: its saved index names a step that does not exist (a
+ * 2-step run listed `Step: 3`).
+ */
+export function stepColumn(s: {
+  status: string;
+  current_step_label?: string;
+  current_step_index: number;
+}): string {
+  if (s.status === 'completed') return 'all done';
+  return s.current_step_label ?? String(s.current_step_index + 1);
+}
