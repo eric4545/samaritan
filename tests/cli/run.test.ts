@@ -1440,13 +1440,18 @@ describe('run command: TTY raw-mode action prompt', () => {
     },
     () => {
       const fixture = fixturePath('manualStepActions');
-      // Hold stdin open, send a single raw `q` keypress after the prompt renders.
+      // Hold stdin open, send a raw `q` keypress after the prompt renders,
+      // then `y` at the abort confirmation (a lone `q` only asks).
       const result = feedKeys(
-        `sleep 3; printf 'q'; sleep 3`,
+        `sleep 3; printf 'q'; sleep 1; printf 'y'; sleep 3`,
         ['run', fixture, '--env', 'default'],
         true,
       );
       const combined = (result.stdout ?? '') + (result.stderr ?? '');
+      assert.ok(
+        combined.includes('Abort this run? [y/N]'),
+        `q must ask before aborting; output was:\n${combined.slice(-2000)}`,
+      );
       assert.ok(
         combined.includes('aborted by operator'),
         `process must stay alive at the raw-mode prompt and abort on q; output was:\n${combined.slice(-2000)}`,

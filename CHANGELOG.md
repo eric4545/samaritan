@@ -7,6 +7,22 @@ All notable changes to this project are documented here. This project follows
 
 ### Added
 
+- **`q` asks before it aborts.** A single `q` at an action bar (and `a` on a
+  rollback entry) prints `Abort this run? [y/N]` (`Abort this rollback?`)
+  instead of ending the run on one key. `y` aborts as before (saved,
+  resumable). `n`, Enter or any other key returns to the bar with nothing
+  changed. `[y]`'s wait ends on any key and the next key lands on the bar,
+  so a `q` pressed to stop waiting used to abort the run. The typed words
+  `abort` / `quit` and `Ctrl+C` are unchanged and act at once.
+- **No other stray key acts on a still-running command.** While the
+  command `[y]` started is not back at its prompt, `!` / `p` ask `Paste
+  anyway? [y/N]` (a stray `!` pasted the next command into a program
+  waiting for input and pressed Enter on it), and `↵` / `s` ask `Mark done
+  anyway?` / `Skip anyway?`. `[r]` previews the step's rollback and asks
+  `Run this step's rollback? [y/N]`, as `[g]` already did. A failed-verify
+  override needs a reason: `o` then Enter no longer accepts the failed
+  check.
+
 - **Lean 4 proofs of the core algorithms.** `formal/` proves the `needs`
   prerequisite walk (each runs once, only unsatisfied ones, in dependency
   order, exactly what is needed), the cycle check (no false positive or
@@ -452,6 +468,12 @@ All notable changes to this project are documented here. This project follows
   put them back in their natural order.
 
 ### Fixed
+
+- **`r` / `g` that ran nothing no longer skip the step.** At the
+  non-sidecar `automatic` bars, a declined global rollback, a declined
+  nearest-upstream rollback, or `r` on a step with no rollback anywhere
+  moved the run to the next step, with this one never run and no skip
+  recorded. The step bar did the same for `r`. They now stay on the step.
 
 - **Executor counters no longer count a step twice.** Skipping or
   completing a step whose status already counted (done, or skipped before)
