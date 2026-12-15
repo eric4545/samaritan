@@ -45,7 +45,8 @@ one `?` per piped run (readline gotcha drops the lines after it).
   `[y]` run it — Enter for that paste, guarded (see "`[y]` run it" below).
 - `[b]` back (not on first step), `[j]` jump forward (not on last step),
   `[r]` per-step rollback, `[g]` global rollback (when `operation.rollback`
-  exists), `q`/`quit`/`Ctrl+C` abort. See "Rollback delivery" below.
+  exists), `q`/`quit`/`Ctrl+C` abort (`q` asks `[y/N]` first, see
+  "`q`/`Ctrl+C` abort" below). See "Rollback delivery" below.
 
 ## One loop: `walkSteps(track)` walks steps AND rollback entries
 
@@ -544,6 +545,46 @@ e2e: "[e] multi-line paste"; CLI: `tests/cli/evidence.test.ts`,
 `tests/cli/report-html.test.ts`.
 
 ## `q`/`Ctrl+C` abort — both SAVE (paused/resumable)
+
+**A single-letter abort asks first.** `q` (and `a` in a rollback walk) at
+every bar that aborts (forward/rollback step bar, both non-sidecar
+`automatic` bars via `promptBarAction`, the approval bar, the `needs`
+`Start anyway?` prompt, the failed-verify `quitKey` prompt) goes through
+`abortGoesAhead(choice, walkKind)` → `confirmAbort`: `Abort this
+run|rollback? [y/N]` read with `readActionKey(ABORT_KEY_ANSWERS)` (every
+printable key answers on press). Only `y`/`yes` aborts (`abortConfirmed`,
+`src/lib/abort-confirm.ts`, pure); `n`/Enter/any other key prints `↩  Not
+aborted …` and the bar asks again, nothing emitted. Typed words `quit` /
+`abort` (Enter on a TTY) act at once (`abortNeedsConfirm`). Closed stdin
+(`rlClosed`, or `close` while asking) aborts: nothing can answer and the
+bar would spin on EOF, so piped `'q\n'` tests still abort. Why: `[y]`'s wait
+ends on ANY key and the NEXT key lands on the bar; a `q` meant as "stop
+waiting" ended the run (operator feedback on a sidecar run). e2e drivers
+use `TmuxDriver.quit()` (q, wait for THIS question, y), never a bare
+`d.key('q')`. Tests: `tests/cli/stray-key.test.ts`,
+`tests/lib/abort-confirm.test.ts`, e2e "q after \"stop waiting\" only asks".
+
+**Same class: a stray key after the wait.** `askDefaultNo(prompt)` (every
+printable key answers; `undefined` = stdin closed) backs all of these.
+`lastRun` (loop-level `{backend, sessionName, watch, where}`, set by
+`pressArmedEnter`) + `stillRunning(backend, session, where?)`
+(`paneLooksBusy(watch, paneState)`, forgets `lastRun` once not busy):
+`pasteStepCommand` asks `Paste anyway?` (closed stdin = no paste): a stray
+`!` pasted the next command INTO a waiting `read` and pressed Enter (seen in
+real tmux: `got=<command text>`). The step bar asks `Mark done anyway?` /
+`Skip anyway?` before ↵ / notes / `s` while THIS step's run is busy, unless
+`verifyResults` has a pass (closed stdin = go ahead). `doRollback(step, i,
+ask = true)` previews and asks `Run this step's rollback?` and returns
+whether a walk RAN; every caller stays on its bar when it did not:
+`promptBarAction(hints, copy, step, i)` runs `r`/`g` itself (the automatic
+bars used to `continue` the STEP loop: a declined `g`, a declined nearest,
+or `r` with no rollback moved on with the step unrun and unlogged), the step
+bar runs `r` inside its loop (`rolledBack`), the automatic failed-assert
+prompt re-asks. The completion picker passes `ask = false` (a picked
+number is deliberate). Failed-verify `o` needs a reason (empty → `No reason
+given`, ask again). Tests: `tests/cli/stray-key.test.ts`, e2e "a stray key
+while the command still runs" (`e2e-busy-pane.yaml`), "o then a bare
+Enter" (`e2e-override.yaml`).
 
 `q`/`quit` aborts (was: recorded a note + completed). `runInteractiveStepLoop`
 installs one `onAbortSignal` handler on `process.on('SIGINT')` + `rl.on('SIGINT')`;

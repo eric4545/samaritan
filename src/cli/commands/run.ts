@@ -17,6 +17,14 @@ import {
 import { Command, Option } from 'commander';
 import { detectMimeType } from '../../evidence/collector';
 import {
+  ABORT_KEY_ANSWERS,
+  type AbortTarget,
+  abortConfirmed,
+  abortDeclinedMessage,
+  abortNeedsConfirm,
+  abortPrompt,
+} from '../../lib/abort-confirm';
+import {
   cleanTerminalOutput,
   renderExpectDescription,
   sliceFromLastCommandEcho,
@@ -1259,6 +1267,49 @@ class OperationRunner {
 
     if (process.stdin.isTTY) emitKeypressEvents(process.stdin);
 
+    // A single-letter abort (`q`, `a` in a rollback) only asks: a stray key
+    // after "any key: stop waiting" used to end the run. `y` aborts; Enter,
+    // `n` or any other key keeps everything as it was. Closed stdin (piped
+    // input that ended) has no one left to answer: it aborts, as before, so
+    // the run is saved and resumable instead of spinning on EOF.
+    // A `[y/N]` question where every key answers on press: only `y` / `yes`
+    // is Yes; Enter, `n` or any other key is No. Used where the key that
+    // lands here may be a stray one. `undefined` = stdin closed (piped input
+    // that ended), so no one can answer: the caller picks the safe side.
+    const askDefaultNo = async (
+      prompt: string,
+    ): Promise<boolean | undefined> => {
+      if (rlClosed) return undefined;
+      let onClose = (): void => {};
+      const closed = new Promise<undefined>((resolve) => {
+        onClose = () => resolve(undefined);
+        rl.once('close', onClose);
+      });
+      const answer = await Promise.race([
+        readActionKey(ABORT_KEY_ANSWERS, prompt),
+        closed,
+      ]);
+      rl.removeListener('close', onClose);
+      return answer === undefined ? undefined : abortConfirmed(answer);
+    };
+    const confirmAbort = async (target: AbortTarget): Promise<boolean> => {
+      const prompt = `    ${abortPrompt(target)}`;
+      const yes = await askDefaultNo(prompt);
+      if (yes === undefined) {
+        console.log(`${prompt}(stdin closed — no one to answer: aborting)`);
+        return true;
+      }
+      if (!yes) console.log(`    ${abortDeclinedMessage(target)}`);
+      return yes;
+    };
+    // True when `choice` (an abort at this bar) may go ahead: a typed word
+    // acts at once, a single letter only after `y`.
+    const abortGoesAhead = async (
+      choice: string,
+      target: AbortTarget,
+    ): Promise<boolean> =>
+      !abortNeedsConfirm(choice) || (await confirmAbort(target));
+
     // Single-char action keys that fire immediately without pressing Enter.
     // Multi-char words (abort, approve, reject) still require Enter — intentional.
     const IMMEDIATE_ACTION_CHARS = new Set([
@@ -1482,6 +1533,37 @@ class OperationRunner {
     // line until the operator runs or clears it. A later [p] would append to
     // it (`echo aecho b`), and ↵ would mark a never-run step done (#115).
     let lastPaste: PendingPaste | undefined;
+    // The last command `[y]` / `[!]` started, until its pane is seen back at
+    // the prompt it was pasted at. "any key: stop waiting" hands the bar back
+    // while it still runs (a `read` prompt, a silent `read -s`, a long
+    // rollout): a stray `!` / `p` then pasted the NEXT command into that
+    // program and could press Enter on it, and a stray ↵ / `s` marked the
+    // step done or skipped. `stillRunning` asks first.
+    let lastRun:
+      | {
+          backend: CaptureBackend;
+          sessionName: string;
+          watch: RunWatch;
+          where: string;
+        }
+      | undefined;
+    // Is the last `[y]` command still in front in this pane (`where`: only
+    // when it was started from that step / rollback entry)? Forgets it once
+    // the pane is back at its prompt.
+    const stillRunning = (
+      backend: CaptureBackend | undefined,
+      sessionName: string,
+      where?: string,
+    ): boolean => {
+      const run = lastRun;
+      if (!run || run.backend !== backend || run.sessionName !== sessionName)
+        return false;
+      if (!paneLooksBusy(run.watch, backend.paneState?.(sessionName))) {
+        lastRun = undefined;
+        return false;
+      }
+      return where === undefined || run.where === where;
+    };
     // The p → y → ↵ legend prints once per run (sidecarFlowLegend).
     let flowLegendShown = false;
     // `resume`: the interrupted step's recap prints once, not on [b] back.
@@ -1899,11 +1981,18 @@ class OperationRunner {
       console.log(
         `    ⏎  Enter sent to ${armed.backend.describeTarget(armed.sessionName)}.`,
       );
-      return {
+      const watch: RunWatch = {
         promptRow: armed.promptRow,
         shell: armed.state.currentCommand,
         offsetAtEnter: armed.offset,
       };
+      lastRun = {
+        backend: armed.backend,
+        sessionName: armed.sessionName,
+        watch,
+        where: armed.where,
+      };
+      return watch;
     };
     /**
      * After [y]: wait until the command finishes (`commandFinished` — back at
@@ -2217,15 +2306,35 @@ class OperationRunner {
       return status;
     };
 
-    const doRollback = async (step: Step, i: number): Promise<void> => {
+    // True when a rollback walk ran. False (nothing ran: declined, or none
+    // to run) keeps the caller on its bar: before, the automatic bars and
+    // the step bar moved on to the next step, leaving this one unrun and
+    // unlogged. `ask: false` for a step picked by number (completion screen).
+    const doRollback = async (
+      step: Step,
+      i: number,
+      ask = true,
+    ): Promise<boolean> => {
       // The rollback entries that apply to this environment (at every level).
       const envRollback = filterRollbackByEnv(step.rollback ?? [], targetEnv);
       const stateSteps = executor.getState().steps;
 
       if (envRollback.length > 0) {
+        // One key used to start the walk: `r` sits on the primary bar, and
+        // the key after "any key: stop waiting" lands there. Preview and ask,
+        // as [g] and the nearest-upstream rollback already do.
+        console.log("\n    ↩  This step's rollback:");
+        printRollbackPreview(rollbackPlan(step.rollback ?? [], step.variables));
+        if (
+          ask &&
+          !(await askDefaultNo("    Run this step's rollback? [y/N]: "))
+        ) {
+          console.log('    ↩  Rollback not started — back at the step.');
+          return false;
+        }
         console.log('    🔄 Initiating rollback...');
         await runRollback(step.rollback ?? [], i, 'rollback', step.variables);
-        return;
+        return true;
       }
 
       // This step has no rollback applicable to this environment — offer the
@@ -2238,7 +2347,7 @@ class OperationRunner {
       );
       if (!nearest) {
         console.log('    ℹ️  No rollback defined for this step.');
-        return;
+        return false;
       }
       const sourceStep = stateSteps[nearest.stepIndex].step;
       const label = flatSteps[nearest.stepIndex].label;
@@ -2260,9 +2369,10 @@ class OperationRunner {
           'nearest',
           sourceStep.variables,
         );
-        return;
+        return true;
       }
-      console.log('    ↩  Skipped.');
+      console.log('    ↩  Rollback not started — back at the step.');
+      return false;
     };
 
     // Jump to the global rollback: build the consolidated recovery from the
@@ -2391,13 +2501,23 @@ class OperationRunner {
           continue;
         }
         if (oc === 'o' || oc === 'override') {
-          const reason = await question('    Reason for override: ');
+          const reason = (
+            await question('    Reason for override (Enter = cancel): ')
+          ).trim();
+          // `o` then a stray Enter accepted a failed check with no reason.
+          // An override is a decision the report must explain: no reason,
+          // no override.
+          if (!reason) {
+            console.log('    ↩  No reason given — not overridden.');
+            if (rlClosed) return 'stop';
+            continue;
+          }
           logger.emit({
             type: 'user_input',
             action: 'override',
             ...site.tag,
             actor: state.context.operator,
-            reason: reason.trim(),
+            reason,
           });
           console.log('    ⚠️  Override accepted.');
           return 'override';
@@ -2415,6 +2535,12 @@ class OperationRunner {
           );
           continue;
         }
+        if (
+          opts?.quitKey &&
+          isQuit(oc) &&
+          !(await abortGoesAhead(oc, site.context ? 'rollback' : 'run'))
+        )
+          continue;
         return 'stop';
       }
     };
@@ -3183,6 +3309,8 @@ class OperationRunner {
         : IMMEDIATE_ACTION_CHARS;
       const isQuitHere = (c: string): boolean =>
         isQuit(c) || (inRollback && (c === 'a' || c === 'abort'));
+      // What a `q` here ends (the abort question names it).
+      const walkKind: AbortTarget = inRollback ? 'rollback' : 'run';
       const quitMenuItem = {
         key: 'q',
         label: inRollback ? 'abort rollback' : 'quit',
@@ -3199,14 +3327,26 @@ class OperationRunner {
         );
         return true;
       };
-      // promptAction for a bar that is asked once: a refused key asks again.
+      // promptAction for a bar that is asked once: a refused key asks again,
+      // and so does a single-letter abort the operator did not confirm.
+      // `r` / `g` run here: the choice comes back only once a rollback ran
+      // (then the run moves on, as before). Declined, or nothing to roll
+      // back, asks again: it used to move on to the next step unrun.
       const promptBarAction = async (
         hints: Array<{ key: string; label: string }>,
-        commandToCopy?: string,
+        commandToCopy: string | undefined,
+        step: Step,
+        i: number,
       ): Promise<string> => {
         for (;;) {
           const choice = await promptAction(hints, commandToCopy);
-          if (!rollbackRefused(choice)) return choice;
+          if (rollbackRefused(choice)) continue;
+          if (isQuitHere(choice) && !(await abortGoesAhead(choice, walkKind)))
+            continue;
+          if (isGlobalRollback(choice) && !(await doGlobalRollback(i)))
+            continue;
+          if (isRollback(choice) && !(await doRollback(step, i))) continue;
+          return choice;
         }
       };
       const abortWalk = (k: number): void => {
@@ -3443,6 +3583,11 @@ class OperationRunner {
                 .trim()
                 .toLowerCase();
               if (
+                isQuitHere(answer) &&
+                !(await abortGoesAhead(answer, walkKind))
+              )
+                continue;
+              if (
                 offer !== undefined ||
                 answer === 'y' ||
                 answer === 'yes' ||
@@ -3661,19 +3806,16 @@ class OperationRunner {
                 quitMenuItem,
               ],
               resolvedCommand,
+              step,
+              i,
             );
             if (isQuitHere(choice)) {
               abortWalk(i);
               break;
             }
-            if (isGlobalRollback(choice)) {
-              if (await doGlobalRollback(i)) break;
-              continue;
-            }
-            if (isRollback(choice)) {
-              await doRollback(step, i);
-              continue;
-            }
+            // [g] / [r] already ran inside promptBarAction.
+            if (isGlobalRollback(choice)) break;
+            if (isRollback(choice)) continue;
             if (isSkip(choice)) {
               executor.skipStep(i);
               // Logged, or the report shows an operator skip as an unfinished step.
@@ -3709,14 +3851,17 @@ class OperationRunner {
                 verifyResults.set(site.key, assertResult.pass);
                 console.log(renderAssertOutcome(assertResult));
                 if (!assertResult.pass) {
-                  const action = await promptAssertFailureAction(site, {
-                    commandToCopy: resolvedCommand,
-                    quitKey: true,
-                  });
-                  if (action === 'rollback') {
-                    await doRollback(step, i);
-                    continue;
-                  }
+                  const askAction = () =>
+                    promptAssertFailureAction(site, {
+                      commandToCopy: resolvedCommand,
+                      quitKey: true,
+                    });
+                  let action = await askAction();
+                  // A rollback that did not run (declined, none to run)
+                  // asks again instead of moving on to the next step.
+                  while (action === 'rollback' && !(await doRollback(step, i)))
+                    action = await askAction();
+                  if (action === 'rollback') continue;
                   if (action === 'stop') {
                     console.log('    ❌ Stopping due to failed assertion.');
                     break;
@@ -3743,19 +3888,16 @@ class OperationRunner {
                 quitMenuItem,
               ],
               resolvedCommand,
+              step,
+              i,
             );
             if (isQuitHere(choice)) {
               abortWalk(i);
               break;
             }
-            if (isGlobalRollback(choice)) {
-              if (await doGlobalRollback(i)) break;
-              continue;
-            }
-            if (isRollback(choice)) {
-              await doRollback(step, i);
-              continue;
-            }
+            // [g] / [r] already ran inside promptBarAction.
+            if (isGlobalRollback(choice)) break;
+            if (isRollback(choice)) continue;
             if (isSkip(choice)) {
               executor.skipStep(i);
               // Logged, or the report shows an operator skip as an unfinished step.
@@ -3906,6 +4048,18 @@ class OperationRunner {
               return false;
             }
             if (blockedByUnrunPaste()) return false;
+            if (stillRunning(backend, sessionName)) {
+              console.log(
+                `    ⏳ ${backend.describeTarget(sessionName)} is not back at its prompt: the last command may still be running, and a paste would go to it.`,
+              );
+              if (!(await askDefaultNo('    Paste anyway? [y/N]: '))) {
+                console.log(
+                  '    ↩  Nothing pasted. Wait for it, or [v] to check it.',
+                );
+                return false;
+              }
+              lastRun = undefined;
+            }
             const beforePaste = backend.paneState?.(sessionName);
             // Anchor [v] to this paste: only output after it counts.
             recordPasteAnchor(backend, sessionName, beforePaste);
@@ -4028,6 +4182,8 @@ class OperationRunner {
           };
 
           let manualNotes = '';
+          // [r] ran this step's rollback from the bar (the run then moves on).
+          let rolledBack = false;
           // Set by the [b] back / [j] jump actions: the index to navigate to.
           // Handled right after the inner loop so step execution is bypassed.
           // navIsJump distinguishes a forward jump (skip intermediate steps)
@@ -4161,6 +4317,7 @@ class OperationRunner {
               continue;
             }
             if (isQuitHere(inputChoice)) {
+              if (!(await abortGoesAhead(inputChoice, walkKind))) continue;
               abortWalk(i);
               manualNotes = '';
               break;
@@ -4353,6 +4510,13 @@ class OperationRunner {
               }
               continue;
             }
+            // [r] runs here: nothing ran (declined, none to roll back) stays
+            // on the bar; it used to move on to the next step, not done.
+            if (!inRollback && isRollback(inputChoice)) {
+              if (!(await doRollback(step, i))) continue;
+              rolledBack = true;
+              break;
+            }
             // A known action key that does not apply here ([v] without
             // expect, [p] without a command, …) used to fall through to
             // "done". Say why and stay on the bar.
@@ -4360,6 +4524,32 @@ class OperationRunner {
             if (unavailable) {
               console.log(`    ⚠️  ${unavailable}`);
               continue;
+            }
+            // ↵ / notes / `s` while the command `[y]` started from THIS step
+            // is still in front (the operator stopped waiting): a stray key
+            // there would finish or skip a step whose command has not
+            // finished. A passed verify already saw its output.
+            const leaving = input.trim().toLowerCase();
+            if (
+              !isRollback(leaving) &&
+              leaving !== 'abort' &&
+              verifyResults.get(site.key) !== true &&
+              stillRunning(captureRef.backend, sessionName, site.where)
+            ) {
+              console.log(
+                `\n    ⏳ The command started in ${captureRef.backend?.describeTarget(sessionName)} is not back at its prompt — it may still be running.`,
+              );
+              const yes = await askDefaultNo(
+                isSkip(leaving)
+                  ? '    Skip anyway? [y/N]: '
+                  : '    Mark done anyway? [y/N]: ',
+              );
+              if (yes === false) {
+                console.log(
+                  '    ↩  Back to the step. Wait for it, or [v] to check it.',
+                );
+                continue;
+              }
             }
             // About to complete this step (any non-action input = confirm or
             // free-text notes). If it requires evidence and none is captured,
@@ -4450,10 +4640,8 @@ class OperationRunner {
             abortWalk(i);
             break;
           }
-          if (!inRollback && isRollback(choice)) {
-            await doRollback(step, i);
-            continue;
-          }
+          // The step's rollback ran from the bar: the run moves on.
+          if (rolledBack) continue;
           if (isSkip(choice)) {
             executor.skipStep(i);
             // Logged, or the report shows an operator skip as an unfinished step.
@@ -4526,6 +4714,7 @@ class OperationRunner {
               continue;
             }
             if (isQuitHere(choice) || choice === 'abort') {
+              if (!(await abortGoesAhead(choice, walkKind))) continue;
               abortWalk(i);
               break stepLoop;
             }
@@ -4646,7 +4835,7 @@ class OperationRunner {
               rollbackable,
             );
             if (picked !== undefined)
-              await doRollback(finalSteps[picked].step, picked);
+              await doRollback(finalSteps[picked].step, picked, false);
             if (stoppedByRejection) break;
             continue;
           }
