@@ -30,9 +30,16 @@ import {
   mergeStepVariant,
   shouldRenderStepForEnvironment,
 } from './step-resolution';
-import { flattenRollbackSteps } from './tui';
 
 type AnyStep = Step | RollbackStep;
+
+/** A rollback list depth-first, sections before their sub-steps. */
+function flattenRollbackSteps(steps: RollbackStep[]): RollbackStep[] {
+  return steps.flatMap((rb) => [
+    rb,
+    ...flattenRollbackSteps(rb.sub_steps ?? []),
+  ]);
+}
 
 /** One `if:` to check, with what it may reference. */
 export interface ConditionSite {

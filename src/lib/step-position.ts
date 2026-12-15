@@ -41,6 +41,9 @@ function parentLabelOf(label: string): string | undefined {
 export function describeStepPosition(
   steps: PositionedStep[],
   index: number,
+  // What the walked list is called: `Rollback` when a rollback's entries
+  // walk the step loop (`[↩ Rollback 1.1 · 2/5]`).
+  noun = 'Step',
 ): StepPosition {
   const current = steps[index];
   // Progress over the steps this run visits: a step `when:` leaves out for
@@ -49,7 +52,7 @@ export function describeStepPosition(
   const position = steps
     .slice(0, index + 1)
     .filter((s) => !s.filteredByEnv).length;
-  const heading = `[Step ${current.label} · ${position}/${visited.length}]`;
+  const heading = `[${noun === 'Step' ? '' : '↩ '}${noun} ${current.label} · ${position}/${visited.length}]`;
 
   const parentLabel = parentLabelOf(current.label);
   const parentStep =
@@ -63,9 +66,9 @@ export function describeStepPosition(
   return {
     heading,
     parent: parentStep
-      ? `Step ${parentStep.label}: ${parentStep.name}`
+      ? `${noun} ${parentStep.label}: ${parentStep.name}`
       : undefined,
-    next: nextStep ? `Step ${nextStep.label}: ${nextStep.name}` : undefined,
+    next: nextStep ? `${noun} ${nextStep.label}: ${nextStep.name}` : undefined,
     remaining: ahead.length,
   };
 }
@@ -86,9 +89,13 @@ export function multiEnvStepLabel(label: string): string {
 }
 
 /** `Step 1.2: deploy` — how the run refers to a step, everywhere. */
-export function stepRef(steps: PositionedStep[], index: number): string {
+export function stepRef(
+  steps: PositionedStep[],
+  index: number,
+  noun = 'Step',
+): string {
   const step = steps[index];
-  return step ? `Step ${step.label}: ${step.name}` : `Step ${index + 1}`;
+  return step ? `${noun} ${step.label}: ${step.name}` : `${noun} ${index + 1}`;
 }
 
 /**

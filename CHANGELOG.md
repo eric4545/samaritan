@@ -27,6 +27,148 @@ All notable changes to this project are documented here. This project follows
   lint rule `flow/destructive-without-gate` flags a data deletion with no
   `if:`, `ask_if:` or `confirm:`. Example:
   `examples/conditional-recovery.yaml`.
+- **Lean 4 proofs of the core algorithms.** `formal/` proves the `needs`
+  prerequisite walk (each runs once, only unsatisfied ones, in dependency
+  order, exactly what is needed), the cycle check (no false positive or
+  negative) and stable sort, the operation-level rollback order (a step that
+  `needs` another is undone first), `resume` restoring the return stack,
+  `report merge` (status independent of session order), the executor
+  counters (progress never passes 100 %), the `[y]` Enter guard and `[p]`
+  paste text, the manual step numbers (no two steps share one, and the
+  single-env and multi-env numbers never name different steps) and the
+  rollback jump-link anchors (pairwise distinct). `tests/formal/vectors.test.ts` checks the TypeScript against
+  the proved models; a CI job checks the proofs. See
+  `docs/formal-verification.md`.
+
+- **`needs` runs a missing prerequisite first, then comes back.** A step
+  whose `needs` have not completed in this run (skipped by `[j]`,
+  `--from-step` or `s`) asks once: Enter walks each prerequisite as a normal
+  step in the same pane (listed order, its own needs first), then returns to
+  the step that needs it; `y` starts without it. A prerequisite that already
+  completed is never walked again, so a value it recorded stays the one it
+  recorded. One derivation step (`ACTIVE_COLOR=$(…)`) can now serve every
+  step that uses the variable, instead of a copy in each. The report notes it
+  on both steps. A run stopped during the detour resumes on the prerequisite
+  and still comes back (also for `[b]` → re-run only). Works on rollback
+  entries within their own list. Example: `examples/needs-prerequisite.yaml`.
+- **`needs` in `uses:` files and rollback lists.** A step from a `uses:` file
+  resolves a name inside its own copy of the file first, so one file used
+  twice keeps its own derivation each time. Rollback entries `needs` entries
+  of the same list.
+- **`flow/duplicate-command` points repeated derivations at `needs`.** A
+  step that sets a variable from a read the earlier step already made
+  (`ACTIVE_COLOR=$(kubectl get service web …)`) in the same session, with
+  nothing between them that may change what it reads, is reported. The
+  message names the step to list in `needs:`, or says to remove the copy
+  when the step already needs it. Copies inside two uses of one `uses:`
+  file are not compared. The `allow` option is left for checks repeated on
+  purpose, such as an identity check at a phase boundary.
+- **`inert` in tool profiles.** Verbs that print or test and change nothing
+  (`echo`, `printf`, `true`, `export`, `jq` are built in). A team profile can
+  add its own (`inert: [version]`). `sleep` is not inert.
+
+- **`loop: outside` / `loop: inside` on bans.** A `lint.banned` entry (and a
+  `step/restricted` entry) can apply only to commands outside, or inside, a
+  `while` / `until` / `for` loop. `pattern: 'sleep *'` with `loop: outside`
+  reports a fixed wait (`sleep 30 && aws … describe-stacks`) and leaves the
+  tick of a polling or sampling loop (`while sleep 0.2; do …; done`) alone,
+  with no suppression comment per loop. Without `loop:` a ban applies
+  everywhere, as before.
+- **ESLint-style rule entries in `lint.rules`.** A rule is `id: severity` or
+  `id: [severity, ...options]`, and `warn`, `0`, `1` and `2` are accepted as
+  in ESLint. Each rule that takes options declares their schema; bad options,
+  or options for a rule that takes none, are a config error (exit `2`). A
+  later preset or file that sets only a severity keeps the options set
+  before it. The rules that take options are listed on the generated lint
+  rules page. No new top-level `lint:` keys.
+- **Team rules as data (`step/restricted`).** Like ESLint's
+  `no-restricted-syntax`: each option entry picks commands by pattern
+  and/or by what the tool profiles say they do (`read`, `mutating`, `backup`,
+  `deletes-data`, `secret-read`), limits them to forward steps or rollback
+  entries, names the step fields that make them fine (`expect`, `confirm`,
+  `capture`, `evidence`, `rollback`) and gives the message. No code runs.
+- **`flow/duplicate-command`.** A command an earlier step already ran, with
+  the same `expect`, when only reads happened in between: usually a
+  copy-paste leftover. A change, a `sleep`, an unknown script or a manual
+  step in between resets it; each step's own `${VAR}`s (`foreach` items) are
+  put in first. Repeats on purpose go in its `allow` option.
+- **`flow/read-without-verify` (opt-in).** A step that only reads state and
+  has no `expect`, `confirm`, `capture` or required evidence. Steps that
+  change state stay with `flow/mutate-without-verify`: one finding per step.
+  A warning under `samaritan:strict` and `samaritan:all`.
+- **`expect/verb-token`.** An `expect` that waits for the status of another
+  kind of change: `CREATE_COMPLETE` after an `update-stack`. Statuses are
+  tool-profile data (`outcomes`), built in for CloudFormation stacks, RDS,
+  ElastiCache and ECS services; teams add their own in `lint.tools`.
+- **`cmd/unknown-option`.** An option an invocation does not take, with the
+  closest valid one (`--filter` → `--filters`). Checked only where a tool
+  profile gives the complete list (`known_options` + `global_options`):
+  built in for a few stable `aws` reads.
+- **`shell/secret-printed` covers secret files.** `cat`, `head`, `tail`,
+  `less`, `base64`, `xxd` and `grep` (without `-q`/`-c`/`-l`) of a path that
+  looks secret (`*credentials*`, `*.key`, `.env`, `id_rsa`, …) is reported;
+  the patterns are the rule's options (`paths`, `ignore_paths`,
+  `default_paths`). `*.pem` is not a default: public certificates use it.
+
+- **Read back what you changed (`flow/read-back`, opt-in).** A step that
+  changes a named resource (`kubectl create deployment web-server`,
+  `aws secretsmanager put-secret-value --secret-id x`, `systemctl restart
+  nginx`, `sed -i … app.conf`) must be followed, in the same step or the
+  next, by a command that reads that same resource back (`kubectl rollout
+  status deployment/web-server`, `describe-secret --secret-id x`,
+  `systemctl is-active nginx`, `grep … app.conf`). An `expect` on the change
+  alone does not count, a read of another kind, name, namespace or region
+  does not count, and it is checked per environment. When the text cannot
+  tell (a variable on one side, `kubectl apply -f`), it passes. Turn it on
+  with `flow/read-back: warning` or `samaritan:all`.
+- **Secrets read back without printing them (`shell/secret-printed`,
+  opt-in).** `aws secretsmanager get-secret-value`, `aws ssm get-parameter
+  --with-decryption` and `kubectl get secret -o yaml|json|jsonpath` print the
+  value into the pane, the evidence and `report.md`. Piping into a digest
+  (`| sha256sum`), `grep -q` or `wc`, capturing with `$( … )`, or
+  redirecting to a file passes.
+- **Tool profiles describe resources.** `lint.tools` takes `reads`,
+  `resources` (how an invocation names its kind and name), `scope_options`,
+  `kind_aliases`, `read_back_exempt`, `secret_reads` and `hides_input`, so a
+  team's own CLI is checked like `kubectl`. See `docs/linting.md` and
+  `examples/lint/paired-actions/`.
+- **Undo what the run set up (`flow/cleanup`, `flow/hold-release`,
+  opt-in, errors under `samaritan:all`).** A temporary path
+  (`TMP=$(mktemp -d)`), a debug pod without `--rm`, a background
+  `port-forward`, a temporary security-group rule, an access key or an
+  Alertmanager silence must be removed later in the run or in any rollback;
+  a `cordon`/`drain`, `rollout pause`, suspended autoscaling, deregistered
+  targets, a stopped/disabled/masked unit, a read-only MySQL or `crontab -r`
+  must be released the same way. The two halves must name the same resource
+  when both name one; checked per environment. `keep: true` on a team pair
+  marks one left in place on purpose.
+- **Put back the value that was there (`flow/restore-original`, opt-in).**
+  `scale --replicas=0` then `--replicas=3`, or a rollback that sets a
+  written image tag, is flagged unless a read of the same resource saved the
+  old value to a file or as required evidence first, or the restore puts back
+  the captured `${NAME}` (an unused capture is named in the message). Scaling
+  3 → 6 is a rollout, not a restore.
+- **The lint parser sees background jobs and assigned substitutions.** A
+  command ended by `&` and the commands inside `NAME=$( … )` (also after
+  `export`/`local`) carry that, so tool profiles can match
+  `{ background: true }` and name a resource `$NAME` (`from_assignment`).
+
+- **A minimal Markdown manual.** `generate manual --env <name> --minimal`
+  writes a plain cheat sheet: a one-line `# 3. <name>` heading per step
+  (`## 3.1. <name>` for a sub-step, the numbers of the `--env` manual and
+  the run), the raw command with variables resolved, and one
+  `### expect <check>` line per check, plus `### rollback` commands. No
+  tables, front matter or labels. A plain line is always a command:
+  description and instruction prose are `### note` lines (numbered items as
+  written), and a code block that is not shell, such as a message to post
+  or a query to paste into a UI, keeps a fence, so it is visibly not a
+  command and a rendered page shows its text literally (a `[label](url)`
+  stays text, `<!here>` stays visible). A fence does not make a mis-paste
+  into a shell safe. Gates stay visible (`### if`, `### approval`,
+  `### confirm`), and rollback entries keep their own checks. Works with
+  `--all-envs`; a file with one environment needs no `--env`, and an
+  undeclared one is refused. See `docs/generating-manuals.md` and
+  `examples/minimal-manual.yaml`.
 - **A team glossary for the words a runbook uses.** `style/terminology`
   (a warning, also in `validate`) flags a term your team replaced, listed
   under `lint.glossary` as wrong term → replacement (`revert: rollback`).
@@ -203,6 +345,54 @@ All notable changes to this project are documented here. This project follows
   a warning in `validate` and stops `run`/`resume`/`--mock` before the first
   step unless `--var` supplies it. Every `if:` already in `examples/` and the
   docs keeps working.
+- **`validate` errors on every `needs` that can never be met**: a name that
+  matches no step (was a warning), a dependency `when:` leaves out of an
+  environment the dependent step runs in (reported per environment), and a
+  rollback entry that needs a forward step (the rollback may run before the
+  forward flow got there; import the shared step with `uses:`). New lint rules
+  `deps/env-excluded` and `deps/rollback-forward-ref`; `deps/unknown-ref` is
+  an error by default.
+- **`flow/read-back` checks rollback entries.** A rollback entry that changes
+  a named resource (`kubectl rollout undo deployment/web-server`, `kubectl
+  scale … --replicas=3`, `helm rollback`) must be read back in that entry or
+  the next entry of the same rollback list (a step's `rollback:`, or
+  `rollback.steps`). A forward step or another step's rollback does not
+  count. Still opt-in.
+- **A bare `git log` no longer reads back a `git push`.** It reads `HEAD`,
+  not the pushed ref; `git log origin/main` and `git ls-remote origin` still
+  do. Tool profiles (and `lint.tools` `resources`) take `default_name`: the
+  name an invocation means when it names none.
+- **`flow/cleanup` and `flow/hold-release` read `trap` handlers.** `trap 'rm
+  -rf "$WORK"' EXIT` in the step that runs `WORK=$(mktemp -d)`, or later,
+  cleans it up. `trap - EXIT` and a trap with no signal do not.
+- **Approval steps fail closed.** `reject` on a `type: approval` step used
+  to skip it and run the next step; a bare Enter or any other input skipped
+  it too. Now `reject` stops the run (saved: `resume` asks for the approval
+  again; the report says `Stopped at Step N — approval rejected`), `s`
+  skips only a step with the new `approval.allow_skip: true`, and anything
+  else asks again. `r` and `g` need Enter on the approval bar (so `reject`
+  can be typed on a terminal, where `r` used to fire the rollback on the
+  first letter) and come back to the same approval instead of moving past
+  it. Migration: a procedure that skipped an approval on purpose sets
+  `approval: { allow_skip: true }` on that step.
+- **A rollback entry is walked as a step.** `[r]`, `[g]` and the
+  nearest-upstream rollback run their entries through the run's step loop,
+  so everything a step does, an entry does: `type: approval`,
+  `evidence.required`, `[e]`/`[n]`/`[x]`, `[v]` and `[!]`, `[b]`/`[j]`,
+  `--pic` focus, `needs:`, `script:` entries (they were dropped), section
+  labels (`[↩ Rollback 1.2 · 3/5]`, grouping entries were dropped), and
+  `when:` on nested sub-steps (it was ignored). An entry has no `[r]`/`[g]`;
+  `q` (or `a`) aborts the rollback. The report lists each entry with its
+  number, approval, verify checklist, notes and evidence, and rollback
+  approvals join the Approval Trail. `rollback_start` / `rollback_step` /
+  `rollback_complete` are still emitted; the entry's own events carry
+  `context` and `index`. Older logs render as before.
+- **samaritan no longer sends rollback commands by itself.** A non-sidecar
+  run with spawned `sessions:` sent every rollback command with Enter and
+  recorded `success`, with no gate of any kind. An entry with no `type:` is
+  now `manual`, as a step's short form is; give it `type: automatic` for the
+  `↵ send` bar (one key per command, like an automatic step).
+
 - **Behaviour change: a sub-step runs in its parent's session.** A sub-step
   without `session:` now runs in the session of its nearest ancestor that
   sets one (its own `session:` still wins). Before, it fell back to the run's
@@ -300,6 +490,41 @@ All notable changes to this project are documented here. This project follows
   `Unresolved variable(s): … pass --var` about the value it had just been
   given. `run` (and `run --dry-run`) now layer `--var` over the
   environment's variables as documented.
+- **Executor counters no longer count a step twice.** Skipping or
+  completing a step whose status already counted (done, or skipped before)
+  raised the new counter without lowering the old one, and completing a step
+  left out by `when:` counted it. Found by the counter proof; no CLI path is
+  known to trigger it.
+
+- **Rollback jump-links of steps with similar names jumped to the wrong
+  undo.** With `aggregate_step_rollbacks`, `Deploy app` and `Deploy-App` (or
+  `Scale up` and `Scale_up`, or any two names written outside A-Z) shared one
+  anchor: both links landed on the second step's
+  undo, and the first step's undo rendered without its heading. The anchor is
+  now the one GitHub gives the heading (`Scale_up` → `scale_up`, `v1.2` →
+  `v12`), and a later colliding name gets its own heading and link,
+  `Rollback for "Deploy-App" (2)`. Manuals without a collision are unchanged.
+  All four formats. Found while proving the anchors distinct
+  (`formal/Samaritan/Manual.lean`).
+
+- **`validate` warned that a captured variable was undefined.** A
+  `${NAME}` that a step's or sub-step's `capture:` sets printed `Variable 'NAME' used in steps but not defined in
+  environment '…'` once per environment. Captured names are now known.
+- **`when:` on a nested rollback sub-step was ignored** by the run and every
+  manual: `generate manual --env staging` showed a production-only sub-step,
+  and the multi-environment table showed it in the staging row. A top-level
+  rollback entry's `when:` was ignored by the `--env` manuals too. Each
+  format now leaves such an entry out of the other environments, and the
+  others keep their authored numbers.
+- **A run with an `evidence.required` step ended `paused`.** The step was
+  completed after `[e]`, but the executor's own evidence check (which never
+  sees the run's evidence) left it `waiting`, so the run printed `Operation
+  paused — manual interaction required` and `report.md` said `paused`. The
+  run's evidence gate is the one that applies now.
+- **`validate` warned on a valid rollback group.** An entry with only
+  `sub_steps:` (or only `script:`) read `rollback defined but no command or
+  instruction specified`, and only the first entry was checked. Every entry
+  is checked now, and a group, script, expect or approval counts.
 - **A blank `lint.vague_phrases` entry is a config error.** `' '` passed
   the config check and flagged every instruction line with an empty match;
   `lint` now exits `2` naming the entry, as for any other bad config.

@@ -22,13 +22,19 @@ import {
 import { LintRuleError, lintOperation } from '../../lib/lint/engine';
 import { LINT_REGISTRY } from '../../lib/lint/rules';
 import { formatRegexFinding, lintOperationRegex } from '../../lib/regex-lint';
+import { hasRollbackContent } from '../../lib/rollback';
 import {
   formatFinding,
   isShellcheckAvailable,
   lintOperationCommands,
 } from '../../lib/shell-lint';
-import { validateStepDeps } from '../../lib/step-deps';
-import { duplicateStepIds, formatDuplicateStepId } from '../../lib/step-walk';
+import { operationNeedsIssues } from '../../lib/step-deps';
+import {
+  capturedVariableNames,
+  duplicateStepIds,
+  formatDuplicateStepId,
+  walkOperationSteps,
+} from '../../lib/step-walk';
 import { resolveVariableChains } from '../../lib/variable-resolver';
 import type { Operation, Step } from '../../models/operation';
 import { parseOperation } from '../../operations/parser';
@@ -277,7 +283,7 @@ export class OperationValidator {
   private validateSteps(
     operation: Operation,
     result: ValidationResult,
-    options: ValidationOptions,
+    _options: ValidationOptions,
   ): void {
     if (operation.steps.length === 0) {
       result.errors.push('At least one step must be defined');
@@ -291,21 +297,17 @@ export class OperationValidator {
       result.errors.push(formatDuplicateStepId(dup));
     }
 
-    // Dependency (`needs`) validation via the shared graph module:
-    //  - cycle / self-ref / forward-ref  → errors (can never be satisfied)
-    //  - unknown-ref                      → warning (error under --strict)
+    // Dependency (`needs`) validation via the shared graph module, forward
+    // flow, per environment and every rollback list:
+    //  - unknown / self / forward ref, cycle, a dependency `when:` leaves
+    //    out of an environment, a rollback entry needing a forward step
+    //                                     → errors (can never be satisfied)
     //  - ambiguous-ref / sub-step-needs   → warnings
-    for (const issue of validateStepDeps(operation.steps)) {
-      if (
-        issue.kind === 'cycle' ||
-        issue.kind === 'self-ref' ||
-        issue.kind === 'forward-ref'
-      ) {
-        result.errors.push(issue.message);
-      } else if (issue.kind === 'unknown-ref' && options.strict) {
-        result.errors.push(issue.message);
-      } else {
+    for (const issue of operationNeedsIssues(operation)) {
+      if (issue.kind === 'ambiguous-ref' || issue.kind === 'sub-step-needs') {
         result.warnings.push(issue.message);
+      } else {
+        result.errors.push(issue.message);
       }
     }
 
@@ -338,15 +340,16 @@ export class OperationValidator {
         );
       }
 
-      // Rollback validation — warn if the first rollback step has neither command nor instruction
-      if (step.rollback && step.rollback.length > 0) {
-        const rb = step.rollback[0];
-        if (!rb.command && !rb.instruction) {
+      // Rollback validation — warn on an entry that gives the operator
+      // nothing to do. A grouping entry (sub-steps), a script, an expect or
+      // an approval gate is something to do.
+      (step.rollback ?? []).forEach((rb, k) => {
+        if (rb.type !== 'approval' && !hasRollbackContent(rb)) {
           result.warnings.push(
-            `Step ${i + 1} (${step.name}): rollback defined but no command or instruction specified`,
+            `Step ${i + 1} (${step.name}): rollback entry ${k + 1} has no command, script, instruction or sub-steps`,
           );
         }
-      }
+      });
     }
   }
 
@@ -362,6 +365,9 @@ export class OperationValidator {
     const isBuiltin = (name: string): boolean =>
       ['DATE', 'TIME', 'USER', 'environment'].includes(name) ||
       (BUILTIN_VARIABLE_NAMES as readonly string[]).includes(name);
+    // A step's or sub-step's `capture:` defines its names at run time, so
+    // they need no environment definition.
+    const capturedNames = capturedVariableNames(walkOperationSteps(operation));
 
     // Collect variable references from steps. A step's own `variables:` are
     // defined for that step, so they are not reported as missing.
@@ -384,7 +390,7 @@ export class OperationValidator {
       for (const usedVar of usedVariables) {
         // Skip built-in variables (legacy names + run-time built-ins, which are
         // resolved late and never need an environment definition)
-        if (isBuiltin(usedVar)) continue;
+        if (isBuiltin(usedVar) || capturedNames.has(usedVar)) continue;
 
         if (!envVariables.has(usedVar)) {
           result.warnings.push(

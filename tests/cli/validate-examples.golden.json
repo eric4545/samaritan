@@ -79,7 +79,27 @@
     "valid": true,
     "errors": 0
   },
+  "examples/lint/cache-upgrade-monitor.yaml": {
+    "valid": true,
+    "errors": 0
+  },
+  "examples/lint/paired-actions/node-maintenance.yaml": {
+    "valid": true,
+    "errors": 0
+  },
+  "examples/lint/paired-actions/rotate-db-password.yaml": {
+    "valid": true,
+    "errors": 0
+  },
   "examples/lint/release.yaml": {
+    "valid": true,
+    "errors": 0
+  },
+  "examples/lint/review-checks/create-cache-stack.yaml": {
+    "valid": true,
+    "errors": 0
+  },
+  "examples/minimal-manual.yaml": {
     "valid": true,
     "errors": 0
   },
@@ -96,6 +116,10 @@
     "errors": 0
   },
   "examples/multi-region-deployment.yaml": {
+    "valid": true,
+    "errors": 0
+  },
+  "examples/needs-prerequisite.yaml": {
     "valid": true,
     "errors": 0
   },
@@ -120,6 +144,10 @@
     "errors": 0
   },
   "examples/rollback-with-foreach.yaml": {
+    "valid": true,
+    "errors": 0
+  },
+  "examples/rollback-with-gates.yaml": {
     "valid": true,
     "errors": 0
   },

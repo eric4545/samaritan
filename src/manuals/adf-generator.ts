@@ -20,7 +20,12 @@ import {
   tableRow,
   text,
 } from '@atlaskit/adf-utils/builders';
-import { stepRollbackAnchor, stepRollbackHeadingText } from '../lib/anchor';
+import {
+  type RollbackAnchors,
+  type RollbackLink,
+  rollbackAnchors,
+  rollbackLinkFor,
+} from '../lib/anchor';
 import { renderExpectParts } from '../lib/assertions';
 import { conditionManualTexts } from '../lib/condition';
 import { confirmLine } from '../lib/confirm';
@@ -32,7 +37,7 @@ import {
 } from '../lib/global-rollback';
 import { indexToLetters } from '../lib/letter-sequence';
 import { groupByPhase } from '../lib/phase-grouping';
-import { hasRollbackContent } from '../lib/rollback';
+import { hasRollbackContent, rollbackAppliesToEnv } from '../lib/rollback';
 import { withInheritedSessions } from '../lib/session-inheritance';
 import {
   mergeStepVariant,
@@ -89,11 +94,11 @@ function rollbackAnchorNode(name: string): any {
  * A one-cell jump-link paragraph replacing an inline rollback in aggregate mode:
  * points at the step's folded entry in the bottom Rollback Plan.
  */
-function rollbackJumpParagraph(anchorId: string, label: string): any {
+function rollbackJumpParagraph({ anchor, heading }: RollbackLink): any {
   return paragraph(
     text('↩ '),
     strong(text('Rollback: ')),
-    link({ href: `#${anchorId}` })(text(`${label} ↓`)),
+    link({ href: `#${anchor}` })(text(`${heading} ↓`)),
   );
 }
 
@@ -106,7 +111,7 @@ function rollbackJumpParagraph(anchorId: string, label: string): any {
  * skipped during recursion.
  */
 function buildRollbackCellNodes(
-  rb: RollbackStep,
+  authored: RollbackStep,
   env: Environment,
   resolveVariables: boolean | undefined,
   operationDir: string | undefined,
@@ -114,6 +119,12 @@ function buildRollbackCellNodes(
   includeSubsteps: boolean,
   bare = false,
 ): any[] {
+  // `when:` at every level: an entry for other environments has nothing in
+  // this environment's cell (a nested one is skipped by the recursion below,
+  // keeping its siblings' numbers).
+  const rb = authored;
+  if (!rollbackAppliesToEnv(rb, env.name))
+    return bare ? [] : [paragraph(text('-'))];
   const cellContent: any[] = [];
   const substituteVars = rb.options?.substitute_vars ?? true;
   const showCommandSeparately = rb.options?.show_command_separately ?? false;
@@ -281,8 +292,12 @@ export function generateADF(
   // When aggregate_step_rollbacks is on, per-step rollbacks are centralized in
   // the Rollback Plan (jump-link targets); the duplicate Rollback Procedures
   // section is dropped and inline sub-step rollbacks collapse to jump-links.
+  // One anchor table for the inline links AND the Rollback Plan anchors.
+  const rollbackLinks = rollbackAnchors(operation.steps);
   const aggregateRollbacks =
-    operation.rollback?.aggregate_step_rollbacks === true;
+    operation.rollback?.aggregate_step_rollbacks === true
+      ? rollbackLinks
+      : undefined;
 
   // Build ADF content nodes
   const content = [];
@@ -491,6 +506,7 @@ export function generateADF(
   const globalRollbackSteps = buildEffectiveRollback(
     operation.rollback,
     operation.steps,
+    rollbackLinks,
   );
   if (operation.rollback && globalRollbackSteps.length > 0) {
     content.push(heading({ level: 2 })(text('🔄 Rollback Plan')));
@@ -711,7 +727,7 @@ function createStepsTable(
   currentPhase?: string,
   operationDir?: string,
   commonVariables?: Record<string, any>,
-  linkRollbacks = false,
+  linkRollbacks?: RollbackAnchors,
 ): any {
   // Build header row
   const headerCells = [tableHeader()(paragraph(text('Step')))];
@@ -1034,7 +1050,7 @@ function addSubStepRows(
   dataRows: any[],
   operationDir?: string,
   commonVariables?: Record<string, any>,
-  linkRollbacks = false,
+  linkRollbacks?: RollbackAnchors,
 ): void {
   // First loop: render all sub-step rows
   subSteps.forEach((subStep, subIndex) => {
@@ -1351,10 +1367,7 @@ function addSubStepRows(
       dataRows.push(
         tableRow([
           tableCell()(
-            rollbackJumpParagraph(
-              stepRollbackAnchor(subStep),
-              stepRollbackHeadingText(subStep),
-            ),
+            rollbackJumpParagraph(rollbackLinkFor(linkRollbacks, subStep)),
           ),
           ...environments.map(() => tableCell()(paragraph(text('—')))),
         ]),

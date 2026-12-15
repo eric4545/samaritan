@@ -1,7 +1,11 @@
 import { mkdir, writeFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { Command } from 'commander';
-import { stepRollbackAnchor, stepRollbackHeadingText } from '../../lib/anchor';
+import {
+  type RollbackAnchors,
+  rollbackAnchors,
+  rollbackLinkFor,
+} from '../../lib/anchor';
 import { renderExpectParts } from '../../lib/assertions';
 import { getBuiltinVariables } from '../../lib/builtin-variables';
 import { conditionManualTexts } from '../../lib/condition';
@@ -11,7 +15,7 @@ import { createGenerationMetadata } from '../../lib/git-metadata';
 import { buildEffectiveRollback } from '../../lib/global-rollback';
 import { indexToLetters } from '../../lib/letter-sequence';
 import { groupByPhase } from '../../lib/phase-grouping';
-import { hasRollbackContent } from '../../lib/rollback';
+import { hasRollbackContent, rollbackAppliesToEnv } from '../../lib/rollback';
 import { withInheritedSessions } from '../../lib/session-inheritance';
 import {
   mergeStepVariant,
@@ -27,6 +31,7 @@ import {
   generateManualWithMetadata,
   generateSingleEnvManual,
 } from '../../manuals/generator';
+import { generateMinimalManual } from '../../manuals/minimal-generator';
 import { generatePostmortemADFString } from '../../manuals/postmortem-adf-generator';
 import { generatePostmortemConfluence } from '../../manuals/postmortem-confluence';
 import { generatePostmortemMarkdown } from '../../manuals/postmortem-generator';
@@ -82,6 +87,7 @@ interface GenerateOptions {
   group?: string;
   allGroups?: boolean;
   timezone?: string;
+  minimal?: boolean;
 }
 
 // File extension per output format for --all-envs naming
@@ -115,11 +121,56 @@ ${step.instruction ? `**Instructions**: ${step.instruction}` : ''}
   return out;
 }
 
+/**
+ * `--minimal` renders one environment as plain Markdown: it has no
+ * environment table, evidence or chart, so the flags that add those are
+ * refused rather than silently ignored. Checked once, before `--all-envs` /
+ * `--all-groups` fan out.
+ */
+export function assertMinimalFlags(options: GenerateOptions): void {
+  const format = options.format || 'markdown';
+  if (format !== 'markdown') {
+    throw new Error(
+      `--minimal is a Markdown layout; it cannot be combined with -f ${format}`,
+    );
+  }
+  if (options.gantt)
+    throw new Error('--minimal cannot be combined with --gantt');
+  if (options.run) throw new Error('--minimal cannot be combined with --run');
+}
+
+/**
+ * The one environment a `--minimal` manual renders: `--env`, which must be
+ * declared (the manual promises commands that paste as-is; an unknown name
+ * would resolve nothing and drop every `when:` step, silently), or the only
+ * environment (with none declared, the parser's `default`).
+ */
+export function minimalEnvironment(
+  operation: any,
+  options: GenerateOptions,
+): string {
+  const names: string[] = (operation.environments ?? []).map(
+    (e: any) => e.name,
+  );
+  if (options.env) {
+    if (names.includes(options.env)) return options.env;
+    throw new Error(
+      `Environment '${options.env}' not found in operation. Available: ${names.join(', ')}`,
+    );
+  }
+  if (names.length === 1) return names[0];
+  throw new Error(
+    '--minimal renders one environment: pass --env <name> or --all-envs',
+  );
+}
+
 class DocumentationGenerator {
   async generateManual(
     operationFile: string,
     options: GenerateOptions,
   ): Promise<void> {
+    if (options.minimal) assertMinimalFlags(options);
+
     // --all-groups: emit the manuals of every group, one directory per group
     if (options.allGroups) {
       await this.generateAllGroupManuals(operationFile, options);
@@ -303,6 +354,12 @@ class DocumentationGenerator {
     operationFile: string,
     options: GenerateOptions,
   ): Promise<void> {
+    const minimalEnv = options.minimal
+      ? minimalEnvironment(operation, options)
+      : undefined;
+    // A minimal manual's commands paste as-is: variables always resolve.
+    if (minimalEnv)
+      options = { ...options, env: minimalEnv, resolveVars: true };
     const targetEnv = getTargetEnvironment(options);
     if (options.resolveVars) {
       operation = resolveOperationVariablesForManual(
@@ -348,6 +405,15 @@ class DocumentationGenerator {
         );
         break;
       default:
+        if (minimalEnv) {
+          await this.generateMinimalMarkdownManual(
+            operation,
+            operationName,
+            minimalEnv,
+            options.output,
+          );
+          break;
+        }
         await this.generateMarkdownManual(
           operation,
           operationFile,
@@ -481,6 +547,22 @@ class DocumentationGenerator {
 
     // Write manual
     await writeFile(outputFile, manual);
+    console.log(`✅ Manual generated: ${outputFile}`);
+  }
+
+  /**
+   * `--minimal`: no metadata, run manifest or chart to gather. Its own
+   * default path, so it never overwrites the `--env` manual.
+   */
+  private async generateMinimalMarkdownManual(
+    operation: any,
+    operationName: string,
+    env: string,
+    output?: string,
+  ): Promise<void> {
+    const outputFile = output || `manuals/${operationName}-${env}-minimal.md`;
+    await mkdir(dirname(outputFile), { recursive: true });
+    await writeFile(outputFile, generateMinimalManual(operation, env));
     console.log(`✅ Manual generated: ${outputFile}`);
   }
 
@@ -1046,8 +1128,12 @@ export function generateConfluenceContent(
   // When aggregate_step_rollbacks is on, per-step rollbacks are centralized in
   // the Rollback Plan (with {anchor} jump targets) and inline rollbacks collapse
   // to jump-links into it.
+  // One anchor table for the inline links AND the Plan's {anchor} targets.
+  const rollbackLinks = rollbackAnchors(filteredOperation.steps);
   const aggregateRollbacks =
-    operation.rollback?.aggregate_step_rollbacks === true;
+    operation.rollback?.aggregate_step_rollbacks === true
+      ? rollbackLinks
+      : undefined;
 
   // Use Confluence emoticons instead of Unicode emojis for better compatibility
   const phaseIcons = {
@@ -1684,7 +1770,8 @@ ${filteredOperation.environments
         if (aggregateRollbacks && stepRollbacks.length > 0) {
           // Collapse the inline block to a single jump-link into the bottom
           // Rollback Plan (the {anchor} target lives there).
-          content += `\n(<) *Rollback:* [${stepRollbackHeadingText(step)} |#${stepRollbackAnchor(step)}]\n\n`;
+          const link = rollbackLinkFor(aggregateRollbacks, step);
+          content += `\n(<) *Rollback:* [${link.heading} |#${link.anchor}]\n\n`;
           tableOpen = false;
           return;
         }
@@ -1722,6 +1809,7 @@ ${filteredOperation.environments
   const globalRollbackSteps = buildEffectiveRollback(
     filteredOperation.rollback,
     filteredOperation.steps,
+    rollbackLinks,
   );
   if (filteredOperation.rollback && globalRollbackSteps.length > 0) {
     content += `h2. (<) Rollback Procedures
@@ -1736,10 +1824,17 @@ ${filteredOperation.rollback.conditions?.length ? `*Conditions*: ${filteredOpera
 || Step || ${filteredOperation.environments.map((e: any) => `${e.name} ||`).join(' ')}
 `;
 
-    const buildRollbackCells = (rollbackStep: any): string[] => {
+    const buildRollbackCells = (authoredStep: any): string[] => {
       const rollbackCells: string[] = [];
 
       filteredOperation.environments.forEach((env: any) => {
+        // `when:` at every level: an entry for other environments has
+        // nothing in this environment's cell.
+        const rollbackStep = authoredStep;
+        if (!rollbackAppliesToEnv(rollbackStep, env.name)) {
+          rollbackCells.push('-');
+          return;
+        }
         let cellContent = '';
 
         // Get rollback options (defaults)
@@ -1969,7 +2064,12 @@ function renderInlineRollback(
   // Build one rollback step's cell content for an env, recursing into nested
   // sub_steps (rendered inline within the same cell). `bare` skips the fallback
   // dash so empty sub-steps are omitted.
-  const buildCell = (rb: any, env: any, bare = false): string => {
+  const buildCell = (authored: any, env: any, bare = false): string => {
+    // `when:` at every level: an entry for other environments has nothing in
+    // this environment's cell (a nested one is skipped by the recursion,
+    // keeping its siblings' numbers).
+    const rb = authored;
+    if (!rollbackAppliesToEnv(rb, env.name)) return bare ? '' : '-';
     let cellContent = '';
 
     const substituteVars = rb?.options?.substitute_vars ?? true;
@@ -2151,7 +2251,7 @@ function addConfluenceSubStepRows(
   formatTimelineForDisplay: (timeline: any) => string,
   operationDir?: string,
   commonVariables?: Record<string, any>,
-  linkRollbacks = false,
+  linkRollbacks?: RollbackAnchors,
 ): string {
   // Resolve ${VAR} placeholders in sub-step names against common variables +
   // the sub-step's own variables when --resolve-vars is set. MUST run BEFORE
@@ -2397,7 +2497,8 @@ function addConfluenceSubStepRows(
       const subRollbacks = (subStep.rollback ?? []).filter(hasRollbackContent);
       if (linkRollbacks && subRollbacks.length > 0) {
         // Collapse the inline block to a jump-link into the bottom Rollback Plan.
-        content += `\n(<) *Rollback:* [${stepRollbackHeadingText(subStep)} |#${stepRollbackAnchor(subStep)}]\n\n`;
+        const link = rollbackLinkFor(linkRollbacks, subStep);
+        content += `\n(<) *Rollback:* [${link.heading} |#${link.anchor}]\n\n`;
         return;
       }
       subRollbacks.forEach((subRb: any, subRbIndex: number) => {
@@ -2470,6 +2571,10 @@ generateCommand
   .option(
     '--run <manifest>',
     'Path to a run manifest YAML to overlay run-specific evidence',
+  )
+  .option(
+    '--minimal',
+    'Plain Markdown for one environment (--env or --all-envs): a "# <number>. <name>" heading per step, raw commands with variables resolved, "### expect" and "### note" lines, non-shell code blocks (messages, queries) kept fenced; no tables or metadata',
   )
   .action(async (operation: string, options: GenerateOptions) => {
     try {

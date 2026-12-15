@@ -68,8 +68,36 @@ describe('lint config', () => {
       /unknown rule 'no\/such-rule'/,
     ],
     [
-      'lint:\n  rules:\n    shell/exit-verbs: warn\n',
+      'lint:\n  rules:\n    shell/exit-verbs: fatal\n',
       /lint\.rules\.shell\/exit-verbs/,
+    ],
+    [
+      'lint:\n  rules:\n    shell/exit-verbs: [fatal]\n',
+      /lint\.rules\.shell\/exit-verbs: severity must be/,
+    ],
+    [
+      'lint:\n  rules:\n    shell/exit-verbs: [error, { x: 1 }]\n',
+      /lint\.rules\.shell\/exit-verbs: this rule takes no options/,
+    ],
+    [
+      'lint:\n  rules:\n    flow/duplicate-command: [warn, { allow: 1 }]\n',
+      /lint\.rules\.flow\/duplicate-command\.options\.0\.allow: must be array/,
+    ],
+    [
+      'lint:\n  rules:\n    flow/duplicate-command: [warn, { alow: [x] }]\n',
+      /additional properties 'alow'/,
+    ],
+    [
+      "lint:\n  rules:\n    step/restricted: [error, { command: 'a && b' }]\n",
+      /step\/restricted: pattern must be one simple command/,
+    ],
+    [
+      'lint:\n  rules:\n    step/restricted: [error, { message: hi }]\n',
+      /must have required property/,
+    ],
+    [
+      'lint:\n  tools:\n    - binaries: [web-ctl]\n      outcomes:\n        - verb: deploy\n',
+      /tokens/,
     ],
     ['lint:\n  presets: [team]\n', /additional properties 'presets'/],
     ['lint:\n  extends: [samaritan:nope]\n', /unknown preset 'samaritan:nope'/],
@@ -78,6 +106,10 @@ describe('lint config', () => {
       /file not found: \.\/missing\.yaml/,
     ],
     ['lint:\n  banned:\n    - pattern: "a && b"\n', /one simple command/],
+    [
+      'lint:\n  banned:\n    - pattern: sleep *\n      loop: never\n',
+      /lint\.banned\.0\.loop: must be equal to one of the allowed values \(inside, outside\)/,
+    ],
     [
       'lint:\n  required:\n    - pattern: aws\n      flags: [region]\n',
       /flags/,
@@ -173,12 +205,96 @@ describe('lint config: extends and profiles', () => {
     const none = loadLintConfig(tree().op, RULE_IDS, undefined, [
       'samaritan:strict',
     ]);
-    assert.strictEqual(none.rules['deps/unknown-ref'], 'error');
+    assert.strictEqual(none.rules['expect/redos-prone'], 'error');
     assert.strictEqual(none.rules['style/hardcoded-env'], 'warning');
-    const { op } = tree('lint:\n  rules:\n    deps/unknown-ref: warning\n');
+    const { op } = tree('lint:\n  rules:\n    expect/redos-prone: warning\n');
     const config = loadLintConfig(op, RULE_IDS, undefined, [
       'samaritan:strict',
     ]);
-    assert.strictEqual(config.rules['deps/unknown-ref'], 'warning');
+    assert.strictEqual(config.rules['expect/redos-prone'], 'warning');
+  });
+});
+
+describe('lint config: ESLint-style rule entries', () => {
+  it('accepts ESLint severities: warn and 0 / 1 / 2', () => {
+    const { op } = tree(`lint:
+  rules:
+    shell/exit-verbs: warn
+    aws/no-pager: 0
+    git/no-verify: 1
+    ssh/one-shot: 2
+`);
+    assert.deepStrictEqual(loadLintConfig(op, RULE_IDS).rules, {
+      'shell/exit-verbs': 'warning',
+      'aws/no-pager': 'off',
+      'git/no-verify': 'warning',
+      'ssh/one-shot': 'error',
+    });
+  });
+
+  it('reads [severity, ...options] and validates the options', () => {
+    const { op } = tree(`lint:
+  rules:
+    flow/duplicate-command: [error, { allow: ['aws sts get-caller-identity'] }]
+    step/restricted:
+      - warn
+      - { class: mutating, unless: [rollback], message: give it a rollback }
+      - { command: 'kubectl delete *', in: forward }
+`);
+    const config = loadLintConfig(op, RULE_IDS);
+    assert.strictEqual(config.rules['flow/duplicate-command'], 'error');
+    assert.deepStrictEqual(config.ruleOptions['flow/duplicate-command'], [
+      { allow: ['aws sts get-caller-identity'] },
+    ]);
+    assert.strictEqual(config.rules['step/restricted'], 'warning');
+    assert.strictEqual(config.ruleOptions['step/restricted'].length, 2);
+  });
+
+  it('a later severity-only entry keeps the options, a later array replaces them', () => {
+    const { root, op } = tree(`lint:
+  extends: [./team.yaml]
+  rules:
+    flow/duplicate-command: off
+    shell/secret-printed: [warn, { paths: ['*.vault'] }]
+`);
+    writeFileSync(
+      join(root, 'team.yaml'),
+      `rules:
+  flow/duplicate-command: [error, { allow: ['kubectl get nodes'] }]
+  shell/secret-printed: [error, { paths: ['*.token'] }]
+`,
+    );
+    const config = loadLintConfig(op, RULE_IDS);
+    assert.strictEqual(config.rules['flow/duplicate-command'], 'off');
+    assert.deepStrictEqual(config.ruleOptions['flow/duplicate-command'], [
+      { allow: ['kubectl get nodes'] },
+    ]);
+    assert.deepStrictEqual(config.ruleOptions['shell/secret-printed'], [
+      { paths: ['*.vault'] },
+    ]);
+  });
+
+  it('reads the new tool profile keys', () => {
+    const { op } = tree(`lint:
+  tools:
+    - binaries: [web-ctl]
+      shows_content: [logs]
+      inert: [version]
+      outcomes:
+        - { family: web-app, verb: deploy, tokens: [DEPLOYED] }
+      known_options:
+        - { verb: status, options: [--app] }
+      global_options: [--cluster]
+`);
+    const [tool] = loadLintConfig(op, RULE_IDS).tools;
+    assert.deepStrictEqual(tool.showsContent, ['logs']);
+    assert.deepStrictEqual(tool.inert, ['version']);
+    assert.deepStrictEqual(tool.outcomes, [
+      { family: 'web-app', verb: 'deploy', tokens: ['DEPLOYED'] },
+    ]);
+    assert.deepStrictEqual(tool.knownOptions, [
+      { verb: 'status', options: ['--app'] },
+    ]);
+    assert.deepStrictEqual(tool.globalOptions, ['--cluster']);
   });
 });

@@ -204,6 +204,18 @@ export function formatRuleList(config?: LintConfig, html = false): string {
   return lines.join('\n');
 }
 
+/** The rules that take options (`[severity, ...options]`), for the docs. */
+export function formatRuleOptions(html = false): string {
+  const lines = ['| Rule | Options |', '| --- | --- |'];
+  for (const rule of RULES) {
+    if (!rule.options) continue;
+    lines.push(
+      `| \`${rule.id}\` | ${tableCell(rule.options.description, html)} |`,
+    );
+  }
+  return lines.join('\n');
+}
+
 interface LintCliOptions {
   format: string;
   maxWarnings?: string;

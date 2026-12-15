@@ -21,8 +21,12 @@ import {
   isShellcheckAvailable,
   lintOperationCommands,
 } from '../shell-lint';
-import { validateStepDeps } from '../step-deps';
-import { duplicateStepIds, formatDuplicateStepId } from '../step-walk';
+import { operationNeedsIssues } from '../step-deps';
+import {
+  capturedVariableNames,
+  duplicateStepIds,
+  formatDuplicateStepId,
+} from '../step-walk';
 import { editDistance } from './classify';
 import type { RuleSetting } from './config';
 import {
@@ -94,11 +98,11 @@ const depsRule = (
     severity,
     what,
     (ctx) =>
-      validateStepDeps(ctx.operation.steps)
+      operationNeedsIssues(ctx.operation)
         .filter((i) => i.kind === kind)
         .map((i) => ({
           message: i.message,
-          step: ctx.operation.steps[i.stepIndex],
+          step: i.step ?? ctx.operation.steps[i.stepIndex],
           field: 'needs',
         })),
     extra,
@@ -112,6 +116,7 @@ function unusedFields(step: {
   manual_override?: unknown;
   manual_instructions?: unknown;
   approval?: object;
+  type?: string;
 }): Array<[field: string, message: string]> {
   const found: Array<[string, string]> = [];
   if (step.retry !== undefined) {
@@ -140,13 +145,17 @@ function unusedFields(step: {
   }
   for (const key of Object.keys(step.approval ?? {})) {
     if (key === 'required') continue;
+    // Read by the run's approval bar, which only a `type: approval` step has.
+    if (key === 'allow_skip' && step.type === 'approval') continue;
     found.push([
       'approval',
       key === 'approvers'
         ? '`approval.approvers` is not shown or enforced. Name the approver in `reviewer:` or the `instruction:`.'
         : key === 'timeout'
           ? '`approval.timeout` is not enforced. Remove it, or say the deadline in the `instruction:`.'
-          : `\`approval.${key}\` is not read: only \`approval.required\` is. Remove it, or say it in the \`instruction:\`.`,
+          : key === 'allow_skip'
+            ? '`approval.allow_skip` is read only on a `type: approval` step (it lets `s` skip the approval). Remove it here.'
+            : `\`approval.${key}\` is not read: only \`approval.required\` is (and \`allow_skip\` on a \`type: approval\` step). Remove it, or say it in the \`instruction:\`.`,
     ]);
   }
   return found;
@@ -286,9 +295,19 @@ export const EXISTING_RULES: OperationRule[] = [
   depsRule('cycle', 1, 'error', 'Steps whose `needs` form a cycle.'),
   depsRule('self-ref', 1, 'error', 'A step that `needs` itself.'),
   depsRule('forward-ref', 1, 'error', 'A step that `needs` a later step.'),
-  depsRule('unknown-ref', 2, 'warning', 'A `needs` entry that names no step.', {
-    strictSeverity: 'error',
-  }),
+  depsRule('unknown-ref', 1, 'error', 'A `needs` entry that names no step.'),
+  depsRule(
+    'env-excluded',
+    1,
+    'error',
+    'A `needs` entry whose step `when:` leaves out of an environment the dependent step runs in.',
+  ),
+  depsRule(
+    'rollback-forward-ref',
+    1,
+    'error',
+    'A rollback entry that `needs` a step of the forward flow (a rollback list is its own scope).',
+  ),
   depsRule(
     'ambiguous-ref',
     2,
@@ -369,9 +388,7 @@ export const EXISTING_RULES: OperationRule[] = [
     'warning',
     'A `${NAME}` that no environment, `common_variables`, group, step `variables`, built-in or `capture:` defines.',
     (ctx) => {
-      const captured = new Set(
-        ctx.all.flatMap((i) => Object.keys((i.step as Step).capture ?? {})),
-      );
+      const captured = capturedVariableNames(ctx.all.map((i) => i.step));
       const hits: RuleHit[] = [];
       for (const info of ctx.all) {
         const names = new Set([
@@ -532,7 +549,7 @@ export const EXISTING_RULES: OperationRule[] = [
     defaultSeverity: 'warning',
     inValidate: 'warning',
     description:
-      'A field the parser accepts but nothing reads: step `retry`, `env`, `manual_override`, `manual_instructions`, any `approval` key but `required`; top-level `tags`, `matrix`, `reporting`, `last_executed`.',
+      'A field the parser accepts but nothing reads: step `retry`, `env`, `manual_override`, `manual_instructions`, any `approval` key but `required` (and `allow_skip` on a `type: approval` step); top-level `tags`, `matrix`, `reporting`, `last_executed`.',
     check: (ctx) => [
       ...ctx.all.flatMap((info) =>
         unusedFields(info.step).map(([field, message]) => ({

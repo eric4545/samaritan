@@ -33,6 +33,26 @@ export function shellVarsIn(
   return names;
 }
 
+/** Writes stdout to a file (`> out`, `>> out`, `1> out`, `&> out`). */
+/**
+ * `trap '<handler>' <signal>…` split into its handler text and signals;
+ * undefined for any other command, a reset (`trap - EXIT`) or a trap that
+ * names no signal. `trap --` is already dropped by the command model.
+ */
+export function trapParts(
+  cmd: NormalizedCommand,
+): { handler: string; signals: string[] } | undefined {
+  if (cmd.executable !== 'trap') return undefined;
+  const [handler, ...signals] = cmd.operands;
+  if (handler === undefined || handler === '-' || signals.length === 0) {
+    return undefined;
+  }
+  return { handler, signals };
+}
+
+export const redirectsStdout = (cmd: NormalizedCommand): boolean =>
+  cmd.redirects.some((r) => /^(1?>>?|&>>?|>\|)$/.test(r.op));
+
 /** Last path component, without quotes. */
 export function baseName(path: string): string {
   const clean = path.replace(/^["']|["']$/g, '');
@@ -77,4 +97,41 @@ export function editDistance(a: string, b: string): number {
     }
   }
   return dp[b.length];
+}
+
+/**
+ * Does `path` match a file glob? `*` and `?` stay inside one path component,
+ * `**` spans components. A glob without `/` is matched against the last
+ * component only (`*.key` matches `/etc/ssl/web.key`). Case is ignored.
+ */
+export function globMatches(glob: string, path: string): boolean {
+  const clean = path.replace(/^["']|["']$/g, '');
+  const target = glob.includes('/') ? clean : baseName(clean);
+  return globRegExp(glob).test(target);
+}
+
+/** Globs come from a handful of config lists: compile each once. */
+const GLOB_CACHE = new Map<string, RegExp>();
+
+function globRegExp(glob: string): RegExp {
+  let re = GLOB_CACHE.get(glob);
+  if (!re) {
+    const body = glob
+      .split('**/')
+      .map((part) =>
+        part
+          .split('**')
+          .map((piece) =>
+            piece
+              .replace(/[.+^${}()|[\]\\]/g, '\\$&')
+              .replace(/\*/g, '[^/]*')
+              .replace(/\?/g, '[^/]'),
+          )
+          .join('.*'),
+      )
+      .join('(?:.*/)?');
+    re = new RegExp(`^${body}$`, 'i');
+    GLOB_CACHE.set(glob, re);
+  }
+  return re;
 }

@@ -1,0 +1,51 @@
+# Measure how long writes pause while the cache cluster upgrades. Clean
+# under ./samaritan.config.yaml, which bans `sleep *` with `loop: outside`:
+# the sleeps here are loop ticks, so nothing is reported. Try breaking it:
+# put `sleep 60` before the status check in step 3 (a fixed wait), then run
+#   samaritan lint examples/lint/cache-upgrade-monitor.yaml
+name: Cache Upgrade Monitor
+version: 1.0.0
+description: Sample a cache write probe five times a second during a rolling upgrade
+author: ops@example.com
+category: maintenance
+
+environments:
+  - name: staging
+    description: Staging cluster
+    variables:
+      CLUSTER: web-staging
+  - name: production
+    description: Production cluster
+    variables:
+      CLUSTER: web-production
+
+steps:
+  - name: Start the write probe
+    type: manual
+    instruction: |
+      Run this in its own pane and leave it running; stop it with Ctrl+C
+      after the upgrade. Each line is one write; a gap in the timestamps is
+      the write pause.
+    command: |
+      while sleep 0.2; do
+        echo "$(date +%T.%N) $(kubectl --context ${CLUSTER} exec deploy/cache-probe -- probe-write)"
+      done | tee -a cache-probe.log
+
+  - name: Start the rolling upgrade
+    type: manual
+    command: kubectl --context ${CLUSTER} rollout restart statefulset/cache
+    expect:
+      contains: restarted
+    rollback:
+      - command: |
+          kubectl --context ${CLUSTER} rollout undo statefulset/cache
+          kubectl --context ${CLUSTER} rollout status statefulset/cache
+
+  - name: Wait until every cache pod is ready
+    type: manual
+    command: |
+      until kubectl --context ${CLUSTER} rollout status statefulset/cache --timeout=10s; do
+        sleep 5
+      done
+    expect:
+      contains: successfully rolled out

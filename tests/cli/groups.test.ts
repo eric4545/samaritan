@@ -236,8 +236,8 @@ steps:
 `,
       );
       const result = runCli(['validate', file]);
-      // A dangling `needs` is a warning, so validation still passes.
-      assert.equal(result.status, 0, result.out);
+      // A dangling `needs` is an error: the web-server projection fails.
+      assert.equal(result.status, 1, result.out);
       assert.match(result.stdout, /\[group web-server\] .*Warm the cache/);
       assert.ok(!result.stdout.includes('[group api-gateway]'), result.stdout);
 
@@ -460,7 +460,10 @@ steps:
         ],
         'y\n',
       );
-      assert.match(run.out, /This step needs: Build web-server \(skipped\)/);
+      assert.match(
+        run.out,
+        /This step needs: Step 1: Build web-server \(skipped\)/,
+      );
       assert.match(run.out, /Start anyway\?/);
     });
 

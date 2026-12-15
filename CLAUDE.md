@@ -75,6 +75,7 @@ src/
 ├── lib/           # Utilities (run loop, git-metadata, session, executor)
 └── schemas/       # JSON schemas for validation
 tests/             # fixtures/, manuals/ (snapshots), unit + integration
+formal/            # Lean 4 proofs + golden vectors (npm run formal:build)
 ```
 
 Deeper, path-scoped guidance loads automatically from `.claude/rules/` when you
@@ -99,11 +100,18 @@ multi-operator `--pic` focus + `report merge`, rollback (step + operation-level,
 full parity), postmortem / incident-report (RCA) documents, procedure lint
 (`samaritan lint`: rule registry `src/lib/lint/rules.ts` over command /
 flow / expect families, own shell lexer `src/lib/lint/shell-lexer.ts`,
-`lint:` config + `extends` presets + `tools` (team tool profiles; built-ins
+`lint:` config + `extends` presets + ESLint-style rule entries
+(`id: [severity, ...options]`, per-rule options schema; team rules as data
+via `step/restricted`) + `tools` (team tool profiles; built-ins
 in `src/lib/lint/tools/`) in `samaritan.config.yaml`, `line:col`
 from per-step provenance `src/operations/step-source.ts`, suppression
 comments; new rules feed `validate` as warnings only), `run --mock
---fail-on-skipped` (CI gate).
+--fail-on-skipped` (CI gate), Lean 4 proofs of the core algorithms
+(`formal/`: `needs` walk, cycle check + stable sort, rollback order, resume
+return stack, `report merge`, executor counters, `[y]` guard, `[p]` paste
+text, manual step numbers, rollback link anchors (`rollbackAnchors`:
+GitHub `headingSlug`, one table per manual); `tests/formal/vectors.test.ts` checks the TypeScript against the proved
+models, see `.claude/rules/formal.md`).
 CLI: `validate`, `lint`, `generate manual|docs|postmortem|schedule`, `postmortem`,
 `report`, `schema`, `diff`, `init`, `operation`, `run`, `resume`, `sessions`, `qrh`.
 Confluence/ADF are **formats** (`generate manual -f confluence|adf`), not a
@@ -203,7 +211,7 @@ Per-area testing traps (readline multi-prompt gotcha, e2e notes) load from
 - **Source of truth:** `src/schemas/operation.schema.json`; `examples/*.yaml` are
   validated, copy-ready samples.
 
-**`needs`-aware rollback + forward gating (run loop)** — `buildEffectiveRollback` now feeds `sortStepsByDependencies(stepsToAggregate)` into `buildGlobalRollback`, so the aggregated global rollback is ordered by **reverse-topological order** when `needs` are present (a no-op for valid docs, whose deps only point backward — hence no snapshot churn). In `src/cli/commands/run.ts`: (1) **`[r]` nearest-upstream fallback** — when the current step has no rollback of its own, `findNearestRollbackSource` (`src/lib/rollback.ts`) finds the nearest earlier COMPLETED step WITH a rollback (needs-chain BFS first, else document-order scan) and offers to run it. (2) **forward gating** — at the top of each loop iteration, `unmetNeeds(depGraph, i, stepIsCompleted)` (skipped ≠ completed) warns and prompts `Start anyway? [y / Enter=go back]`; `y` logs a `user_input`/`action: 'needs_override'` event, Enter rewinds via `executor.goToStep(firstUnmet)`. A `gatedBackOnce` set prevents an infinite go-back bounce under piped/EOF stdin. The run-loop dep graph is built over the flat step list with **sub-step `needs` cleared** (v1 top-level-only, matching validate). **A dependents-aware per-step `[r]` cascade was deliberately NOT shipped**: `[b]`/`goToStep` resets later steps to `pending`, so navigating back to an earlier step leaves its dependents un-completed — the cascade could never trigger. Dependency-aware unwinding is served by `[g]` global rollback's reverse-topo ordering instead. Fixture `needs-gate.yaml`; example `examples/deployment-with-needs.yaml`; tests in `tests/cli/run.test.ts` (single-prompt gate tests) + `tests/lib/global-rollback.test.ts` + `tests/lib/rollback.test.ts`.
+**`needs` — prerequisites (run loop + validate)** — a step's unmet `needs` (not completed in this run; skipped ≠ completed) are walked FIRST, then the loop comes back: `prerequisitesToRun` (`src/lib/step-deps.ts`, listed order, each one's own unmet needs first, run-once — a completed need is never re-run) + the walk's return stack `returns: ReturnFrame[]` (shared with `[b]` re-run only), persisted as `return_stack` on navigation events so `resume` starts on the prerequisite and still comes back (`pendingReturns` in `src/lib/resume-state.ts`, `resumeFromIndex(…, {recordedUpTo, pending})`). One question per detour (`Start anyway? [y=start without it / Enter=run … first, then come back]`); notes `needs_prerequisite` / `needs_satisfied` / `needs_override` fold into the report. `validate` (`operationNeedsIssues`, mirrored as `deps/*` lint rules): unknown / self / forward ref, cycle, `env-excluded` (a dependency `when:` leaves out of an env, per env) and `rollback-forward-ref` are ERRORS. A rollback list is its own scope (run: `depGraphOf(flat, 'rollback')`, sibling-scoped); a `uses:` step resolves fragment-local first (`usesScope`). `buildEffectiveRollback` still orders the global rollback reverse-topologically; `[r]` on a step without a rollback offers the nearest upstream one (`findNearestRollbackSource`). A dependents-aware per-step `[r]` cascade was deliberately NOT shipped. Example `examples/needs-prerequisite.yaml`; tests `tests/cli/needs-prerequisite.test.ts`, `tests/lib/step-deps.test.ts`, `tests/operations/needs-fragment.test.ts`.
 
 ---
 

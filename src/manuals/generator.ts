@@ -1,9 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  type RollbackAnchors,
+  type RollbackLink,
   resolveStepKey,
-  stepRollbackAnchor,
-  stepRollbackHeadingText,
+  rollbackAnchors,
+  rollbackLinkFor,
 } from '../lib/anchor';
 import { renderExpectParts } from '../lib/assertions';
 import { conditionManualTexts } from '../lib/condition';
@@ -27,6 +29,8 @@ import { groupByPhase } from '../lib/phase-grouping';
 import {
   filterRollbackStepsForEnvironment,
   hasRollbackContent,
+  rollbackAppliesToEnv,
+  scopeStepRollbacksToEnv,
 } from '../lib/rollback';
 import { withInheritedSessions } from '../lib/session-inheritance';
 import {
@@ -51,8 +55,8 @@ import type { RunEvidenceItem, RunManifest } from '../models/run-manifest';
  * in the bottom Rollback Plan (anchor emitted there), keeping the main step flow
  * readable instead of repeating the full rollback table inline.
  */
-function rollbackJumpLink(anchorId: string, label: string): string {
-  return `↩ **Rollback:** [${label} ↓](#${anchorId})\n\n`;
+function rollbackJumpLink({ anchor, heading }: RollbackLink): string {
+  return `↩ **Rollback:** [${heading} ↓](#${anchor})\n\n`;
 }
 
 export function evidenceLang(type: string): string {
@@ -472,13 +476,18 @@ function rollbackEntryLabel(
  * operation-level (global) rollback rendering.
  */
 function renderRollbackCellMarkdown(
-  rb: RollbackStep,
+  authored: RollbackStep,
   env: Environment,
   resolveVariables: boolean,
   operationDir?: string,
   stepVariables?: Record<string, any>,
   includeSubsteps = false,
 ): string {
+  // `when:` at every level: an entry for other environments has nothing in
+  // this environment's cell (a nested one is skipped by the recursion below,
+  // keeping its siblings' numbers).
+  const rb = authored;
+  if (!rollbackAppliesToEnv(rb, env.name)) return '-';
   let cellContent = '';
 
   const substituteVars = rb.options?.substitute_vars ?? true;
@@ -671,7 +680,7 @@ function generateStepRow(
   operationDir?: string,
   commonVariables?: Record<string, any>,
   tableState: TableState = { open: true },
-  linkRollbacks: boolean = false,
+  linkRollbacks?: RollbackAnchors,
 ): string {
   let rows = '';
 
@@ -954,10 +963,7 @@ function generateStepRow(
       // Aggregate mode: collapse the inline sub-step rollback to a jump-link
       // pointing at its folded entry in the bottom Rollback Plan.
       if (linkRollbacks) {
-        rows += rollbackJumpLink(
-          stepRollbackAnchor(subStep),
-          stepRollbackHeadingText(subStep),
-        );
+        rows += rollbackJumpLink(rollbackLinkFor(linkRollbacks, subStep));
         return;
       }
 
@@ -1010,7 +1016,7 @@ function generateSubStepRow(
   operationDir?: string,
   commonVariables?: Record<string, any>,
   tableState: TableState = { open: true },
-  linkRollbacks: boolean = false,
+  linkRollbacks?: RollbackAnchors,
 ): string {
   let rows = '';
 
@@ -1298,10 +1304,7 @@ function generateSubStepRow(
 
       // Aggregate mode: collapse the inline nested rollback to a jump-link.
       if (linkRollbacks) {
-        rows += rollbackJumpLink(
-          stepRollbackAnchor(nestedSubStep),
-          stepRollbackHeadingText(nestedSubStep),
-        );
+        rows += rollbackJumpLink(rollbackLinkFor(linkRollbacks, nestedSubStep));
         return;
       }
 
@@ -1499,8 +1502,13 @@ function generateManualContent(
   // When aggregate_step_rollbacks is on, per-step rollbacks are centralized in
   // the bottom Rollback Plan; inline blocks collapse to jump-links and the
   // duplicate Rollback Procedures section is dropped.
+  // One anchor table for the inline links AND the Rollback Plan headings, so
+  // two steps whose names slug the same still get their own target.
+  const rollbackLinks = rollbackAnchors(operation.steps);
   const aggregateRollbacks =
-    operation.rollback?.aggregate_step_rollbacks === true;
+    operation.rollback?.aggregate_step_rollbacks === true
+      ? rollbackLinks
+      : undefined;
   let markdown = `# Manual for: ${operation.name} (v${operation.version})\n\n`;
   if (operation.description) {
     markdown += `_${operation.description}_\n\n`;
@@ -1641,8 +1649,7 @@ function generateManualContent(
           // at this step's folded entry in the bottom Rollback Plan.
           markdown += closeStepTable(tableState);
           markdown += rollbackJumpLink(
-            stepRollbackAnchor(step),
-            stepRollbackHeadingText(step),
+            rollbackLinkFor(aggregateRollbacks, step),
           );
         } else if (inlineRollbacks.length > 0) {
           // Close current table (next step row reopens lazily)
@@ -1748,6 +1755,7 @@ function generateManualContent(
   const globalRollbackSteps = buildEffectiveRollback(
     operation.rollback,
     operation.steps,
+    rollbackLinks,
   );
   if (operation.rollback && globalRollbackSteps.length > 0) {
     markdown += '## 🔄 Rollback Plan\n\n';
@@ -1876,8 +1884,18 @@ export function generateSingleEnvManual(
 
   // Aggregate mode: inline step rollbacks collapse to jump-links pointing at
   // their folded entries in the bottom Rollback Plan.
+  // Steps whose rollbacks fold into this environment's Rollback Plan: their
+  // `when:` and their entries' `when:` include it. The inline links and the
+  // Plan headings share ONE anchor table built from them.
+  const stepsForRollback = scopeStepRollbacksToEnv(
+    filterStepsForEnvironments(workingOperation.steps ?? [], [targetEnv]),
+    targetEnv,
+  );
+  const rollbackLinks = rollbackAnchors(stepsForRollback);
   const aggregateRollbacks =
-    workingOperation.rollback?.aggregate_step_rollbacks === true;
+    workingOperation.rollback?.aggregate_step_rollbacks === true
+      ? rollbackLinks
+      : undefined;
 
   function resolveCmd(
     cmd: string,
@@ -2068,13 +2086,15 @@ export function generateSingleEnvManual(
     // operation-level plan, so a step-level rollback's own sub_steps render too.
     // Renders EVERY entry (foreach-expanded or hand-authored siblings); the
     // renderer puts each rollback step's own name in its heading.
+    // Only the entries whose `when:` includes this environment (nested ones
+    // are skipped by renderRollbackStepSingleEnv), as the run walks them.
     const inlineRollbacks = (effectiveStep.rollback ?? []).filter(
-      hasRollbackContent,
+      (rb) => hasRollbackContent(rb) && rollbackAppliesToEnv(rb, targetEnv),
     );
     if (aggregateRollbacks && inlineRollbacks.length > 0) {
       // Collapse the inline block to a jump-link into the bottom Rollback Plan.
       lines.push(
-        `↩ **Rollback:** [${stepRollbackHeadingText(step)} ↓](#${stepRollbackAnchor(step)})`,
+        rollbackJumpLink(rollbackLinkFor(aggregateRollbacks, step)).trimEnd(),
       );
       lines.push('');
     } else {
@@ -2223,7 +2243,10 @@ export function generateSingleEnvManual(
       }
     }
 
+    // A sub-step for other environments is left out; the others keep their
+    // authored numbers (as sub-steps of a step do).
     rb.sub_steps?.forEach((sub, subIndex) => {
+      if (!rollbackAppliesToEnv(sub, targetEnv)) return;
       renderRollbackStepSingleEnv(
         sub,
         `${label}.${subIndex + 1}`,
@@ -2267,7 +2290,6 @@ export function generateSingleEnvManual(
   // Also filter explicit rollback.steps by targetEnv so when-gated entries in
   // the top-level plan do not leak into manuals for non-matching environments.
   const globalRollback = workingOperation.rollback;
-  const stepsForRollback = filterStepsForEnvironments(allSteps, [targetEnv]);
   const filteredGlobalRollback = globalRollback
     ? {
         ...globalRollback,
@@ -2280,6 +2302,7 @@ export function generateSingleEnvManual(
   const globalRollbackSteps = buildEffectiveRollback(
     filteredGlobalRollback,
     stepsForRollback,
+    rollbackLinks,
   );
   if (globalRollback && globalRollbackSteps.length > 0) {
     lines.push('---');

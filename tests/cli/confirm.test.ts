@@ -240,6 +240,8 @@ describe('confirm: validate, manuals, run', () => {
       'confirmed_out_of_band@0',
       'confirmed@0',
       'confirmed_out_of_band@1:rollback',
+      // The rollback entry is walked as a step: ↵ records it like one.
+      'confirmed@1:rollback',
       'confirmed@2',
     ]);
 

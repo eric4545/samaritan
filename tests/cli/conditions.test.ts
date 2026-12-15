@@ -288,11 +288,11 @@ describe('conditions: run', () => {
     const report = readFileSync(join(runDir, 'report.md'), 'utf8');
     assert.match(
       report,
-      /- ⏭ skipped, condition not met: Switch traffic back — Point traffic at web-cache \(ask_if: .* — answered no\)\n {2}\*\*Condition \(asked before the command\)\*\*: ⏭ DOES NOT HOLD/,
+      /- ⏭ skipped, condition not met: 1 Switch traffic back — Point traffic at web-cache\n {2}- Reason: ask_if: .* — answered no\n {2}\*\*Condition \(asked before the command\)\*\*: ⏭ DOES NOT HOLD/,
     );
     assert.match(
       report,
-      /- ⏭ skipped, condition not met: Delete the restored cache — Delete web-cache-restored \(if: success\(\) \(previous=skipped\)\)/,
+      /- ⏭ skipped, condition not met: 2 Delete the restored cache — Delete web-cache-restored\n {2}- Reason: if: success\(\) \(previous=skipped\)/,
     );
     assert.match(
       report,
@@ -302,16 +302,25 @@ describe('conditions: run', () => {
 
   it('ask_if y in a rollback: the entry is shown after the answer and success() lets the next one run', () => {
     // step 1: r → ask y → entry 1 ↵ (done) → entry 2 ↵ (done) · rest: q
-    runSequenced(['run', op, '--env', 'staging'], ['r', 'y', '', '', 'q']);
+    const out = runSequenced(
+      ['run', op, '--env', 'staging'],
+      ['r', 'y', '', '', 'q'],
+    );
+    // The entry's command is printed only after the question is answered.
+    const rollbackAt = out.indexOf('Initiating rollback');
+    const asked = out.indexOf('Does it hold?', rollbackAt);
+    const shown = out.indexOf('Point traffic at web-cache', rollbackAt);
+    assert.ok(rollbackAt >= 0 && asked > rollbackAt, out);
+    assert.ok(shown > asked, 'asked before shown');
     const [runDir] = runDirs();
     const events = eventsOf(runDir);
     const answered = events.findIndex(
       (e) => e.type === 'condition_answered' && e.context === 'rollback',
     );
-    const displayed = events.findIndex(
-      (e) => e.type === 'command_displayed' && e.context === 'rollback',
+    const done = events.findIndex(
+      (e) => e.type === 'step_complete' && e.context === 'rollback',
     );
-    assert.ok(answered >= 0 && answered < displayed, 'asked before shown');
+    assert.ok(answered >= 0 && answered < done, 'answered before done');
     assert.deepStrictEqual(
       events
         .filter((e) => e.type === 'rollback_step')
@@ -324,7 +333,7 @@ describe('conditions: run', () => {
     const report = readFileSync(join(runDir, 'report.md'), 'utf8');
     assert.match(
       report,
-      /- ✅ run by operator: Switch traffic back — Point traffic at web-cache\n {2}\*\*Condition \(asked before the command\)\*\*: ✅ HOLDS/,
+      /- ✅ run by operator: 1 Switch traffic back — Point traffic at web-cache\n {2}\*\*Condition \(asked before the command\)\*\*: ✅ HOLDS/,
     );
   });
 

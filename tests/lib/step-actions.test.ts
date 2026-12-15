@@ -247,3 +247,25 @@ describe('unavailableKeyMessage — a known key never falls through to done', ()
     }
   });
 });
+
+describe('stepActionHints — a rollback entry (walked as a step)', () => {
+  it('has no rollback keys; q aborts the rollback', () => {
+    const { primary, more } = stepActionHints(ctx({ inRollback: true }));
+    assert.deepStrictEqual(keys(primary), ['↵', 'p', 'v', 's', 'q', '?']);
+    assert.ok(!keys(more).includes('g'));
+    assert.ok(!keys(more).includes('abort'));
+    assert.strictEqual(
+      primary.find((h) => h.key === 'q')?.label,
+      'abort rollback',
+    );
+  });
+
+  it('r and g say why they do nothing, and that the entry is not done', () => {
+    const r = unavailableKeyMessage('r', ctx({ inRollback: true }));
+    assert.match(r ?? '', /a rollback has no rollback of its own/);
+    assert.match(r ?? '', /The entry is not marked done/);
+    assert.ok(unavailableKeyMessage('g', ctx({ inRollback: true })));
+    // A forward step: r is an action, not unavailable.
+    assert.strictEqual(unavailableKeyMessage('r', ctx()), undefined);
+  });
+});
