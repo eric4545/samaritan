@@ -983,10 +983,62 @@ const RESTRICTED_UNLESS: Record<string, (ctx: CommandRuleContext) => boolean> =
 interface Restriction {
   command?: string;
   class?: string;
+  /** A regex tested against each environment's resolved command. */
+  matches?: string;
   in?: 'forward' | 'rollback';
   loop?: LoopSelector;
   unless?: string[];
   message?: string;
+}
+
+/** Each entry's `matches`, compiled once. */
+const compiledMatches = new WeakMap<object, RegExp>();
+
+function entryRegex(entry: Restriction & object): RegExp {
+  let re = compiledMatches.get(entry);
+  if (!re) {
+    re = new RegExp(entry.matches as string);
+    compiledMatches.set(entry, re);
+  }
+  return re;
+}
+
+/**
+ * What `matches` sees: the command's words, variables filled in, joined by
+ * one space: wrappers, `NAME=value` assignments, the program, its operands,
+ * then each option (`--name value`). Quoting and line breaks do not count.
+ */
+export function commandWords(cmd: NormalizedCommand): string {
+  return [
+    ...cmd.wrappers,
+    ...cmd.assignments.map((a) => `${a.name}=${a.value}`),
+    cmd.program,
+    ...cmd.operands,
+    ...cmd.options.flatMap((o) =>
+      o.value === undefined ? [o.name] : [o.name, o.value],
+    ),
+  ].join(' ');
+}
+
+/** The first command of `commands` the entry picks (`matches` aside). */
+function restrictedCommand(
+  entry: Restriction & object,
+  commands: NormalizedCommand[],
+  tools: ToolRegistry,
+  extra?: (cmd: NormalizedCommand) => boolean,
+): NormalizedCommand | undefined {
+  const pattern =
+    entry.command === undefined
+      ? undefined
+      : entryPattern(entry, entry.command, tools);
+  const isClass = entry.class ? RESTRICTED_CLASSES[entry.class] : undefined;
+  return commands.find(
+    (c) =>
+      loopMatches(entry.loop, c) &&
+      (!pattern || matchesPattern(pattern, c)) &&
+      (!isClass || isClass(tools, c)) &&
+      (!extra || extra(c)),
+  );
 }
 
 /** Each config entry's pattern, parsed once per tool registry. */
@@ -1018,6 +1070,7 @@ function restrictionReason(entry: Restriction): string {
   const what = [
     entry.command ? `\`${entry.command}\`` : '',
     entry.class ? `a ${entry.class} command` : '',
+    entry.matches ? `matching /${entry.matches}/` : '',
     entry.loop ? `${entry.loop} a loop` : '',
   ]
     .filter(Boolean)
@@ -1032,17 +1085,22 @@ const restricted: CommandRule = {
   defaultSeverity: 'error',
   inValidate: 'warning',
   description:
-    "A team's own rules, written as data in the rule's options (like ESLint's `no-restricted-syntax`): each entry picks commands by a `cmd/banned`-style pattern, by a class the tool profiles know (read, mutating, backup, deletes-data, secret-read), or both, and may name the step fields that make the command fine (`unless`). No entries, no findings.",
+    "A team's own rules, written as data in the rule's options (like ESLint's `no-restricted-syntax`): each entry picks commands by a `cmd/banned`-style pattern, by a class the tool profiles know (read, mutating, backup, deletes-data, secret-read), by a regex on the command as it runs in each environment (`matches`), or a mix, and may name the step fields that make the command fine (`unless`). No entries, no findings.",
   options: {
     schema: {
       type: 'array',
       items: {
         type: 'object',
         additionalProperties: false,
-        anyOf: [{ required: ['command'] }, { required: ['class'] }],
+        anyOf: [
+          { required: ['command'] },
+          { required: ['class'] },
+          { required: ['matches'] },
+        ],
         properties: {
           command: { type: 'string', minLength: 1 },
           class: { enum: Object.keys(RESTRICTED_CLASSES) },
+          matches: { type: 'string', minLength: 1 },
           in: { enum: ['forward', 'rollback'] },
           loop: LOOP_SELECTOR,
           unless: {
@@ -1055,41 +1113,47 @@ const restricted: CommandRule = {
       },
     },
     description:
-      'One entry per restriction: `command` (a pattern, as in `cmd/banned`) and/or `class` (`read`, `mutating`, `backup`, `deletes-data`, `secret-read`) pick the commands; `in` (`forward` or `rollback`) and `loop` (`inside` or `outside` a `while`/`until`/`for` loop) limit where; `unless` lists step fields that make it fine (`expect`, `confirm`, `capture`, `evidence` = required evidence, `rollback`: a step-level rollback, and rollback entries themselves); `message` is what the finding says.',
-    check: (options) =>
-      patternError(
+      'One entry per restriction: `command` (a pattern, as in `cmd/banned`), `class` (`read`, `mutating`, `backup`, `deletes-data`, `secret-read`) and `matches` (a regex) pick the commands, and all that are given must hold. `matches` is tested against the command as it runs in each environment, `${VAR}` filled from that environment, as its words joined by one space (program, operands, then each option and its value); the finding names the environments it matched in. `in` (`forward` or `rollback`) and `loop` (`inside` or `outside` a `while`/`until`/`for` loop) limit where; `unless` lists step fields that make it fine (`expect`, `confirm`, `capture`, `evidence` = required evidence, `rollback`: a step-level rollback, and rollback entries themselves); `message` is what the finding says.',
+    check: (options) => {
+      for (const e of options as Restriction[]) {
+        if (e.matches === undefined) continue;
+        try {
+          new RegExp(e.matches);
+        } catch {
+          return `\`matches: ${e.matches}\` is not a valid regex`;
+        }
+      }
+      return patternError(
         (options as Restriction[]).flatMap((e) =>
           e.command === undefined ? [] : [e.command],
         ),
-      ),
+      );
+    },
   },
   check(ctx) {
     const hits: RuleHit[] = [];
+    const say = (entry: Restriction, cmd: NormalizedCommand) =>
+      `\`${describeCommand(cmd, ctx.tools)}\`${entry.message ? `: ${entry.message}` : ` is restricted ${restrictionReason(entry)}`}`;
     for (const entry of ctx.options as Restriction[]) {
       if (entry.in === 'forward' && ctx.rollback) continue;
       if (entry.in === 'rollback' && !ctx.rollback) continue;
       if (entry.unless?.some((field) => RESTRICTED_UNLESS[field]?.(ctx))) {
         continue;
       }
-      const pattern =
-        entry.command === undefined
-          ? undefined
-          : entryPattern(entry, entry.command, ctx.tools);
-      const isClass = entry.class ? RESTRICTED_CLASSES[entry.class] : undefined;
-      const cmd = ctx.commands.find(
-        (c) =>
-          loopMatches(entry.loop, c) &&
-          (!pattern || matchesPattern(pattern, c)) &&
-          (!isClass || isClass(ctx.tools, c)),
-      );
-      if (!cmd) continue;
-      hits.push(
-        commandHit(
-          ctx,
-          cmd,
-          `\`${describeCommand(cmd, ctx.tools)}\`${entry.message ? `: ${entry.message}` : ` is restricted ${restrictionReason(entry)}`}`,
-        ),
-      );
+      if (entry.matches === undefined) {
+        const cmd = restrictedCommand(entry, ctx.commands, ctx.tools);
+        if (cmd) hits.push(commandHit(ctx, cmd, say(entry, cmd)));
+        continue;
+      }
+      // Per environment, on the command as it runs there.
+      const re = entryRegex(entry);
+      for (const r of ctx.resolved()) {
+        const cmd = restrictedCommand(entry, r.commands, ctx.tools, (c) =>
+          re.test(commandWords(c)),
+        );
+        if (!cmd) continue;
+        hits.push({ ...commandHit(ctx, cmd, say(entry, cmd)), env: r.env });
+      }
     }
     return hits;
   },
