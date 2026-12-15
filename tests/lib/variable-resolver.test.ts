@@ -1,11 +1,13 @@
 import assert from 'node:assert';
 import { describe, it } from 'node:test';
 import {
+  collectUnresolvedVars,
   hasUnresolvedVars,
   resolveVariableChains,
   resolveVars,
   resolveVarsSafe,
 } from '../../src/lib/variable-resolver';
+import type { Operation, RollbackPlan, Step } from '../../src/models/operation';
 
 describe('resolveVars', () => {
   it('replaces ${VAR} from context', () => {
@@ -177,5 +179,120 @@ describe('resolveVariableChains', () => {
     const vars = { CACHE_ID: '${CACHE_ID_WEB}', CACHE_ID_WEB: 'c-1' };
     assert.strictEqual(resolveVars('id=${CACHE_ID}', vars), 'id=c-1');
     assert.strictEqual(resolveVarsSafe('id=${CACHE_ID}', vars), 'id=c-1');
+  });
+});
+
+describe('collectUnresolvedVars', () => {
+  const step = (overrides: Partial<Step>): Step => ({
+    name: 'step',
+    type: 'manual',
+    ...overrides,
+  });
+
+  it('returns [] when every ${VAR} in steps/rollback is already resolved', () => {
+    const operation: Pick<Operation, 'steps' | 'rollback'> = {
+      steps: [step({ command: 'echo ${ENV}' })],
+      rollback: { steps: [step({ command: 'echo ${ENV}' })] } as RollbackPlan,
+    };
+    assert.deepStrictEqual(
+      collectUnresolvedVars(operation, { ENV: 'prod' }),
+      [],
+    );
+  });
+
+  it('finds a var referenced only in command/instruction/expect', () => {
+    const operation: Pick<Operation, 'steps' | 'rollback'> = {
+      steps: [
+        step({
+          command: 'echo ${CMD_VAR}',
+          instruction: 'Do ${INSTR_VAR}',
+          expect: { contains: '${EXPECT_VAR}' },
+        }),
+      ],
+    };
+    const missing = collectUnresolvedVars(operation, {});
+    assert.ok(missing.includes('CMD_VAR'));
+    assert.ok(missing.includes('INSTR_VAR'));
+    assert.ok(missing.includes('EXPECT_VAR'));
+  });
+
+  it('finds a var referenced only inside nested sub_steps and operation-level rollback (incl. nested rollback sub_steps)', () => {
+    const operation: Pick<Operation, 'steps' | 'rollback'> = {
+      steps: [
+        step({
+          sub_steps: [step({ command: 'echo ${SUB_STEP_VAR}' })],
+        }),
+      ],
+      rollback: {
+        steps: [
+          {
+            name: 'rollback',
+            command: 'echo ${ROLLBACK_VAR}',
+            sub_steps: [
+              { name: 'nested', command: 'echo ${NESTED_ROLLBACK_VAR}' },
+            ],
+          },
+        ],
+      },
+    };
+    const missing = collectUnresolvedVars(operation, {});
+    assert.ok(missing.includes('SUB_STEP_VAR'));
+    assert.ok(missing.includes('ROLLBACK_VAR'));
+    assert.ok(missing.includes('NESTED_ROLLBACK_VAR'));
+  });
+
+  it('dedups repeats and preserves order of first appearance', () => {
+    const operation: Pick<Operation, 'steps' | 'rollback'> = {
+      steps: [
+        step({ command: 'echo ${B} and ${A}' }),
+        step({ command: 'echo ${A} and ${C}' }),
+      ],
+    };
+    assert.deepStrictEqual(collectUnresolvedVars(operation, {}), [
+      'B',
+      'A',
+      'C',
+    ]);
+  });
+
+  it("a step's own variables (and its parent's, for a rollback entry) define a name", () => {
+    const operation: Pick<Operation, 'steps' | 'rollback'> = {
+      steps: [
+        step({
+          variables: { APP: 'web-server' },
+          command: 'kubectl rollout restart deploy/${APP}',
+          rollback: [{ command: 'kubectl rollout undo deploy/${APP}' }],
+          sub_steps: [
+            step({
+              variables: { NS: 'web' },
+              command: 'kubectl -n ${NS} get deploy/${APP} ${MISSING}',
+            }),
+          ],
+        }),
+      ],
+    };
+    assert.deepStrictEqual(collectUnresolvedVars(operation, {}), ['MISSING']);
+  });
+
+  it('recurse: false reads only the steps given (the run passes its flattened, env-narrowed list)', () => {
+    const operation: Pick<Operation, 'steps' | 'rollback'> = {
+      steps: [
+        step({
+          command: 'echo ${TOP}',
+          sub_steps: [step({ command: 'echo ${LEFT_OUT}' })],
+        }),
+      ],
+    };
+    assert.deepStrictEqual(
+      collectUnresolvedVars(operation, {}, { recurse: false }),
+      ['TOP'],
+    );
+  });
+
+  it('never asks for a shell ${VAR:?} guard or a ${{ }} condition', () => {
+    const operation: Pick<Operation, 'steps' | 'rollback'> = {
+      steps: [step({ command: 'echo "${X:?unset}"', if: '${{ success() }}' })],
+    };
+    assert.deepStrictEqual(collectUnresolvedVars(operation, {}), []);
   });
 });

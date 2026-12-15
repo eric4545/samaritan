@@ -296,6 +296,18 @@ directory or example ships with this repo today.
   NOT send it to tmux — the operator runs it, then presses `[v]` to verify
   `step.expect`.
 - Other modes: `manual`, `automatic` (tmux-backed send/verify), `hybrid`.
+- `--var KEY=VALUE` (repeatable) — supply a variable's value only at run time
+  (e.g. one runbook for any report date: `--var REPORT_DATE=...`).
+  Precedence (low→high): `common_variables` → `operation.variables[env]` →
+  `--var` → `step.variables`.
+- A `${VAR}` this environment's steps use that nothing defines (run vars,
+  the step's own `variables:` or, for a rollback entry, its step's) is asked
+  for once before the run starts, on a terminal, in a sidecar/manual run;
+  the answer is the run's value (steps, report, saved for resume). Before
+  the `if:` check, so `if:` may read it. Never asked with `--no-prompt`,
+  `--auto-approve`, `--dry-run`, `automatic` mode or without a TTY: those
+  warn and continue. Empty answer = stays unresolved. See
+  `examples/report-with-runtime-date.yaml`.
 - `--mock` — replay each step's `expect` against `evidence.results[<env>]` output;
   prints PASS/FAIL/SKIP, exits non-zero on failure. No tmux/execution. An
   unreadable evidence `file` skips the step (reason names the file).

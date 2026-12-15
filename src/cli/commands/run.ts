@@ -182,6 +182,7 @@ import {
   StepController,
 } from '../../lib/tui';
 import {
+  collectUnresolvedVars,
   listUnresolvedVars,
   resolveVars,
   resolveVarsSafe,
@@ -313,6 +314,8 @@ interface RunOptions {
   variables?: string[];
   /** `--var KEY=VALUE` (Commander names the option `var`). */
   var?: string[];
+  /** `--no-prompt`: never ask for variables nothing defines. */
+  prompt?: boolean;
   verbose?: boolean;
   continueOnError?: boolean;
   report?: string;
@@ -673,6 +676,16 @@ class OperationRunner {
 
     const executionMode: ExecutionMode =
       options.mode ?? (options.autoApprove ? 'automatic' : 'sidecar');
+
+    // Before the condition check: an answer can define a variable an `if:`
+    // reads.
+    await this.promptForMissingVariables(
+      operation,
+      targetEnv,
+      resolvedVars,
+      executionMode,
+      options,
+    );
 
     // A dry run reports condition errors with the other validate findings.
     if (!options.dryRun) {
@@ -1268,6 +1281,68 @@ class OperationRunner {
       console.log(line);
     }
     if (check.errors.length > 0) process.exitCode = 1;
+  }
+
+  /**
+   * Run-time-only variables (a report date, a ticket) that neither the
+   * operation nor `--var` defines: ask for each once, before the run starts,
+   * when a person is at the terminal. Only on a TTY and only for an
+   * interactive run, so an unattended run that forgot a `--var` keeps the
+   * warn-and-continue behaviour instead of waiting on a question nobody can
+   * answer; `--no-prompt` turns it off. Answers go into `vars`, so the
+   * session, `session_start`, the steps and the report all use them. An
+   * empty answer leaves the variable undefined.
+   */
+  private async promptForMissingVariables(
+    operation: Operation,
+    targetEnv: string,
+    vars: Record<string, any>,
+    mode: ExecutionMode,
+    options: RunOptions,
+  ): Promise<void> {
+    const interactive =
+      mode !== 'automatic' && !options.autoApprove && !options.dryRun;
+    if (!interactive || !process.stdin.isTTY || options.prompt === false)
+      return;
+    const { flatSteps } = this.prepareFlatOperation(operation, targetEnv, vars);
+    const missing = collectUnresolvedVars(
+      {
+        steps: flatSteps.filter((f) => !f.filteredByEnv).map((f) => f.step),
+        rollback: operation.rollback,
+      },
+      { ...getBuiltinVariables({ startTime: new Date() }), ...vars },
+      { recurse: false },
+    );
+    // The tmux session name too, when this run will spawn `sessions:`.
+    if (
+      Object.keys(operation.sessions ?? {}).length > 0 &&
+      !sidecarAttachTarget(mode, options.attach)
+    ) {
+      for (const name of listUnresolvedTmuxSessionVars(
+        operation.run?.tmux_session,
+        vars,
+      ))
+        if (!missing.includes(name)) missing.push(name);
+    }
+    if (missing.length === 0) return;
+    console.log(
+      '📝 This run uses variable(s) that nothing defines (variables:, --var). Enter a value, or leave it empty to keep it unresolved:',
+    );
+    const rl = createReadlineInterface({
+      input: process.stdin,
+      output: process.stdout,
+    });
+    try {
+      for (const name of missing) {
+        const answer = await new Promise<string>((resolve) =>
+          rl.question(`   ${name} = `, resolve),
+        );
+        if (answer.trim() !== '') vars[name] = answer.trim();
+      }
+    } finally {
+      rl.close();
+    }
+    console.log('');
   }
 
   /**
@@ -5489,6 +5564,10 @@ const runCommand = new Command('run')
     '--var <key=value>',
     'Override variable values',
     (value, previous: string[] = []) => [...previous, value],
+  )
+  .option(
+    '--no-prompt',
+    'Never ask for variables nothing defines: warn and leave them unresolved (a run only asks on a terminal)',
   )
   .option('-v, --verbose', 'Verbose output')
   .option('--continue-on-error', 'Continue execution even if steps fail')

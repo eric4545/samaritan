@@ -122,6 +122,59 @@ export function listUnresolvedVars(
   return unresolved;
 }
 
+/** Fields read separately (scope, children) or not at all (variants). */
+const NOT_STEP_TEXT: ReadonlySet<string> = new Set([
+  'variables',
+  'sub_steps',
+  'rollback',
+  'variants',
+]);
+
+/** A step, sub-step or rollback entry, as far as variables go. */
+interface VarScopedNode {
+  variables?: Record<string, any>;
+  sub_steps?: VarScopedNode[];
+  rollback?: VarScopedNode[];
+  variants?: unknown;
+  [field: string]: unknown;
+}
+
+/**
+ * Every `${VAR}` an operation's steps or rollback reference that nothing
+ * defines: not `vars` (the run's variables) and not the `variables:` of the
+ * step itself or of a step it sits under (a rollback entry sees its step's).
+ * Deduplicated, in order of first appearance. Every text field is read (the
+ * node is serialised without its `variables`, `sub_steps`, `rollback` and
+ * `variants`), so a new StepContent field is covered without a change here.
+ * `recurse: false` reads only the nodes given (the run passes its flattened
+ * steps, already narrowed to its environment, so sub-steps are in the list).
+ */
+export function collectUnresolvedVars(
+  operation: {
+    steps: VarScopedNode[] | readonly unknown[];
+    rollback?: { steps?: VarScopedNode[] | readonly unknown[] };
+  },
+  vars: Record<string, any>,
+  { recurse = true }: { recurse?: boolean } = {},
+): string[] {
+  const found: string[] = [];
+  const visit = (node: VarScopedNode, scope: Record<string, any>): void => {
+    if (!node || typeof node !== 'object') return;
+    const own = { ...scope, ...(node.variables ?? {}) };
+    const fields = Object.fromEntries(
+      Object.entries(node).filter(([key]) => !NOT_STEP_TEXT.has(key)),
+    );
+    for (const name of listUnresolvedVars(JSON.stringify(fields), own))
+      if (!found.includes(name)) found.push(name);
+    for (const rb of node.rollback ?? []) visit(rb, own);
+    if (recurse) for (const sub of node.sub_steps ?? []) visit(sub, own);
+  };
+  for (const step of operation.steps as VarScopedNode[]) visit(step, vars);
+  for (const rb of (operation.rollback?.steps ?? []) as VarScopedNode[])
+    visit(rb, vars);
+  return found;
+}
+
 /**
  * Returns true if `text` still contains any unresolved ${VAR} placeholders.
  */

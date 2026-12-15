@@ -587,6 +587,89 @@ describe('sidecar e2e (real tmux)', () => {
   );
 
   it(
+    'a variable nothing defines is asked before the run; the answer is in the steps, the report and after resume',
+    { skip, timeout: 120_000 },
+    async () => {
+      const ws = workspace('e2e-runtime-var.yaml');
+      const d = TmuxDriver.create();
+      try {
+        d.type(launch(ws.dir, `run ${ws.op} --env staging`));
+        // Asked once; APP is the step's own variable, so it is not asked.
+        const asked = await d.waitFor('REPORT_DATE = ', { timeoutMs: 40_000 });
+        assert.ok(!asked.includes('APP = '), asked);
+        d.type('2026-01-01');
+        await d.waitFor('Report for 2026-01-01', { timeoutMs: 15_000 });
+        await d.waitFor('echo "report web-server 2026-01-01"');
+
+        d.type('abort');
+        const aborted = await d.waitFor(RESUME_HINT, { timeoutMs: 15_000 });
+        const sessionId = aborted.match(RESUME_HINT)?.[1] as string;
+        assert.ok(sessionId, aborted.slice(-400));
+
+        // resume keeps the answer: nothing is asked again.
+        d.type(launch(ws.dir, `resume ${sessionId}`));
+        await d.waitFor('Resuming session', { timeoutMs: 20_000 });
+        const resumed = await d.waitFor('echo "report web-server 2026-01-01"', {
+          timeoutMs: 15_000,
+        });
+        assert.ok(
+          !resumed
+            .slice(resumed.lastIndexOf('Resuming session'))
+            .includes('REPORT_DATE = '),
+          'asked once only',
+        );
+        d.enter();
+        await d.waitFor('Archive 2026-01-01', { timeoutMs: 15_000 });
+        await sleep(ENTER_DEBOUNCE_MS + 100);
+        d.enter();
+        await d.waitFor('Operation completed successfully', {
+          timeoutMs: 20_000,
+        });
+
+        const report = readReport(ws.dir);
+        assert.match(report, /## Step 1: Report for 2026-01-01/);
+        assert.match(report, /## Step 2: Archive 2026-01-01/);
+        assert.doesNotMatch(report, /\$\{REPORT_DATE\}/);
+        const first = JSON.parse(
+          readFileSync(
+            findFile(ws.dir, 'events.jsonl') as string,
+            'utf8',
+          ).split('\n')[0],
+        );
+        assert.strictEqual(first.type, 'session_start');
+      } finally {
+        d.kill();
+        ws.cleanup();
+      }
+    },
+  );
+
+  it(
+    'a run.tmux_session variable nothing defines is asked too, and names the spawned session',
+    { skip, timeout: 120_000 },
+    async () => {
+      const ws = workspace('e2e-runtime-tmux-name.yaml');
+      const ticket = `OPS-${process.pid}-${Date.now()}`;
+      const d = TmuxDriver.create();
+      try {
+        d.type(launch(ws.dir, `run ${ws.op} --env staging`));
+        await d.waitFor('TICKET = ', { timeoutMs: 40_000 });
+        d.type(ticket);
+        await d.waitFor('Bootstrapping tmux sessions', { timeoutMs: 20_000 });
+        await d.waitFor(`-t ${ticket}-staging`, { timeoutMs: 20_000 });
+        await d.waitFor('echo "E2E_RUNTIME_TMUX_OK"', { timeoutMs: 20_000 });
+        assert.ok(TmuxDriver.listSessions().includes(`${ticket}-staging`));
+        d.type('abort');
+        await d.waitFor(RESUME_HINT, { timeoutMs: 15_000 });
+      } finally {
+        d.kill();
+        tmux(['kill-session', '-t', `=${ticket}-staging`]);
+        ws.cleanup();
+      }
+    },
+  );
+
+  it(
     'abort → resume: a paused session resumes at the same step under real tmux',
     { skip, timeout: 120_000 },
     async () => {

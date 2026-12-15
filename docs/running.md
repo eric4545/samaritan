@@ -385,6 +385,31 @@ reads an undefined variable stops the run before its first step. The
 and skips `ask_if:` steps (no one to ask). See
 `examples/conditional-recovery.yaml`.
 
+## Variables only known at run time
+
+A runbook can leave a value for the run to supply, such as a report date or a
+ticket: reference `${REPORT_DATE}` and define it nowhere. Pass it with
+`--var REPORT_DATE=2026-01-01`, or run on a terminal and answer the question
+the run asks before its first step:
+
+```text
+📝 This run uses variable(s) that nothing defines (variables:, --var). Enter a value, or leave it empty to keep it unresolved:
+   REPORT_DATE = 2026-01-01
+```
+
+| When | What happens |
+|---|---|
+| Sidecar or manual run on a terminal | Asked once per name, in the order the steps use them. The answer is the run's value: every step (heading, command, `expect`) and so `report.md` use it, and it is saved on the session, so `resume` keeps it. |
+| An empty answer | The name stays undefined: the step shows `${REPORT_DATE}` and the run warns, as before. |
+| `--no-prompt`, `--auto-approve`, `--dry-run`, `automatic` mode, or no terminal (CI, piped input) | Never asked. The run warns and leaves the placeholder, so an unattended run cannot wait on a question. |
+
+Only names this environment's steps use are asked: a step's own
+`variables:` (and, for a rollback entry, its step's) count as defined, and a
+step `when:` leaves out is not read. A `${VAR}` in `run.tmux_session` is
+asked too when the run spawns `sessions:`. The answers come before the `if:` check,
+so an `if:` may read an answered variable. Example:
+`examples/report-with-runtime-date.yaml`.
+
 ## Dry run (`--dry-run`): see every command before the real run
 
 `samaritan run <op> --env <env> --dry-run` runs nothing and sends nothing to a

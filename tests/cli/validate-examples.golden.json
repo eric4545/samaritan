@@ -139,6 +139,10 @@
     "valid": true,
     "errors": 0
   },
+  "examples/report-with-runtime-date.yaml": {
+    "valid": true,
+    "errors": 0
+  },
   "examples/reusable-steps-guide.yaml": {
     "valid": true,
     "errors": 0

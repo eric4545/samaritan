@@ -1,0 +1,15 @@
+name: e2e-runtime-var
+version: 1.0.0
+description: A variable only the run supplies (asked on a terminal).
+environments:
+  - name: staging
+    description: staging
+steps:
+  - name: Report for ${REPORT_DATE}
+    type: manual
+    variables:
+      APP: web-server
+    command: echo "report ${APP} ${REPORT_DATE}"
+  - name: Archive ${REPORT_DATE}
+    type: manual
+    command: echo "archive ${REPORT_DATE}"

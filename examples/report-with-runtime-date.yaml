@@ -1,0 +1,29 @@
+# samaritan-lint-disable vars/undefined -- REPORT_DATE comes from --var or the run-time prompt
+name: Daily Report Generation
+version: 1.0.0
+description: >
+  One runbook for any report date: REPORT_DATE has no value anywhere in this
+  file, so it comes from --var or, on a terminal, from the question the run
+  asks before it starts. See "Variables only known at run time" in
+  docs/running.md.
+
+environments:
+  - name: production
+    description: Production reporting environment.
+    variables:
+      REPORT_HOST: reports.example.com
+
+steps:
+  - name: Generate report for ${REPORT_DATE}
+    type: manual
+    description: Generate the daily report for the given date.
+    command: curl -fsS "https://${REPORT_HOST}/generate?date=${REPORT_DATE}"
+    expect:
+      contains: "Report generated for ${REPORT_DATE}"
+
+  - name: Archive report for ${REPORT_DATE}
+    type: manual
+    description: Archive the generated report.
+    command: curl -fsS -X POST "https://${REPORT_HOST}/archive?date=${REPORT_DATE}"
+    expect:
+      contains: archived
