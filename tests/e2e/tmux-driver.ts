@@ -73,6 +73,24 @@ export class TmuxDriver {
     tmux(['send-keys', '-t', pane ?? this.main, '-l', ch]);
   }
 
+  /**
+   * Abort from an action bar. `q` only asks (`Abort this run? [y/N]`), so
+   * press it, wait for THIS question (an earlier one may still be on
+   * screen, and a `y` reaching the bar is `[y]` run it), then answer `y`.
+   */
+  async quit(pane?: string, timeoutMs = 15_000): Promise<void> {
+    const asked = (s: string): number =>
+      (s.match(/Abort this (run|rollback)\? \[y\/N\]/g) ?? []).length;
+    const before = asked(this.capture(pane));
+    this.key('q', pane);
+    await this.waitFor((s) => asked(s) > before, {
+      pane,
+      timeoutMs,
+      intervalMs: 100,
+    });
+    this.key('y', pane);
+  }
+
   /** Press Enter (the sidecar "done / complete step" action). */
   enter(pane?: string): void {
     tmux(['send-keys', '-t', pane ?? this.main, 'Enter']);
@@ -99,16 +117,21 @@ export class TmuxDriver {
   }
 
   /**
-   * Poll a pane until `needle` (string or RegExp) appears, or reject on
-   * timeout. Resolves with the capture that first matched.
+   * Poll a pane until `needle` (string, RegExp, or a predicate over the
+   * capture) matches, or reject on timeout. Resolves with the capture that
+   * first matched.
    */
   async waitFor(
-    needle: string | RegExp,
+    needle: string | RegExp | ((capture: string) => boolean),
     opts: { pane?: string; timeoutMs?: number; intervalMs?: number } = {},
   ): Promise<string> {
     const { pane = this.main, timeoutMs = 20_000, intervalMs = 300 } = opts;
     const match = (s: string): boolean =>
-      typeof needle === 'string' ? s.includes(needle) : needle.test(s);
+      typeof needle === 'string'
+        ? s.includes(needle)
+        : typeof needle === 'function'
+          ? needle(s)
+          : needle.test(s);
     const deadline = Date.now() + timeoutMs;
     let last = '';
     while (Date.now() < deadline) {

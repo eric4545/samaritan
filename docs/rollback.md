@@ -31,8 +31,11 @@ A step-level rollback step is structurally **just like a normal step**: it may a
               contains: rolled back
 ```
 
-After `[r]`, the step stays not done (the report marks it `↩ rolled back`)
-and the run moves on to the next step. A step with no `rollback:` of its own
+`[r]` first lists the step's rollback entries and asks `Run this step's
+rollback? [y/N]`; any key other than `y` keeps you on the step, nothing run.
+After the rollback, the step stays not done (the report marks it `↩ rolled back`)
+and the run moves on to the next step. When nothing runs (declined, or no
+rollback anywhere) the run stays on the step. A step with no `rollback:` of its own
 is offered the nearest earlier completed step's rollback (its `needs:`
 first, else document order); with none anywhere, `[r]` says so.
 
@@ -176,8 +179,9 @@ whatever the same YAML does on a step, it does on a rollback entry.
 - **`script:`** entries are shown with the script's content and
   `bash <path>` to paste or copy, like a script step.
 - **Keys.** The step bar's keys (`↵ p y ! v e n x c t b j s ?`), minus
-  rollback: an entry has no `[r]`/`[g]`. `q` (or `a`) aborts the rest of the
-  rollback and returns to the run.
+  rollback: an entry has no `[r]`/`[g]`. `q` (or `a`) asks `Abort this
+  rollback? [y/N]`; `y` aborts the rest of the rollback and returns to the
+  run, any other key keeps walking it. The typed word `abort` acts at once.
 - **Nothing is sent without a key.** samaritan never sends a rollback
   command by itself: in a non-sidecar run with spawned `sessions:`, a
   `type: automatic` entry waits for `↵ send`, like an automatic step.
