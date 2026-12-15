@@ -4,6 +4,7 @@ import {
   assertOutput,
   assertOutputDetailed,
   cleanTerminalOutput,
+  commandEchoedIn,
   renderExpectDescription,
   renderExpectParts,
   sliceFromLastCommandEcho,
@@ -790,6 +791,23 @@ describe('stripControlChars', () => {
       stripControlChars('a\u0000b\n\tc\r\u007f\u009bd'),
       'ab\n\tc\rd',
     );
+  });
+});
+
+// The stray-Enter guard: only this step's command echoed in the pane counts as
+// "it ran". An earlier command still printing is not proof.
+describe('commandEchoedIn', () => {
+  it('true when the command was typed or pasted (colors, spacing, CRLF)', () => {
+    const raw =
+      '\x1b[32m$\x1b[0m kubectl  rollout restart web-server\r\nrestarted\r\n';
+    assert.ok(commandEchoedIn(raw, 'kubectl rollout restart web-server'));
+    assert.ok(commandEchoedIn('$ echo a \\\r\n> b\r\n', 'echo a \\\n  b'));
+  });
+
+  it('false for other output, an empty pane or an empty command', () => {
+    assert.ok(!commandEchoedIn('tick 4\r\ntick 5\r\n', 'echo SCALED'));
+    assert.ok(!commandEchoedIn('', 'echo SCALED'));
+    assert.ok(!commandEchoedIn('echo SCALED', '  \n'));
   });
 });
 

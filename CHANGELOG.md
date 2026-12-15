@@ -562,6 +562,21 @@ All notable changes to this project are documented here. This project follows
 
 ### Fixed
 
+- **A stray `↵` no longer completes a step whose command was never sent.**
+  The sidecar's "nothing pasted or run" question counted any pane output as
+  proof the step ran, so while an earlier step's command was still printing,
+  one Enter completed the next step, or recorded a rollback entry as
+  executed, with nothing sent. Only this step's command echoed in the pane
+  (or a `[p]`, or a passed `[v]`) counts now.
+- **One extra Enter after a typed answer is debounced.** Finishing notes, a
+  `confirm:` result, an override reason or an evidence description reset the
+  400 ms double-Enter debounce, so an Enter pressed while finishing it landed
+  on the next step's bar and completed it.
+- **The un-run paste guard no longer locks `[p]` after the paste ran.** It
+  matched the pane's cursor line by its end, so once a command whose last
+  line was short (`done`, `top`) ran, an output row ending with that line
+  read as the paste still sitting un-run, and every later `[p]` was refused.
+  It now compares the pane with its state right after the paste landed.
 - **Manual step numbers match the run in every format.** The multi-environment
   Markdown table numbered steps by counting the rows it printed, so a step
   scoped to an undeclared environment shifted every later number (the run's

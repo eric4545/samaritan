@@ -1,9 +1,11 @@
 import assert from 'node:assert';
 import { describe, it } from 'node:test';
 import type { CaptureBackend } from '../../src/lib/capture-backend';
+import type { PaneState } from '../../src/lib/pane-enter-guard';
 import {
   pastePreview,
   pasteStillOnInputLine,
+  pasteUnchangedSinceLanding,
   unrunPaste,
 } from '../../src/lib/paste-guard';
 
@@ -64,6 +66,92 @@ describe('unrunPaste', () => {
     assert.strictEqual(unrunPaste(paste('$ ')), undefined);
     assert.strictEqual(unrunPaste(undefined), undefined);
     assert.strictEqual(unrunPaste(paste('$ echo PG_ONE', false)), undefined);
+  });
+});
+
+// A paste whose last line is short and common (`done` of a loop, `top`) used
+// to latch "un-run" once it ran: any output row that ENDED with that line
+// (a `\r` progress line, a process row) matched, and every later [p] was
+// refused. The guard now compares the pane with its state right after the
+// paste landed.
+const LOOP =
+  "for i in 1 2 3; do\n  printf '\\rsync %s/3 done' $i; sleep 1\ndone";
+const pane = (over: Partial<PaneState> = {}): PaneState => ({
+  paneId: '%1',
+  dead: false,
+  inMode: false,
+  synchronized: false,
+  inputOff: false,
+  currentCommand: 'bash',
+  cursorX: 6,
+  cursorY: 12,
+  historySize: 100,
+  cursorLine: '> done',
+  ...over,
+});
+
+describe('pasteUnchangedSinceLanding', () => {
+  it('true while the pane is exactly as the paste left it', () => {
+    assert.ok(pasteUnchangedSinceLanding(pane(), pane(), LOOP));
+    // Moving the cursor along the line does not run it.
+    assert.ok(pasteUnchangedSinceLanding(pane(), pane({ cursorX: 2 }), LOOP));
+  });
+
+  it('false once it ran, even when an output row ends with the last line', () => {
+    const ran = pane({ cursorY: 13, cursorLine: 'sync 2/3 done' });
+    assert.ok(pasteStillOnInputLine(ran.cursorLine, LOOP), 'old check locks');
+    assert.ok(!pasteUnchangedSinceLanding(pane(), ran, LOOP));
+    // Scrollback full: the row number stays, the text does not.
+    const scrolled = pane({ cursorLine: 'sync 2/3 done' });
+    assert.ok(!pasteUnchangedSinceLanding(pane(), scrolled, LOOP));
+  });
+
+  it('false once cleared, in another pane or program, or when unknown', () => {
+    assert.ok(
+      !pasteUnchangedSinceLanding(pane(), pane({ cursorLine: '> ' }), LOOP),
+    );
+    assert.ok(
+      !pasteUnchangedSinceLanding(pane(), pane({ paneId: '%2' }), LOOP),
+    );
+    assert.ok(
+      !pasteUnchangedSinceLanding(
+        pane(),
+        pane({ currentCommand: 'top' }),
+        LOOP,
+      ),
+    );
+    assert.ok(!pasteUnchangedSinceLanding(pane(), pane({ dead: true }), LOOP));
+    assert.ok(!pasteUnchangedSinceLanding(undefined, pane(), LOOP));
+    assert.ok(!pasteUnchangedSinceLanding(pane(), undefined, LOOP));
+  });
+
+  it('false when the paste never showed on the input line', () => {
+    const elsewhere = pane({ cursorLine: 'PID USER COMMAND' });
+    assert.ok(!pasteUnchangedSinceLanding(elsewhere, elsewhere, LOOP));
+  });
+});
+
+describe('unrunPaste with a landing snapshot', () => {
+  const backend = (now: PaneState | undefined) =>
+    ({
+      hasTarget: () => true,
+      paneState: () => now,
+      promptLine: () => now?.cursorLine,
+    }) as unknown as CaptureBackend;
+  const paste = (now: PaneState | undefined) => ({
+    backend: backend(now),
+    sessionName: 'default',
+    command: LOOP,
+    where: 'step:0',
+    name: 'Sync web-server',
+    landed: pane(),
+  });
+
+  it('decides by the snapshot, not by the cursor line ending', () => {
+    const still = paste(pane());
+    assert.strictEqual(unrunPaste(still), still);
+    const ran = paste(pane({ cursorY: 13, cursorLine: 'sync 3/3 done' }));
+    assert.strictEqual(unrunPaste(ran), undefined);
   });
 });
 

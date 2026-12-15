@@ -1,0 +1,23 @@
+name: E2E Busy Nothing Run
+version: 1.0.0
+description: >-
+  Fixture for the stray-Enter guard on a busy pane. Step 1 starts a command
+  that keeps printing; step 2's rollback entry is then reached with nothing
+  pasted or run. A stray ↵ there must ask: output from step 1's command is
+  not proof that the rollback ran.
+
+environments:
+  - name: staging
+    description: Staging environment
+    variables: {}
+
+steps:
+  - name: Watch web-server
+    type: automatic
+    command: for i in $(seq 1 40); do echo BUSY_TICK $i; sleep 1; done
+
+  - name: Scale web-server
+    type: automatic
+    command: echo BUSY_SCALED
+    rollback:
+      - command: echo BUSY_ROLLED_BACK
