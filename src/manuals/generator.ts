@@ -8,6 +8,7 @@ import {
   rollbackLinkFor,
 } from '../lib/anchor';
 import { renderExpectParts } from '../lib/assertions';
+import { conditionManualTexts } from '../lib/condition';
 import { confirmLine } from '../lib/confirm';
 import { evidenceLinkUrl } from '../lib/evidence-input';
 import {
@@ -555,6 +556,18 @@ function renderRollbackCellMarkdown(
     }
   }
 
+  const rbConditions = conditionManualTexts(rb, (t) =>
+    resolveVariables && substituteVars
+      ? substituteVariables(t, env.variables || {}, stepVariables)
+      : t,
+  );
+  for (const [icon, line] of [
+    ['🔀', rbConditions.condition],
+    ['❓', rbConditions.ask],
+  ]) {
+    if (line)
+      cellContent += `${cellContent ? '<br>' : ''}${icon} <em>${line}</em>`;
+  }
   const rbConfirm = confirmLine(rb.confirm, (t) =>
     resolveVariables && substituteVars
       ? substituteVariables(t, env.variables || {}, stepVariables)
@@ -759,6 +772,8 @@ function generateStepRow(
   if (step.if) {
     stepCell += `<br>🔀 <em>Condition: ${step.if}</em>`;
   }
+  const { ask: stepAsk } = conditionManualTexts(step);
+  if (stepAsk) stepCell += `<br>❓ <em>${stepAsk}</em>`;
 
   // Add evidence requirements if present (metadata only, no env-specific results here)
   stepCell += formatEvidenceInfo(step.evidence);
@@ -1083,6 +1098,8 @@ function generateSubStepRow(
   if (step.if) {
     stepCell += `<br>🔀 <em>Condition: ${step.if}</em>`;
   }
+  const { ask: subStepAsk } = conditionManualTexts(step);
+  if (subStepAsk) stepCell += `<br>❓ <em>${subStepAsk}</em>`;
 
   // Add evidence requirements if present (metadata only)
   stepCell += formatEvidenceInfo(step.evidence);
@@ -1949,6 +1966,14 @@ export function generateSingleEnvManual(
       lines.push(`> Condition: ${effectiveStep.if}`);
       lines.push('');
     }
+    const { ask: singleEnvAsk } = conditionManualTexts(
+      effectiveStep,
+      resolveText,
+    );
+    if (singleEnvAsk) {
+      lines.push(`> ❓ ${singleEnvAsk}`);
+      lines.push('');
+    }
 
     if (effectiveStep.instruction) {
       lines.push('**Instructions**');
@@ -2157,6 +2182,17 @@ export function generateSingleEnvManual(
       }
     }
 
+    const rbConditions = conditionManualTexts(rb, (t) =>
+      resolve ? substituteVariables(t, envVars, stepVariables) : t,
+    );
+    if (rbConditions.condition) {
+      lines.push(`> ${rbConditions.condition}`);
+      lines.push('');
+    }
+    if (rbConditions.ask) {
+      lines.push(`> ❓ ${rbConditions.ask}`);
+      lines.push('');
+    }
     const rbConfirm = confirmLine(rb.confirm, (t) =>
       resolve ? substituteVariables(t, envVars, stepVariables) : t,
     );
