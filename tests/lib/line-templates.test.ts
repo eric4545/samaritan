@@ -213,6 +213,14 @@ describe('lines_match: manual text', () => {
     );
   });
 
+  it('in a table cell, a backslash before | cannot end the cell', () => {
+    // GFM: `\\` is an escape pair, so `a\\|b` would split the cell at `|`.
+    assert.deepStrictEqual(
+      renderExpectParts({ lines_match: ['a\\|b'] }, 'markdown-table'),
+      ['a line matches: `a\\\\\\|b`'],
+    );
+  });
+
   it('never runs the template through the matches humanizer', () => {
     const [part] = renderExpectParts({ lines_match: [RESTORE] });
     assert.ok(part.includes('<timestamp>'));

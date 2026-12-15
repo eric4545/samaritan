@@ -660,12 +660,28 @@ export type ExpectTextFormat =
   | 'markdown-table'
   | 'confluence';
 
+/**
+ * A GFM table cell splits on a `|` that is not backslash-escaped, and `\\`
+ * is itself an escape pair. So every `|` becomes `\\|`, and a `\\` that
+ * stands right before a `|` is doubled first: `a\\|b` must not end the cell.
+ */
+function escapeTableCellPipes(text: string): string {
+  let out = '';
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '|') out += '\\|';
+    else if (ch === '\\' && text[i + 1] === '|') out += '\\\\';
+    else out += ch;
+  }
+  return out;
+}
+
 function quoteTemplate(template: string, format: ExpectTextFormat): string {
   if (format === 'markdown' || format === 'markdown-table') {
     // A code span (a longer fence when the template holds backticks); in a
     // table cell `|` is escaped so the cell does not end there.
     const text =
-      format === 'markdown-table' ? template.replace(/\|/g, '\\|') : template;
+      format === 'markdown-table' ? escapeTableCellPipes(template) : template;
     const runs = text.match(/`+/g) ?? [];
     const fence = '`'.repeat(Math.max(0, ...runs.map((r) => r.length)) + 1);
     const pad = text.startsWith('`') || text.endsWith('`') ? ' ' : '';

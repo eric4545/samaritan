@@ -242,13 +242,32 @@ export function parseLineTemplate(template: string): TemplateSegment[] {
   return segments;
 }
 
+/**
+ * A literal segment as template text. In the template syntax `\\` is literal
+ * except before `<`, `\\` or at the end, where it starts an escape: those
+ * backslashes are doubled, and every `<` becomes `\\<`.
+ */
+function escapeLiteralText(text: string): string {
+  let out = '';
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+    const next = text[i + 1];
+    if (ch === '<') out += '\\<';
+    else if (
+      ch === '\\' &&
+      (next === undefined || next === '<' || next === '\\')
+    )
+      out += '\\\\';
+    else out += ch;
+  }
+  return out;
+}
+
 /** Write segments back as a template (literal `<` and `\` before `<` escaped). */
 export function formatLineTemplate(segments: TemplateSegment[]): string {
   return segments
     .map((s) =>
-      s.kind === 'placeholder'
-        ? `<${s.name}>`
-        : s.text.replace(/\\(?=<|\\)|\\$/g, '\\\\').replace(/</g, '\\<'),
+      s.kind === 'placeholder' ? `<${s.name}>` : escapeLiteralText(s.text),
     )
     .join('');
 }
