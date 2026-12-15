@@ -8,17 +8,30 @@ import {
 } from './assertions';
 import { getBuiltinVariables } from './builtin-variables';
 import {
+  conditionSkipReason,
+  evaluateCondition,
+  parseCondition,
+} from './condition';
+import {
+  mergeStepVariables,
   shouldRenderStepForEnvironment,
   substituteExpectVars,
 } from './step-resolution';
+
+/** The skip reason of a step whose `ask_if:` no one can answer in a mock run. */
+export const HUMAN_CONDITION_NOT_ATTESTED = 'human-condition:not-attested';
 
 /**
  * Outcome of replaying one step's `expect` against its pre-captured evidence.
  */
 export interface MockStepResult {
   stepName: string;
-  status: 'pass' | 'fail' | 'skipped';
-  /** Why the step was skipped (only set when status === 'skipped'). */
+  /**
+   * `condition_false`: its `if:` does not hold against the mock state, so the
+   * step does not run (like a step `when:` leaves out); not a skip.
+   */
+  status: 'pass' | 'fail' | 'skipped' | 'condition_false';
+  /** Why the step was skipped or not run. */
   reason?: string;
   /** The env-resolved expect that was evaluated. */
   expect?: ExpectConfig | ExpectConfig[] | string;
@@ -33,6 +46,8 @@ export interface MockRunResult {
   skipped: number;
   /** Steps whose expect was actually checked (passed + failed). */
   evaluated: number;
+  /** Steps with an expect whose `if:` does not hold (not run, not skipped). */
+  conditionFalse: number;
 }
 
 /**
@@ -108,10 +123,81 @@ export function runMockExpect(
 
   const results: MockStepResult[] = [];
 
+  // The mock state conditions read, in run order: an expect that passed is
+  // `completed`, one that failed `failed`, one with no replayable evidence
+  // `skipped`; a step without an expect is assumed `completed`.
+  let previous: string | undefined;
+  const statusById = new Map<string, string>();
+  const record = (step: Step, status: string): void => {
+    previous = status;
+    if (step.id) statusById.set(step.id, status);
+  };
+  const STATUS_OF: Record<MockStepResult['status'], string> = {
+    pass: 'completed',
+    fail: 'failed',
+    skipped: 'skipped',
+    condition_false: 'skipped',
+  };
+  /** Mark a skipped section's sub-steps skipped, in order. */
+  const skipAll = (steps: Step[] | undefined, reason: string): void => {
+    for (const step of steps ?? []) {
+      if (!shouldRenderStepForEnvironment(step, environmentName)) continue;
+      if (step.expect !== undefined) {
+        results.push({
+          stepName: step.name,
+          status: 'condition_false',
+          reason,
+          expect: step.expect,
+        });
+      }
+      record(step, 'skipped');
+      skipAll(step.sub_steps, reason);
+    }
+  };
+
   const visit = (steps?: Step[]): void => {
     if (!steps) return;
     for (const step of steps) {
       if (!shouldRenderStepForEnvironment(step, environmentName)) continue;
+      // `if:` against the mock state. The caller has checked every
+      // expression (parse, step ids, variables) before the replay starts.
+      if (step.if !== undefined) {
+        const vars = mergeStepVariables(envVars, step.variables);
+        const result = evaluateCondition(parseCondition(step.if), {
+          previous,
+          stepStatus: (id) => statusById.get(id) ?? 'pending',
+          variable: (name) => vars[name],
+        });
+        if (!result.value) {
+          const reason = conditionSkipReason(step.if, result);
+          if (step.expect !== undefined) {
+            results.push({
+              stepName: step.name,
+              status: 'condition_false',
+              reason,
+              expect: step.expect,
+            });
+          }
+          record(step, 'skipped');
+          skipAll(step.sub_steps, `section "${step.name}" not run`);
+          continue;
+        }
+      }
+      // `ask_if:` needs a person: never attested here, so the step's checks
+      // were not exercised — a skip, which --fail-on-skipped counts.
+      if (step.ask_if) {
+        if (step.expect !== undefined) {
+          results.push({
+            stepName: step.name,
+            status: 'skipped',
+            reason: `${HUMAN_CONDITION_NOT_ATTESTED} (ask_if: ${step.ask_if})`,
+            expect: step.expect,
+          });
+        }
+        record(step, 'skipped');
+        skipAll(step.sub_steps, HUMAN_CONDITION_NOT_ATTESTED);
+        continue;
+      }
       if (step.expect !== undefined) {
         const { output: sample, unreadable } = readSample(
           step,
@@ -150,6 +236,13 @@ export function runMockExpect(
           });
         }
       }
+      const last = results.at(-1);
+      record(
+        step,
+        step.expect !== undefined && last
+          ? STATUS_OF[last.status]
+          : 'completed',
+      );
       visit(step.sub_steps);
     }
   };
@@ -161,6 +254,9 @@ export function runMockExpect(
     passed: results.filter((r) => r.status === 'pass').length,
     failed: results.filter((r) => r.status === 'fail').length,
     skipped: results.filter((r) => r.status === 'skipped').length,
-    evaluated: results.filter((r) => r.status !== 'skipped').length,
+    evaluated: results.filter((r) => r.status === 'pass' || r.status === 'fail')
+      .length,
+    conditionFalse: results.filter((r) => r.status === 'condition_false')
+      .length,
   };
 }

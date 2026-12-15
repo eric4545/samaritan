@@ -70,6 +70,7 @@ export const FIXTURES = {
 
   // Conditional steps
   conditional: 'tests/fixtures/operations/features/conditional.yaml',
+  stepConditions: 'tests/fixtures/operations/features/step-conditions.yaml',
 
   // Variable resolution
   variableInCodeBlock:

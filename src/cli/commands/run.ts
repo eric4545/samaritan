@@ -40,6 +40,16 @@ import {
   readClipboardImage,
 } from '../../lib/clipboard-image';
 import {
+  type ConditionContext,
+  conditionSkipReason,
+  evaluateCondition,
+  parseCondition,
+} from '../../lib/condition';
+import {
+  checkConditionSites,
+  conditionSitesForRun,
+} from '../../lib/condition-check';
+import {
   confirmResultPrompt,
   normalizeConfirm,
   type ResolvedConfirm,
@@ -298,6 +308,8 @@ interface RunOptions {
   mode?: ExecutionMode;
   attach?: string;
   variables?: string[];
+  /** `--var KEY=VALUE` (Commander names the option `var`). */
+  var?: string[];
   verbose?: boolean;
   continueOnError?: boolean;
   report?: string;
@@ -539,6 +551,17 @@ class OperationRunner {
       );
     }
 
+    // Same fail-closed check as a real run, before anything is replayed.
+    this.assertConditions(
+      operation,
+      targetEnv,
+      {
+        ...(operation.common_variables ?? {}),
+        ...(operation.variables?.[targetEnv] ?? {}),
+      },
+      absFile,
+    );
+
     console.log(`🧪 Mock run (expect replay): ${absFile}`);
     console.log(`🎯 Target environment: ${targetEnv}\n`);
 
@@ -581,6 +604,12 @@ class OperationRunner {
         console.log(`⏭️  ${step.stepName} — skipped (${step.reason})`);
         continue;
       }
+      if (step.status === 'condition_false') {
+        console.log(
+          `➖ ${step.stepName} — not run, condition false (${step.reason})`,
+        );
+        continue;
+      }
       const icon = step.status === 'pass' ? '✅' : '❌';
       console.log(`${icon} ${step.stepName}`);
       if (step.detailed) {
@@ -590,7 +619,7 @@ class OperationRunner {
     }
 
     console.log(
-      `Mock run summary: ${result.passed} passed, ${result.failed} failed, ${result.skipped} skipped`,
+      `Mock run summary: ${result.passed} passed, ${result.failed} failed, ${result.skipped} skipped${result.conditionFalse ? `, ${result.conditionFalse} not run (condition false)` : ''}`,
     );
   }
 
@@ -625,7 +654,12 @@ class OperationRunner {
       );
     }
 
-    const additionalVars = this.parseVariables(options.variables || []);
+    // `--var` arrives as `options.var`; reading only `variables` dropped
+    // every `--var` a run was given.
+    const additionalVars = this.parseVariables([
+      ...(options.variables ?? []),
+      ...(options.var ?? []),
+    ]);
 
     // Merge common + env-specific + CLI overrides into resolved variable set
     const resolvedVars: Record<string, any> = {
@@ -636,6 +670,11 @@ class OperationRunner {
 
     const executionMode: ExecutionMode =
       options.mode ?? (options.autoApprove ? 'automatic' : 'sidecar');
+
+    // A dry run reports condition errors with the other validate findings.
+    if (!options.dryRun) {
+      this.assertConditions(operation, targetEnv, resolvedVars, absFile);
+    }
 
     // In focus mode the person running IS the focused PIC — attribute the
     // session (and thus the merged report's `executed_by`) to them; otherwise
@@ -991,6 +1030,12 @@ class OperationRunner {
       autoMode: session.mode === 'automatic',
     };
 
+    this.assertConditions(
+      operation,
+      session.environment,
+      context.variables,
+      session.operation_file,
+    );
     const { flatSteps, execOperation } = this.prepareFlatOperation(
       operation,
       session.environment,
@@ -1180,6 +1225,30 @@ class OperationRunner {
       console.log(line);
     }
     if (check.errors.length > 0) process.exitCode = 1;
+  }
+
+  /**
+   * Fail closed before anything starts: every `if:` must parse, name steps
+   * that exist and run earlier, and read only variables this run defines
+   * (`--var` included). A condition that passed here cannot fail on an
+   * unknown name half way through the run.
+   */
+  private assertConditions(
+    operation: Operation,
+    targetEnv: string,
+    vars: Record<string, any>,
+    file: string,
+  ): void {
+    const { flatSteps } = this.prepareFlatOperation(operation, targetEnv, vars);
+    const errors = checkConditionSites(
+      conditionSitesForRun(operation, flatSteps, targetEnv, vars),
+      { undefinedVar: 'error', file },
+    ).filter((issue) => issue.severity === 'error');
+    if (errors.length > 0) {
+      throw new Error(
+        `The run cannot start: ${errors.length} step condition(s) cannot be evaluated\n${errors.map((e) => `  ${e.message}`).join('\n')}`,
+      );
+    }
   }
 
   private prepareFlatOperation(
@@ -2132,6 +2201,97 @@ class OperationRunner {
       }
     };
 
+    // ── step conditions: `if:` (machine) and `ask_if:` (a person) ──────────
+    // Both are decided BEFORE the step's command is shown or offered to
+    // [p]/[y]/[!]; a condition that does not hold skips the step with the
+    // reason recorded (`step_skip.reason`, `condition_answered`).
+    const statusForCondition = (status: string): string =>
+      status === 'completed' || status === 'failed' || status === 'skipped'
+        ? status
+        : 'pending';
+    // What a rollback entry would have run, for its `step_skip` record.
+    const skippedEntryWhat = (
+      step: Step,
+    ): { command?: string; instruction?: true } => {
+      const command = tryResolve(step.command, step.variables);
+      if (command) return { command };
+      const instruction = tryResolve(step.instruction, step.variables);
+      return instruction ? { command: instruction, instruction: true } : {};
+    };
+    // Site keys of steps / rollback entries skipped because their `if:` or
+    // `ask_if:` did not hold: a rollback counts them as not applicable.
+    const conditionSkipped = new Set<string>();
+    const forwardStatusById = (id: string): string | undefined => {
+      const k = flatSteps.findIndex((f) => f.step.id === id);
+      if (k < 0) return undefined;
+      return statusForCondition(executor.getState().steps[k].status);
+    };
+    /** The status of the step just before flat step `i` in this run. */
+    const previousForwardStatus = (i: number): string | undefined => {
+      const states = executor.getState().steps;
+      for (let k = i - 1; k >= 0; k--) {
+        if (!flatSteps[k].filteredByEnv)
+          return statusForCondition(states[k].status);
+      }
+      return undefined;
+    };
+    /** Real run-time scope: built-ins, run vars, then owner and step vars. */
+    const conditionVars = (
+      stepVars?: Record<string, any>,
+      ownerVars?: Record<string, any>,
+    ): Record<string, any> =>
+      mergeStepVariables(
+        { ...getBuiltinVariables({ startTime: runStartedAt }), ...vars },
+        { ...ownerVars, ...stepVars },
+      );
+    /**
+     * Evaluate `if:`. Undefined → no condition. An expression the run-start
+     * check let through cannot fail here; if it still does, the step does
+     * NOT run (fail closed) and the error is the recorded reason.
+     */
+    const evaluateIf = (
+      expr: string | undefined,
+      ctx: ConditionContext,
+    ): { run: boolean; reason: string } => {
+      if (expr === undefined) return { run: true, reason: '' };
+      try {
+        const result = evaluateCondition(parseCondition(expr), ctx);
+        return result.value
+          ? { run: true, reason: '' }
+          : { run: false, reason: conditionSkipReason(expr, result) };
+      } catch (error: any) {
+        console.log(
+          `    ⚠️  Condition could not be evaluated: ${error.message}`,
+        );
+        return {
+          run: false,
+          reason: `if: ${expr.trim()} (not evaluated: ${error.message})`,
+        };
+      }
+    };
+    /**
+     * `ask_if:` — ask the operator, default no. Records the answer, the
+     * condition text and who answered (`condition_answered`).
+     */
+    const askIfHolds = async (
+      text: string,
+      tag: StepSite['tag'],
+    ): Promise<boolean> => {
+      console.log(`\n    ❓ Condition: ${text}`);
+      const holds = await confirmKey(
+        '    Does it hold? [y=yes, run it / N=no, skip it]: ',
+      );
+      logger.emit({
+        type: 'condition_answered',
+        ...tag,
+        condition: text,
+        answer: holds,
+        actor: state.context.operator,
+      });
+      if (!holds) console.log('    ⏭  Condition does not hold — skipped.');
+      return holds;
+    };
+
     // Read an external `script:` file relative to the operation file and return
     // its content for display (mirrors the manual generators). Returns undefined
     // on a missing/unreadable file so callers can show a graceful message.
@@ -2213,15 +2373,24 @@ class OperationRunner {
           step.command ?? (step.script ? `bash ${step.script}` : undefined),
           step.variables,
         );
+        // A gated entry's command is shown only once its condition holds
+        // (`if:` / `ask_if:` are decided before the command appears).
+        const gate = step.ask_if
+          ? `(asks first: ${tryResolve(step.ask_if, step.variables)})`
+          : step.if !== undefined
+            ? `(if: ${step.if.trim()})`
+            : undefined;
         const what = step.sub_steps?.length
-          ? ''
-          : step.type === 'approval'
-            ? '(approval)'
-            : cmd
-              ? `$ ${cmd}`
-              : step.instruction
-                ? `(manual) ${tryResolve(step.instruction, step.variables)}`
-                : '';
+          ? (gate ?? '')
+          : gate
+            ? gate
+            : step.type === 'approval'
+              ? '(approval)'
+              : cmd
+                ? `$ ${cmd}`
+                : step.instruction
+                  ? `(manual) ${tryResolve(step.instruction, step.variables)}`
+                  : '';
         console.log(
           `      ${f.label}  ${step.name}${what ? ` — ${what}` : ''}`.trimEnd(),
         );
@@ -2280,16 +2449,26 @@ class OperationRunner {
       const executed = counted.filter(
         (k) => states[k].status === 'completed',
       ).length;
-      const skipped = counted.filter(
-        (k) => states[k].status === 'skipped',
+      // Entries whose `if:` / `ask_if:` did not hold were not part of this
+      // rollback: it is complete when every entry that applied was run.
+      const notApplicable = counted.filter((k) =>
+        conditionSkipped.has(site(k).key),
       ).length;
+      const skipped =
+        counted.filter((k) => states[k].status === 'skipped').length -
+        notApplicable;
       const total = counted.length;
+      const applicable = total - notApplicable;
+      const aborted = ended === 'aborted' || ended === 'rejected';
       const status: RollbackStatus =
-        total > 0 && executed === total
+        applicable > 0 && executed === applicable && !aborted
           ? 'completed'
           : executed === 0
             ? 'not_executed'
             : 'partial';
+      const notApplicableNote = notApplicable
+        ? `, ${notApplicable} skipped by condition`
+        : '';
       logger.emit({
         type: 'rollback_complete',
         step: stepIndex,
@@ -2298,13 +2477,16 @@ class OperationRunner {
         executed,
         skipped,
         total,
+        ...(notApplicable ? { not_applicable: notApplicable } : {}),
         ...(ended === 'aborted' ? { aborted: true } : {}),
         ...(ended === 'rejected' ? { rejected: true } : {}),
       });
       console.log(
-        status === 'completed'
-          ? `    ↩  Rollback complete — ${executed}/${total} step(s) run by the operator.`
-          : `    ⚠️  Rollback NOT complete — ${executed}/${total} step(s) confirmed run${skipped ? `, ${skipped} skipped` : ''}${ended === 'aborted' ? ', aborted' : ended === 'rejected' ? ', approval rejected' : ''}.`,
+        applicable === 0 && notApplicable > 0
+          ? `    ↩  Nothing rolled back — no entry's condition held (${notApplicable} skipped by condition).`
+          : status === 'completed'
+            ? `    ↩  Rollback complete — ${executed}/${applicable} step(s) run by the operator${notApplicableNote}.`
+            : `    ⚠️  Rollback NOT complete — ${executed}/${applicable} step(s) confirmed run${skipped ? `, ${skipped} skipped` : ''}${notApplicableNote}${ended === 'aborted' ? ', aborted' : ended === 'rejected' ? ', approval rejected' : ''}.`,
       );
       return status;
     };
@@ -3227,19 +3409,26 @@ class OperationRunner {
       // Record a step as skipped in the black box so the report/step_log shows
       // it (StepRecord.status 'skipped'). Used by [j] jump and run --from-step.
       // A rollback entry also ends with its `rollback_step` (the envelope).
-      const logSkip = (k: number): void => {
+      // `reason`: skipped by its `if:` / `ask_if:` (never by the operator).
+      const logSkip = (k: number, reason?: string): void => {
         const site = siteOf(k);
+        if (reason) conditionSkipped.add(site.key);
         logger.emit({
           type: 'step_skip',
           ...site.tag,
           label: labelOf(k),
           name: flat[k].step.name,
+          ...(reason ? { reason } : {}),
+          // A rollback entry skipped by its condition is never started: its
+          // record still says what was not run.
+          ...(reason && site.context ? skippedEntryWhat(flat[k].step) : {}),
         });
         if (site.context && !flat[k].step.sub_steps?.length)
           logger.emit({
             type: 'rollback_step',
             ...site.tag,
             outcome: 'skipped',
+            ...(reason ? { reason } : {}),
             actor: state.context.operator,
           });
       };
@@ -3383,6 +3572,46 @@ class OperationRunner {
         }
       };
 
+      // A condition that does not hold skips the step AND, for a section
+      // (a step with sub-steps), everything under it. Returns the last flat
+      // index skipped, so the loop continues after it.
+      // A rollback entry's `if:` reads the entries of its own list: the one
+      // just before (sections are headings, not work) and earlier ones by id.
+      const walkStatus = (k: number): string =>
+        statusForCondition(executor.getState().steps[k].status);
+      const isEntry = (k: number): boolean =>
+        !flatSteps[k].filteredByEnv && !flatSteps[k].step.sub_steps?.length;
+      const previousEntryStatus = (i: number): string | undefined => {
+        for (let k = i - 1; k >= 0; k--) if (isEntry(k)) return walkStatus(k);
+        return undefined;
+      };
+      const earlierEntryStatus = (
+        i: number,
+        id: string,
+      ): string | undefined => {
+        for (let k = i - 1; k >= 0; k--)
+          if (flatSteps[k].step.id === id) return walkStatus(k);
+        return undefined;
+      };
+      const skipForCondition = (i: number, reason: string): number => {
+        executor.skipStep(i);
+        logSkip(i, reason);
+        const prefix = `${labelOf(i)}.`;
+        let last = i;
+        for (
+          let k = i + 1;
+          k < flatSteps.length && flatSteps[k].label.startsWith(prefix);
+          k++
+        ) {
+          last = k;
+          if (flatSteps[k].filteredByEnv) continue;
+          executor.skipStep(k);
+          logSkip(k, `section ${ref(i)} skipped`);
+        }
+        persistProgress();
+        return last;
+      };
+
       // run --from-step marks steps before the start index as skipped in the
       // executor BEFORE this loop runs (which never visits them). Log those
       // skips up front so they appear in the report. Resume marks prior steps
@@ -3511,6 +3740,28 @@ class OperationRunner {
           executor.skipStep(i);
           logSkip(i);
           persistProgress();
+          continue;
+        }
+
+        // `if:` — decided before anything about the step is offered (its
+        // needs, its command). False → skipped with the expression and the
+        // values it read as the recorded reason. In a rollback, `success()`
+        // reads the entry just before and `steps.<id>` an earlier entry of
+        // this list, else a forward step.
+        const machine = evaluateIf(step.if, {
+          previous: inRollback
+            ? previousEntryStatus(i)
+            : previousForwardStatus(i),
+          stepStatus: inRollback
+            ? (id) => earlierEntryStatus(i, id) ?? forwardStatusById(id)
+            : forwardStatusById,
+          variable: (name) => conditionVars(step.variables)[name],
+        });
+        if (!machine.run) {
+          console.log(`\n${DIVIDER}`);
+          console.log(`${stepNum} ${typeLabel}: ${step.name}`);
+          console.log(`    ⏭  Skipped — condition not met: ${machine.reason}`);
+          i = skipForCondition(i, machine.reason);
           continue;
         }
 
@@ -3769,6 +4020,16 @@ class OperationRunner {
               ? { verified: resumed.recap.verify.pass }
               : {}),
           });
+        }
+
+        // `ask_if:` — a person decides, before the command is shown or
+        // [p]/[y]/[!] is offered. Default (Enter) is no: skipped.
+        if (step.ask_if) {
+          const asked = tryResolve(step.ask_if, step.variables) ?? '';
+          if (!(await askIfHolds(asked, site.tag))) {
+            i = skipForCondition(i, `ask_if: ${asked} — answered no`);
+            continue;
+          }
         }
 
         // Parent steps (those with sub_steps) are section headers — show any

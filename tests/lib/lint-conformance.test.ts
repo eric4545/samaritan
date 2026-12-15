@@ -149,6 +149,9 @@ const SAMPLES: Record<string, Sample> = {
   'flow/backup-before-delete': cmd(
     'aws rds delete-db-instance --db-instance-identifier db',
   ),
+  'flow/destructive-without-gate': cmd(
+    'aws s3api delete-bucket --bucket example-bucket',
+  ),
   'shell/crontab-mutation': cmd('crontab -r'),
   'flow/restore-after-sed': cmd("sed -i 's/a/b/' config/app.conf"),
   'flow/chmod-600-credentials': cmd('echo "$T" > deploy-token'),
@@ -258,6 +261,31 @@ const SAMPLES: Record<string, Sample> = {
     'aws iam get-role --role-arn arn:aws:iam::123456789012:role/web',
   ),
   'shell/shellcheck': cmd('rm -rf $TARGET'),
+  'env/foreign-reference': steps(
+    [
+      {
+        name: 'S',
+        type: 'manual',
+        command: 'deploy s3://example-bucket/releases/shared/app.zip',
+      },
+    ],
+    {
+      environments: [
+        {
+          name: 'dev',
+          variables: { URL: 's3://example-bucket/tickets/app.zip' },
+        },
+        {
+          name: 'production',
+          variables: { URL: 's3://example-bucket/releases/shared/app.zip' },
+        },
+      ],
+      variables: {
+        dev: { URL: 's3://example-bucket/tickets/app.zip' },
+        production: { URL: 's3://example-bucket/releases/shared/app.zip' },
+      },
+    },
+  ),
 };
 
 /** Rules whose sample needs a real file (positions, raw YAML). */
@@ -428,6 +456,7 @@ describe('opt-in rules (product decision: off by default, on through a preset)',
     'flow/sts-before-mutate': 'warning',
     'flow/wait-after-async': 'warning',
     'flow/backup-before-delete': 'warning',
+    'flow/destructive-without-gate': 'warning',
     'flow/restore-after-sed': 'warning',
     'flow/chmod-600-credentials': 'warning',
     'flow/checksum-before-exec': 'warning',

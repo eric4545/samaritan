@@ -12,6 +12,7 @@ import type {
   RollbackCommandRecord,
   RollbackRecord,
   StepApproval,
+  StepConditionAnswer,
   StepConfirmation,
   StepEvidenceRef,
   StepRecord,
@@ -78,7 +79,11 @@ export function renderReport(
   options: ReportOptions = {},
 ): string {
   const sessionStart = events.find((e) => e.type === 'session_start');
-  const sessionEnd = events.find((e) => e.type === 'session_end');
+  // Each segment (the run, then every `resume`) ends with its own
+  // `session_end`: the latest one is how the run ended.
+  const sessionEnd = [...events]
+    .reverse()
+    .find((e) => e.type === 'session_end');
 
   const sessionId = events[0]?.session_id ?? 'unknown';
   const opFile = (sessionStart?.op as string) ?? 'unknown';
@@ -186,7 +191,12 @@ export function renderReport(
   }
   lines.push(`- Steps completed: ${stepsCompleted}/${totalSteps}`);
   if (stepsSkipped > 0) {
-    lines.push(`- Steps skipped: ${stepsSkipped}`);
+    const byCondition = steps.filter(
+      (s) => s.status === 'skipped' && s.skipReason,
+    ).length;
+    lines.push(
+      `- Steps skipped: ${stepsSkipped}${byCondition ? ` (${byCondition} by condition)` : ''}`,
+    );
   }
   if (abortedStep && stopped) {
     lines.push(
@@ -204,6 +214,13 @@ export function renderReport(
   if (overridden.length > 0) {
     lines.push(
       `- Verification overridden: ${overridden.map((s) => `Step ${stepNumber(s)}`).join(', ')}`,
+    );
+  }
+
+  const attested = steps.filter((s) => s.condition?.answer);
+  if (attested.length > 0) {
+    lines.push(
+      `- Conditions attested: ${attested.map((s) => `Step ${stepNumber(s)}`).join(', ')}`,
     );
   }
 
@@ -329,7 +346,8 @@ function stepOutcome(step: StepRecord, marks: StepMarks): string {
       : '⛔ run stopped (rollback approval rejected)';
   if (step.index === marks.abortedIndex) return '🛑 aborted here';
   if (step.status === 'completed') return '✅ completed';
-  if (step.status === 'skipped') return '⏭ skipped';
+  if (step.status === 'skipped')
+    return step.skipReason ? '⏭ skipped (condition)' : '⏭ skipped';
   if (step.status === 'failed') return '❌ failed';
   return '⏳ not finished';
 }
@@ -345,6 +363,9 @@ function stepCheckSummary(step: StepRecord): string {
   }
   if (step.confirmation) {
     parts.push(step.confirmation.by ? '☑️ confirmed' : '❌ not confirmed');
+  }
+  if (step.condition) {
+    parts.push(step.condition.answer ? '❓ attested' : '❓ answered no');
   }
   if (step.approval) {
     parts.push(step.approval.approved ? '✅ approved' : '❌ rejected');
@@ -450,6 +471,8 @@ function renderRollback(
       lines.push(
         `- ${outcome}: ${label}${body}${notes.length ? ` (${notes.join(', ')})` : ''}`,
       );
+      if (cmd.condition)
+        lines.push(...renderCondition(cmd.condition, redact, '  '));
       if (cmd.confirmation) {
         lines.push(...renderConfirmation(cmd.confirmation, redact, '  '));
       }
@@ -465,9 +488,11 @@ function renderRollback(
     }
   }
   if (rb.status) {
+    const applicable =
+      typeof rb.total === 'number' ? rb.total - (rb.notApplicable ?? 0) : 0;
     const counts =
       typeof rb.total === 'number'
-        ? ` — ${rb.executed ?? 0}/${rb.total} step(s) confirmed run${rb.skipped ? `, ${rb.skipped} skipped` : ''}`
+        ? ` — ${rb.executed ?? 0}/${applicable} step(s) confirmed run${rb.skipped ? `, ${rb.skipped} skipped` : ''}${rb.notApplicable ? `, ${rb.notApplicable} skipped by condition` : ''}`
         : '';
     lines.push('');
     lines.push(`**Status**: ${rollbackStatusLabel(rb.status)}${counts}`);
@@ -490,8 +515,9 @@ function renderRollbackEntry(
 ): string[] {
   const title = [cmd.label, cmd.name].filter(Boolean).join(' ');
   if (cmd.section) return [`- ▸ ${title}`];
-  const outcome =
-    cmd.outcome === 'executed' && cmd.approval?.approved
+  const outcome = cmd.skipReason
+    ? '⏭ skipped, condition not met'
+    : cmd.outcome === 'executed' && cmd.approval?.approved
       ? '✅ approved'
       : (ROLLBACK_OUTCOMES[cmd.outcome ?? ''] ?? '⚠️ not run');
   const flags = [
@@ -517,6 +543,9 @@ function renderRollbackEntry(
     for (const line of block.flatMap((l) => l.split('\n')))
       lines.push(line ? `  ${line}` : '');
   };
+  if (cmd.skipReason) lines.push(`  - Reason: ${redact(cmd.skipReason)}`);
+  if (cmd.condition)
+    lines.push(...renderCondition(cmd.condition, redact, '  '));
   if (cmd.approval) {
     const a = cmd.approval;
     lines.push(
@@ -595,6 +624,12 @@ function renderStep(
   if (step.executed_by) {
     lines.push(`**Operator**: ${step.executed_by}`);
   }
+
+  if (step.status === 'skipped' && step.skipReason) {
+    lines.push('');
+    lines.push(`**Skipped**: condition not met — ${redact(step.skipReason)}`);
+  }
+  if (step.condition) lines.push(...renderCondition(step.condition, redact));
 
   for (const cmd of step.commands) {
     lines.push('');
@@ -776,6 +811,25 @@ function renderConfirmation(
   } else if (confirmation.by) {
     lines.push(`${indent}- Result: _(none recorded)_`);
   }
+  return lines;
+}
+
+/**
+ * An `ask_if:` condition: what was asked before the command was shown, the
+ * answer, and who gave it when. `y` reads `✅ HOLDS`, `n`/Enter `⏭ DOES NOT HOLD`.
+ */
+function renderCondition(
+  condition: StepConditionAnswer,
+  redact: Redact,
+  indent = '',
+): string[] {
+  const lines = indent ? [] : [''];
+  const who = condition.by ? ` by ${condition.by}` : '';
+  const state = condition.answer
+    ? `✅ HOLDS — attested${who} at ${formatTs(condition.at)}`
+    : `⏭ DOES NOT HOLD — answered${who} at ${formatTs(condition.at)}`;
+  lines.push(`${indent}**Condition (asked before the command)**: ${state}`);
+  lines.push(`${indent}- Asked: ${redact(condition.condition)}`);
   return lines;
 }
 

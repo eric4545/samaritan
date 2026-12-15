@@ -21,6 +21,9 @@ samaritan validate path/to/op.yaml --lint
 
 # Lint with named rules + the team's samaritan.config.yaml (exit 1 on errors)
 samaritan lint path/to/op.yaml
+# One environment only, and the config each environment gets (lint.overrides)
+samaritan lint path/to/op.yaml --env production
+samaritan lint --print-config path/to/op.yaml
 
 # Generate a Markdown manual (omit --env for the multi-env table format)
 samaritan generate manual path/to/op.yaml --env production --output manual.md
@@ -57,7 +60,12 @@ Run any command with `--help` for full flags. Locally, use
    manuals and the run, e.g. `screenshot`, `link`, `command_output`) and
    `evidence.results.<env>` (evidence you already have, embedded into the manual).
 5. Set `pic:` (Person In Charge) and `reviewer:` for sign-off checkboxes.
-6. **Always** `samaritan validate <file> --lint` before generating.
+6. Gate a step that must not always run with `if:` (a machine check:
+   `success()`, `steps.<id>.status == 'completed'`, `${VAR} == 'x'`) or
+   `ask_if:` (a question for the operator, asked before the command is
+   shown, Enter = skip). Both are enforced by `run`, recorded in the report,
+   and work on rollback entries (`reference/operation-yaml.md`).
+7. **Always** `samaritan validate <file> --lint` before generating.
 
 A minimal skeleton:
 

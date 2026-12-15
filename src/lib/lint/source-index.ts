@@ -218,6 +218,46 @@ export class SourceIndex {
         : text.length - text.trimStart().length + 1;
     return at(line, column, key.line);
   }
+
+  /**
+   * Where column `column` (1-based) of a one-line scalar `field` is in the
+   * file: inside the quotes of a quoted value. A block scalar (or a value the
+   * index cannot see) gives the key's position instead.
+   */
+  locateInValue(
+    file: string,
+    path: (string | number)[],
+    field: string,
+    column: number,
+  ): SourceLocation | undefined {
+    const keyAt = this.locate(file, path, field);
+    const source = this.load(file);
+    const node = source?.doc.getIn(path, true) as Node | undefined;
+    if (!source || !keyAt || !isMap(node)) return keyAt;
+    const pair = node.items.find(
+      (p) => isScalar(p.key) && p.key.value === field,
+    );
+    const value = pair?.value;
+    if (
+      !isScalar(value) ||
+      !value.range ||
+      (value.type !== 'PLAIN' &&
+        value.type !== 'QUOTE_SINGLE' &&
+        value.type !== 'QUOTE_DOUBLE')
+    ) {
+      return keyAt;
+    }
+    const start = source.counter.linePos(value.range[0]);
+    const end = source.counter.linePos(value.range[1]);
+    if (start.line !== end.line) return keyAt;
+    const quote = value.type === 'PLAIN' ? 0 : 1;
+    return {
+      file,
+      line: start.line,
+      column: start.col + quote + column - 1,
+      anchorLine: keyAt.line,
+    };
+  }
 }
 
 /** Does a directive suppress `ruleId` at `location`? */

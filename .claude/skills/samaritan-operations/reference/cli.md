@@ -80,8 +80,12 @@ directory or example ships with this repo today.
   did-you-mean; built in for a few stable `aws` reads; no list, no finding),
   `step/restricted` (team rules as options, like ESLint
   `no-restricted-syntax`: entries `{command, class: read|mutating|backup|deletes-data|secret-read,
-  in: forward|rollback, unless: [expect|confirm|capture|evidence|rollback],
-  message}`; no entries, no findings), opt-in `flow/cleanup` and
+  matches: <regex>, in: forward|rollback, unless: [expect|confirm|capture|evidence|rollback],
+  message}`; `matches` is tested per environment on the command with
+  `${VAR}` filled from that environment (words joined by one space:
+  program, operands, then options with values), and the finding is tagged
+  `[env, …]` (text, `validate`) / `"environments"` (json) when it holds in
+  only some environments; no entries, no findings), opt-in `flow/cleanup` and
   `flow/hold-release` (errors under all: profile `pairs` — mktemp→rm,
   `kubectl run` w/o `--rm`→delete, background `port-forward &`→kill, SG
   authorize→revoke, iam access key, amtool silence add→expire;
@@ -139,8 +143,30 @@ directory or example ships with this repo today.
   `protected_branches`, `identities`, `known_binaries`, `aws_sessions`,
   `aws_create_allowlist`, `vague_phrases` (adds up across `extends`),
   `glossary` (`{term: replacement}`; adds up, a later key replaces the same
-  term; a non-string value is a config error). Unknown keys / rule ids / presets, extends cycles →
-  exit 2.
+  term; a non-string value is a config error), `overrides` (ESLint
+  `.eslintrc` `overrides`: entries `{files, excluded_files, environments,
+  excluded_environments, extends, rules, banned, …}` — `files` globs relative
+  to the declaring config, `environments` globs over the operation's
+  environment names, every selector given must hold; applied in order after
+  the base (an `extends` file's overrides first), later wins, severity-only
+  keeps options, options replace; no `tools`. Lint runs once per distinct
+  per-environment config; a finding in only some environments is tagged
+  `[env, …]` (operation order), the same finding at two severities is two
+  lines; with env overrides a `when:`-limited step is tagged too; an
+  operation without environments gets only the non-env overrides). Unknown
+  keys / rule ids / presets, extends cycles → exit 2.
+- `env/foreign-reference` (on, warning, lint only): a command (or the
+  step's own `variables`) with a value typed literally that only OTHER
+  environments declare (env vars, chains resolved; not `common_variables`,
+  not < 8 chars / `min_value_length`, not inside a longer word, not via
+  `${VAR}`), in an environment the step runs in; tagged with those
+  environments; option `ignore_values`. Env NAMES are `style/hardcoded-env`.
+- `lint <file> --env <name>` (`-e`): one environment — its config and the
+  steps that run there, no tags; an undeclared name is fatal (exit 2).
+  `lint --print-config <file> [--env <name>] [--format json]`: the config
+  that applies (ESLint `--print-config`), one YAML document per group of
+  environments sharing a config, headed `# environments: …` (`all` when
+  nothing splits); lists what the config sets, not rule defaults.
 - Patterns are parsed like commands: same program, every option anywhere
   (combined short flags expand, `--x=v` splits), assignments by name
   (`AWS_PAGER=`), other words as an ordered prefix; `*` = one whole word.
@@ -157,7 +183,8 @@ directory or example ships with this repo today.
   preset): team-policy rules (`git/explicit-staging`, `git/no-verify`,
   `tmux/input-injection`, `aws/region-required`, `shell/env-echo`,
   `ssh/one-shot`, `curl/require-fail`, …) and the tier-3 ordering
-  heuristics (`flow/sts-before-mutate`, `flow/backup-before-delete`, …).
+  heuristics (`flow/sts-before-mutate`, `flow/backup-before-delete`,
+  `flow/destructive-without-gate`, …).
   `samaritan:recommended` = the defaults. The list is locked in
   `tests/lib/lint-conformance.test.ts`.
 - Tool profiles (`src/lib/lint/tools/`): per-program data (option spec,
@@ -274,6 +301,10 @@ directory or example ships with this repo today.
   unreadable evidence `file` skips the step (reason names the file).
   `--fail-on-skipped` (CI gate) also exits 1 when any step was skipped or
   nothing was evaluated; `--min-evaluated <n>` exits 1 below `n` evaluated.
+  `if:` is evaluated against the mock state (expect pass → completed, fail →
+  failed, no evidence → skipped, no expect → completed); a false `if:` prints
+  `not run, condition false` and is not a skip; an `ask_if:` step with
+  `expect` is skipped `human-condition:not-attested` and counts as skipped.
 - `--dry-run` — runs and sends nothing. Prints each step's command with variables resolved (`[dry-run] Would execute: …`), its session and any unresolved `${NAME}`, then the `validate --env <env>` findings (lint included) and what it did / did not check. Exit 1 only on a `validate` error; exit 0 does not mean the commands or `expect` values are right. A dry run is not saved (`sessions`/`resume` never see it).
 - Spawned `sessions:` (no `--attach`): one tmux session `samaritan-<id>`, one window per entry named after it; a step's `session:` (or, for a sub-step without one, its nearest ancestor's) picks the pane for `[p]`/`[y]`/`[v]`. Each session's `env` is exported in its pane after the `ssh` connect (` export NAME='value'`, literal, single-quoted; an invalid name stops the bootstrap); with `--attach` it is not set and samaritan says which names it skipped. Panes are addressed by tmux pane id (works with `base-index 1`). The view hint is `tmux attach -t …` outside tmux and, inside tmux, `tmux split-window -h "TMUX= tmux attach -t …"` or `tmux switch-client -t …` (`attachHintLines`)
 - `--attach <tmux-target>` — attach to an existing tmux pane instead of spawning. It wins over `sessions:`: named sessions are not spawned and every step (whatever its `session:`) captures from / pastes into this one pane; `[t]` switches the pane mid-run; `resume` re-attaches it the same way. One samaritan run per pane: tmux allows one `pipe-pane`, so a second run on the same pane takes it over (warned); the first run detects that at its next step/`[v]`, re-attaches, and verifies from the pane scrollback (from the `[p]` paste line when there was one).
@@ -367,6 +398,29 @@ renders `**Confirmation (out of band)**: ✅ CONFIRMED by <op> at <time>` +
 `☑️ confirmed` in the "Steps at a glance" table. Not asked on `approval` steps
 or in non-sidecar `automatic` runs.
 
+## Step conditions (`if:` / `ask_if:`)
+
+Checked at run start (`run`, `resume`, `--mock`) with the run's variables:
+a parse error, unknown/later `steps.<id>` or undefined variable stops the run
+before any step (`The run cannot start: …`). In the loop, `if:` is evaluated
+before the needs gate; false → heading + `⏭ Skipped — condition not met:
+<reason>`, `step_skip {reason}` (a section skips its sub-steps, reason
+`section Step N skipped`). `ask_if:` is asked after the heading, before the
+command/instruction: `Does it hold? [y=yes, run it / N=no, skip it]`
+(`confirmKey`, Enter = no) → `condition_answered {step, condition, answer,
+actor, context?}`. Rollback entries: same, per entry, before the entry is
+shown; a skip emits `rollback_step {outcome: skipped, reason, name, command}`
+(its own record), `rollback_complete.not_applicable` counts them, and the
+status counts only applicable entries. A rollback with any condition goes
+through the operator-driven path even in non-sidecar spawn-own tmux runs.
+`report.md`: `⏭ skipped (condition)` / `❓ attested` / `❓ answered no` in the
+overview, `**Skipped**: condition not met — …`, `**Condition (asked before the
+command)**: ✅ HOLDS / ⏭ DOES NOT HOLD`, `Steps skipped: N (M by condition)`,
+`Conditions attested: Step N`. The programmatic executor (`executor.execute()`,
+used by `--dry-run`) evaluates `if:` the same way and skips `ask_if:` steps;
+the `--dry-run` plan lists each condition under its step.
+
+**Forward gating (`needs`):** before a step whose `needs` aren't all completed (e.g. a dependency was skipped by `[j]` jump or `--from-step`), the run loop warns (`⚠️ This step needs: …`) and prompts `Start anyway? [y=proceed / Enter=go back]`. `y` proceeds (logging a `needs_override` audit event); Enter rewinds to the first unmet dependency. Skipped ≠ completed.
 **Prerequisites (`needs`):** before a step whose `needs` have not completed in this run (skipped by `[j]`, `--from-step` or `s`), the run prints `⛓ This step needs: Step 1: … (skipped)` and asks `Start anyway? [y=start without it / Enter=run Step 1: … first, then come back]`. Enter walks the prerequisite as a normal step (heading `Next : back to Step 3: … (it needs this step)`), then `↪ Back at Step 3`; several run in listed order, each one's own unmet needs first, asked once (events `needs_goto`, then `rerun_return`). Run-once: a completed prerequisite is never walked again (re-run one on purpose with `[b]`). A prerequisite skipped again → the gate asks again, `y` starts without it (`needs_override`). Report notes on both steps (`needs_prerequisite` / `needs_satisfied` / `needs_override`). Works in rollback walks within one rollback list. Skipped ≠ completed.
 
 ## Run artifacts

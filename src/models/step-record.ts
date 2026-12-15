@@ -60,6 +60,18 @@ export interface StepConfirmation {
   declined?: number;
 }
 
+/**
+ * An `ask_if:` condition the operator answered before the step's command was
+ * shown: the question, the answer (`true` = it holds, the step ran) and who
+ * answered when.
+ */
+export interface StepConditionAnswer {
+  condition: string;
+  answer: boolean;
+  by?: string;
+  at: string;
+}
+
 export interface StepEvidenceRef {
   id?: string;
   type: string;
@@ -97,9 +109,13 @@ export interface StepRecord {
   verification?: StepVerification;
   approval?: StepApproval;
   confirmation?: StepConfirmation;
+  /** The `ask_if:` answer recorded for this step (latest attempt). */
+  condition?: StepConditionAnswer;
   notes: string[];
   evidence: StepEvidenceRef[];
   failedReason?: string;
+  /** Why a step was skipped by its `if:` / `ask_if:` (absent for an operator skip). */
+  skipReason?: string;
 }
 
 /**
@@ -139,6 +155,10 @@ export interface RollbackCommandRecord {
   outcome?: 'executed' | 'skipped' | 'aborted' | 'rejected';
   /** Result of `[v]` against this entry's `expect`, when verified. */
   verified?: boolean;
+  /** The `ask_if:` answer for this entry. */
+  condition?: StepConditionAnswer;
+  /** Skipped because its `if:` / `ask_if:` did not hold: never shown. */
+  skipReason?: string;
   /** The latest verify's checklist, as a step records it. */
   verification?: StepVerification;
   /** A `type: approval` entry's decision. */
@@ -161,4 +181,6 @@ export interface RollbackRecord {
   executed?: number;
   skipped?: number;
   total?: number;
+  /** Entries skipped because their `if:` / `ask_if:` did not hold. */
+  notApplicable?: number;
 }

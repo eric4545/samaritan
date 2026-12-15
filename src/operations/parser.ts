@@ -1195,6 +1195,7 @@ async function parseStep(
     phase: stepData.phase as StepPhase,
     description: stepData.description,
     if: stepData.if,
+    ask_if: stepData.ask_if,
     command: stepData.command,
     script: stepData.script,
     instruction: stepData.instruction,

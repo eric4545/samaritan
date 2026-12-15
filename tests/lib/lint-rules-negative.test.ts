@@ -279,6 +279,35 @@ describe('family B: cases that must not fire', () => {
       ),
       s('aws rds delete-db-instance --db-instance-identifier db'),
     ]);
+    // Any gate on the step (or the step a rollback entry is) quiets it.
+    for (const gate of [
+      { if: "${CONFIRMED} == 'yes'" },
+      { ask_if: 'The bucket was emptied and archived' },
+      { confirm: 'Bucket gone from the console?' },
+    ]) {
+      silent('flow/destructive-without-gate', [
+        s('aws s3api delete-bucket --bucket example-bucket', gate),
+      ]);
+    }
+    silent('flow/destructive-without-gate', [
+      s('echo build', {
+        rollback: [
+          {
+            command: 'aws s3api delete-bucket --bucket example-bucket',
+            if: 'success()',
+          },
+        ],
+      }),
+    ]);
+    silent('flow/destructive-without-gate', [s('aws s3api list-buckets')]);
+    const ungated = lint([
+      s('echo build', {
+        rollback: [
+          { command: 'aws s3api delete-bucket --bucket example-bucket' },
+        ],
+      }),
+    ]).find((x) => x.ruleId === 'flow/destructive-without-gate');
+    assert.ok(ungated, 'a rollback entry that deletes data is checked too');
     silent('shell/crontab-mutation', [
       s('crontab -l > /tmp/cron.bak'),
       s('crontab -r'),
@@ -712,5 +741,58 @@ describe('review-feedback rules: cases that must not fire', () => {
   });
   it('step/restricted: no entries configured', () => {
     silent('step/restricted', [s('kubectl delete pod web-0')]);
+  });
+  it('env/foreign-reference: values through ${VAR}, shared, short, or inside a word', () => {
+    const urls = {
+      environments: [
+        {
+          name: 'staging',
+          variables: { URL: 'https://web-staging.example.com', DIR: '/srv/a' },
+        },
+        {
+          name: 'production',
+          variables: { URL: 'https://web.example.com', DIR: '/srv/b' },
+        },
+      ],
+      variables: {
+        staging: { URL: 'https://web-staging.example.com', DIR: '/srv/a' },
+        production: { URL: 'https://web.example.com', DIR: '/srv/b' },
+      },
+      common_variables: { BUCKET: 'example-bucket-shared' },
+    };
+    silent('env/foreign-reference', [s('curl -fsS ${URL}/health')], urls);
+    // Short values (DIR) never count.
+    silent('env/foreign-reference', [s('ls /srv/b')], urls);
+    // common_variables belong to every environment.
+    silent(
+      'env/foreign-reference',
+      [s('aws s3 ls s3://example-bucket-shared/')],
+      urls,
+    );
+    // Inside a longer word: production's URL is a prefix of this one.
+    silent(
+      'env/foreign-reference',
+      [s('curl -fsS https://web.example.com.cdn.example.org')],
+      urls,
+    );
+    // The step runs only where the value belongs.
+    silent(
+      'env/foreign-reference',
+      [s('curl -fsS https://web.example.com/health', { when: ['production'] })],
+      urls,
+    );
+    // One environment: nothing is foreign.
+    silent('env/foreign-reference', [s('curl -fsS https://web.example.com')], {
+      environments: [
+        { name: 'production', variables: { URL: 'https://web.example.com' } },
+      ],
+      variables: { production: { URL: 'https://web.example.com' } },
+    });
+    assert.ok(
+      fired(
+        'env/foreign-reference',
+        lint([s('curl -fsS https://web.example.com/health')], urls),
+      ),
+    );
   });
 });

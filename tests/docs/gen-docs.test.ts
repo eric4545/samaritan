@@ -179,6 +179,22 @@ describe('operation YAML reference generator', () => {
     }
   });
 
+  it('never emits a Vue {{ }} interpolation', () => {
+    // VitePress compiles Markdown prose as a Vue template: `{{` outside a
+    // fenced block is evaluated, so `${{ }}` in a description rendered as a
+    // bare `$` (and `${{ … }}` failed the site build). Fenced blocks are
+    // left alone; prose must not contain it.
+    let fenced = false;
+    for (const line of output.split('\n')) {
+      if (line.trimStart().startsWith('```')) fenced = !fenced;
+      if (fenced) continue;
+      assert.ok(
+        !line.includes('{{'),
+        `Vue would evaluate this as an interpolation: ${line}`,
+      );
+    }
+  });
+
   it('never emits a pipe inside a code span', () => {
     // HTML entities are NOT decoded inside backticks, so an entity-encoded pipe
     // there would render as the literal text `&#124;`. Nothing does this today;

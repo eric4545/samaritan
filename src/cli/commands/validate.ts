@@ -2,6 +2,7 @@ import { existsSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { Command } from 'commander';
 import { BUILTIN_VARIABLE_NAMES } from '../../lib/builtin-variables';
+import { checkOperationConditions } from '../../lib/condition-check';
 import {
   findDiscardedVerifyKeysInFile,
   formatDiscardedVerifyFinding,
@@ -112,6 +113,7 @@ export class OperationValidator {
       this.validateVariables(operation, result, options);
       this.validateExpectRegex(operation, result, options);
       this.validateExpectShellVars(operation, result);
+      this.validateConditions(operation, filePath, result);
       this.validateCommandLint(operation, filePath, result);
 
       if (options.strict) {
@@ -545,6 +547,22 @@ export class OperationValidator {
     }
   }
 
+  /** `if:` conditions: syntax, step refs, variables (src/lib/condition-check.ts). */
+  private validateConditions(
+    operation: Operation,
+    filePath: string,
+    result: ValidationResult,
+  ): void {
+    for (const issue of checkOperationConditions(
+      operation,
+      resolve(filePath),
+    )) {
+      (issue.severity === 'error' ? result.errors : result.warnings).push(
+        issue.message,
+      );
+    }
+  }
+
   private validateCommandLint(
     operation: Operation,
     filePath: string,
@@ -578,7 +596,12 @@ export class OperationValidator {
         finding.location && finding.location.file === filePath
           ? ` (${finding.location.line}:${finding.location.column})`
           : '';
-      result.warnings.push(`lint [${finding.ruleId}]${at}: ${finding.message}`);
+      const envs = finding.environments
+        ? ` [${finding.environments.join(', ')}]`
+        : '';
+      result.warnings.push(
+        `lint [${finding.ruleId}]${envs}${at}: ${finding.message}`,
+      );
     }
   }
 

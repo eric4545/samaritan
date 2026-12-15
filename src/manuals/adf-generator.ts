@@ -27,6 +27,7 @@ import {
   rollbackLinkFor,
 } from '../lib/anchor';
 import { renderExpectParts } from '../lib/assertions';
+import { conditionManualTexts } from '../lib/condition';
 import { confirmLine } from '../lib/confirm';
 import { evidenceLinkUrl } from '../lib/evidence-input';
 import type { GenerationMetadata } from '../lib/git-metadata';
@@ -190,6 +191,15 @@ function buildRollbackCellNodes(
     }
   }
 
+  const rbConditions = conditionManualTexts(rb, (t) =>
+    resolveVariables && substituteVars
+      ? substituteVariables(t, env.variables || {}, stepVariables)
+      : t,
+  );
+  if (rbConditions.condition)
+    cellContent.push(paragraph(text(`🔀 ${rbConditions.condition}`)));
+  if (rbConditions.ask)
+    cellContent.push(paragraph(text(`❓ ${rbConditions.ask}`)));
   const rbConfirm = confirmLine(rb.confirm, (t) =>
     resolveVariables && substituteVars
       ? substituteVariables(t, env.variables || {}, stepVariables)
@@ -895,6 +905,8 @@ function createStepsTable(
     if (step.if) {
       stepCellContent.push(paragraph(text(`🔀 Condition: ${step.if}`)));
     }
+    const { ask: stepAsk } = conditionManualTexts(step);
+    if (stepAsk) stepCellContent.push(paragraph(text(`❓ ${stepAsk}`)));
 
     // Evidence requirements (metadata only, no env-specific results here)
     const evidenceInfo = formatEvidenceInfo(step.evidence);
@@ -1231,6 +1243,9 @@ function addSubStepRows(
     if (subStep.if) {
       subStepCellContent.push(paragraph(text(`🔀 Condition: ${subStep.if}`)));
     }
+    const { ask: subStepAsk } = conditionManualTexts(subStep);
+    if (subStepAsk)
+      subStepCellContent.push(paragraph(text(`❓ ${subStepAsk}`)));
 
     // Evidence requirements for sub-steps (metadata only)
     const subEvidenceInfo = formatEvidenceInfo(subStep.evidence);

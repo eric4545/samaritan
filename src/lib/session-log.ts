@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import type {
   RollbackCommandRecord,
   RollbackRecord,
+  StepConditionAnswer,
   StepConfirmation,
   StepRecord,
   StepVerification,
@@ -60,6 +61,8 @@ export function foldEvents(events: SessionEvent[]): {
 
   let currentStep: StepRecord | null = null;
   let currentRollback: RollbackRecord | null = null;
+  // A rollback entry's `ask_if:` answer arrives before the entry's own record
+  // (its `command_displayed`, or its condition skip): hold it until then.
   // Which run segment (one per `session_start`: the run, then each resume)
   // each step record was started in.
   let segment = 0;
@@ -283,6 +286,22 @@ export function foldEvents(events: SessionEvent[]): {
           rec.status = 'skipped';
         }
         rec.ended_at = event.ts;
+        if (typeof event.reason === 'string' && event.reason) {
+          rec.skipReason = event.reason;
+        }
+        break;
+      }
+
+      case 'condition_answered': {
+        const answer: StepConditionAnswer = {
+          condition: event.condition as string,
+          answer: event.answer === true,
+          by: event.actor as string | undefined,
+          at: event.ts,
+        };
+        // A rollback entry's answer is folded with the entry (above).
+        const rec = stepsByIndex.get(event.step as number);
+        if (rec) rec.condition = answer;
         break;
       }
 
@@ -329,6 +348,9 @@ export function foldEvents(events: SessionEvent[]): {
             currentRollback.skipped = event.skipped as number;
             currentRollback.total = event.total;
           }
+          if (typeof event.not_applicable === 'number') {
+            currentRollback.notApplicable = event.not_applicable;
+          }
           currentRollback = null;
         }
         break;
@@ -361,6 +383,7 @@ const ROLLBACK_ENTRY_EVENTS: ReadonlySet<string> = new Set([
   'evidence_captured',
   'evidence_removed',
   'rollback_step',
+  'condition_answered',
 ]);
 
 /**
@@ -408,18 +431,26 @@ function foldRollbackEntry(rb: RollbackRecord, event: SessionEvent): void {
     return;
   }
   if (event.type === 'step_skip') {
+    // Skipped by its `if:` / `ask_if:`: the reason, the expression's values.
+    const reason =
+      typeof event.reason === 'string' && event.reason
+        ? { skipReason: event.reason }
+        : {};
     const entry = rollbackEntryOf(rb, event);
-    if (entry) entry.outcome = 'skipped';
-    // Jumped over with [j]: never started, so create it.
+    if (entry) Object.assign(entry, { outcome: 'skipped', ...reason });
+    // Jumped over with [j], or its `if:` did not hold: never started, so
+    // create it.
     else
       rb.commands.push({
         index: event.index as number | undefined,
         label: stepLabelOf(event),
         name: event.name as string | undefined,
         session: '',
-        command: '',
+        command: (event.command as string | undefined) ?? '',
         displayed: true,
         outcome: 'skipped',
+        ...(event.instruction ? { instruction: true } : {}),
+        ...reason,
       });
     return;
   }
@@ -521,6 +552,14 @@ function foldRollbackEntry(rb: RollbackRecord, event: SessionEvent): void {
       break;
     case 'step_complete':
       if (!entry.section && !entry.outcome) entry.outcome = 'executed';
+      break;
+    case 'condition_answered':
+      entry.condition = {
+        condition: event.condition as string,
+        answer: event.answer === true,
+        by: event.actor as string | undefined,
+        at: event.ts,
+      };
       break;
     case 'rollback_step':
       entry.outcome = event.outcome as RollbackCommandRecord['outcome'];
