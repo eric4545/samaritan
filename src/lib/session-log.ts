@@ -585,6 +585,7 @@ function foldVerification(
     actual: c.actual,
     expected: c.expected,
     type: c.type,
+    ...(c.pattern ? { pattern: c.pattern } : {}),
   }));
   v.output = event.output as string | undefined;
   v.attempts = (v.attempts ?? 0) + 1;

@@ -1,0 +1,49 @@
+name: Scoped web-server deploy
+version: 1.0.0
+description: >
+  Steps that run only in some environments. Each manual keeps the authored
+  step numbers and lists a step it leaves out as one line, so the staging
+  manual starts with "Step 1: Warm web-server cache (not in staging)".
+
+environments:
+  - name: staging
+    description: Staging cluster
+    variables:
+      CONTEXT: web-staging
+      REPLICAS: 2
+  - name: production
+    description: Production cluster
+    variables:
+      CONTEXT: web-production
+      REPLICAS: 6
+
+steps:
+  - name: Warm web-server cache
+    when: production
+    command: curl -fsS https://web.example.com/internal/warm-cache
+    expect:
+      contains: cache warm
+
+  - name: Deploy web-server
+    command: kubectl --context ${CONTEXT} scale deploy/web-server --replicas=${REPLICAS}
+    expect:
+      contains: scaled
+    rollback:
+      - kubectl --context ${CONTEXT} rollout undo deploy/web-server
+    sub_steps:
+      - name: Cordon the canary node
+        when: production
+        command: kubectl --context ${CONTEXT} cordon node-canary
+        expect:
+          contains: cordoned
+        rollback:
+          - kubectl --context ${CONTEXT} uncordon node-canary
+      - name: Wait for the rollout
+        command: kubectl --context ${CONTEXT} rollout status deploy/web-server
+        expect:
+          contains: successfully rolled out
+
+  - name: Verify web-server
+    command: curl -fsS https://web.example.com/health
+    expect:
+      contains: ok

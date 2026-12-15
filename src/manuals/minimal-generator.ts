@@ -68,7 +68,9 @@ export function generateMinimalManual(
       const expect = substitute
         ? substituteExpectVars(s.expect, envVars, vars)
         : s.expect;
-      for (const part of renderExpectParts(expect, { includeRetry: false })) {
+      for (const part of renderExpectParts(expect, 'plain', {
+        includeRetry: false,
+      })) {
         lines.push(`### expect ${escapeNewlines(part)}`);
       }
     }

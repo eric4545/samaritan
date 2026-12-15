@@ -513,9 +513,19 @@ describe('ADF Generator', () => {
     const prodAdf = generateADFString(operation, undefined, 'prod');
     assert.ok(prodAdf.includes('Step 1:'), 'prod: step 1 keeps number 1');
     assert.ok(prodAdf.includes('Step 2:'), 'prod: step 2 keeps number 2');
+    // A step `when:` leaves out keeps its number as a one-line row (name +
+    // where it runs), never its command.
     assert.ok(
-      !prodAdf.includes('Step 3:'),
-      'prod: staging/preprod-only step 3 not shown',
+      prodAdf.includes('⏭ Step 3: Run integration tests'),
+      'prod: staging/preprod-only step 3 shown as left out',
+    );
+    assert.ok(
+      prodAdf.includes('Not in prod: runs only in staging, preprod'),
+      'prod: says where step 3 runs',
+    );
+    assert.ok(
+      !prodAdf.includes('npm run test:integration'),
+      'prod: step 3 command not shown',
     );
     assert.ok(prodAdf.includes('Step 4:'), 'prod: step 4 keeps number 4');
     assert.ok(prodAdf.includes('Step 5:'), 'prod: step 5 keeps number 5');
@@ -523,15 +533,23 @@ describe('ADF Generator', () => {
     // staging sees steps 2, 3, 4 → numbers must remain 2, 3, 4
     const stagingAdf = generateADFString(operation, undefined, 'staging');
     assert.ok(
-      !stagingAdf.includes('Step 1:'),
-      'staging: prod-only step 1 not shown',
+      stagingAdf.includes('⏭ Step 1: Enable production monitoring'),
+      'staging: prod-only step 1 shown as left out',
+    );
+    assert.ok(
+      !stagingAdf.includes('Configure DataDog production alerts'),
+      'staging: step 1 body not shown',
     );
     assert.ok(stagingAdf.includes('Step 2:'), 'staging: step 2 keeps number 2');
     assert.ok(stagingAdf.includes('Step 3:'), 'staging: step 3 keeps number 3');
     assert.ok(stagingAdf.includes('Step 4:'), 'staging: step 4 keeps number 4');
     assert.ok(
-      !stagingAdf.includes('Step 5:'),
-      'staging: preprod/prod-only step 5 not shown',
+      stagingAdf.includes('⏭ Step 5: Database migration'),
+      'staging: preprod/prod-only step 5 shown as left out',
+    );
+    assert.ok(
+      !stagingAdf.includes('npm run migrate'),
+      'staging: step 5 command not shown',
     );
   });
 

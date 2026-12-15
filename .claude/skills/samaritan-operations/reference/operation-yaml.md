@@ -100,6 +100,15 @@ session, their sub-steps the rollback parent's; in the operation-level
 nothing, use `expect.retry`), `rollback`,
 `section_heading`, `timeline`, `ticket`, `estimated_duration`, `env`.
 
+### `when:` and step numbers
+
+A step keeps its authored number in every manual and in the run. A manual
+for an environment `when:` leaves out shows that step as one line
+(`## Step 1: <name> (not in staging)` / `⏭ Step 1: <name>` row with `—`
+cells), never its command, checks or rollback. A `when:` naming an
+undeclared environment is `flow/when-undeclared` (lint error, validate
+warning).
+
 ### Short forms (each parses to exactly its long form)
 
 - A step that is only a command: `- kubectl get pods -n web` = `{ name:
@@ -316,6 +325,9 @@ expect:
   all_lines_match: "Running|Ready"         # every non-empty line matches regex
   any_line_matches: "^pod/web-[0-9]+"      # ≥1 line matches regex (sibling of any_line_contains)
   no_line_matches: "Error|FATAL"           # no line matches regex (sibling of no_line_contains)
+  lines_match:                              # each template = one whole line (trimmed)
+    - 'restore id: ${CLUSTER}-restore-<timestamp>'
+    - 'security groups: <aws-sg-id-list>'
   retry:                                    # retryable assertion (automatic verify path)
     max: 5
     interval: 5s                            # 5s / 500ms / 2m / bare ms
@@ -324,6 +336,17 @@ expect:
 
 The `retry` policy is also rendered in generated manuals (all formats) as an
 extra Expected criterion, e.g. `retry up to 5× every 5s while "Pending"`.
+
+`lines_match` templates are plain text plus placeholders from a FIXED
+catalog (`<word>`, `<identifier>`, `<number>`, `<timestamp>` 12-14 digits,
+`<date>`, `<time>`, `<epoch-seconds|millis>`, `<uuid>`, `<ipv4>`, `<cidr>`,
+`<port>`, `<path>`, `<hostname>`, `<aws-account-id|region|arn|sg-id|sg-id-list|instance-id|ami-id|vpc-id|subnet-id|volume-id|hosted-zone-id>`;
+`src/lib/line-templates.ts`). Each compiles to one anchored pattern (so the
+echoed command never matches); whitespace runs match spaces/tabs; the manual
+prints the template, a failed `[v]`/report adds the pattern. An unknown
+placeholder or stray `<` is a PARSE error (validate/lint/generate/run all
+stop); literal `<` = `\<`. No wildcard placeholder by design. Prefer it to a
+regex when the manual reader must see what is checked.
 
 Regex fields (`matches`, `all_lines_match`, `any_line_matches`, `no_line_matches`)
 use Node's default `new RegExp(pattern)` — case-sensitive, unanchored partial
@@ -334,7 +357,8 @@ these: uncompilable patterns are errors, ReDoS-prone ones are warnings
 Only `${VAR}` operation variables resolve in `expect` — a bare `$USER` is
 compared as the literal text `$USER` (validate warns `expect-lint:`). validate
 also warns `expect-lint:` when a `contains`/`any_line_contains` value appears in
-the step's own command (it can match the echoed command line) or is a bare short
+the step's own command, also once `${VAR}` is resolved per environment (it can
+match the echoed command line), or is a bare short
 number (`'2'` also matches `12` — use `matches: '\b2\b'`). In a
 sidecar capture the trailing shell prompt is stripped before checks, so
 `line_count`/`all_lines_match`/`equals` see only the command's output.

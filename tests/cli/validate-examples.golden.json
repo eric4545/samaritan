@@ -63,6 +63,10 @@
     "valid": true,
     "errors": 0
   },
+  "examples/expect-lines-match.yaml": {
+    "valid": true,
+    "errors": 0
+  },
   "examples/expect-retry.yaml": {
     "valid": true,
     "errors": 0
@@ -200,6 +204,10 @@
     "errors": 0
   },
   "examples/uses-with-shell-guards.yaml": {
+    "valid": true,
+    "errors": 0
+  },
+  "examples/when-scoped-steps.yaml": {
     "valid": true,
     "errors": 0
   }
