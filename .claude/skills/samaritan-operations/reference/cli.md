@@ -46,18 +46,72 @@ directory or example ships with this repo today.
   (`flow/*`: forward-var, unproduced-capture (per env, "may not execute"),
   capture-group-oob, session-undeclared, when-undeclared, mutate-without-verify,
   no-rollback-on-mutate, + opt-in ordering heuristics), expect vs command
+  capture-group-oob, session-undeclared, mutate-without-verify,
+  no-rollback-on-mutate, + opt-in ordering heuristics and opt-in
+  `flow/read-back`: a change to a named resource must be read back (get /
+  describe / status / cat of the SAME kind + name, same `-n`/`--context`/
+  `--region`) later in its step or in the next one, per env; an `expect` on
+  the change alone does not count; unknown (variable on one side, no name,
+  `apply -f`) passes; `rm` exempt; rollback entries too, read in the entry
+  or the next entry of the same rollback list; a bare `git log` reads
+  `HEAD`, not a pushed ref), opt-in `shell/secret-printed`
+  (`get-secret-value`, `ssm get-parameter --with-decryption`, `kubectl get
+  secret -o yaml|json|jsonpath`, and a file printer — profile
+  `shows_content`: `cat`/`head`/`tail`/`less`/`base64`/`xxd`/`grep` w/o
+  `-q`/`-c`/`-l` — of a path matching a secret glob (defaults
+  `*credentials*`, `*secret*`, `.env`, `*.env`, `*.key`, `id_rsa`, … not
+  `*.pem`; options `paths`/`ignore_paths`/`default_paths`), not piped into a
+  digest / `grep -q` / `wc`, not in `$( )`, not redirected),
+  `flow/duplicate-command` (on: a read/change an earlier step already ran
+  with the same `expect`, only reads in between, compared after the step's
+  own `${VAR}`s, option order ignored, per env and per rollback list; a
+  change, `sleep`, unknown script or command-less step resets; also a
+  `NAME=$(read)` derived again in the same session and `uses:` copy with
+  only reads / `inert` commands (`echo`, `jq`) or a same-tool change of
+  another resource of the same kind between → message names the step to
+  put in `needs:`; option `allow` = checks repeated on purpose), opt-in `flow/read-without-verify` (warning under strict/all: a
+  read-only step with no expect/confirm/capture/required evidence; mutating
+  steps left to mutate-without-verify, one finding per step),
+  `expect/verb-token` (on: an expect looking for another change's status —
+  profile `outcomes` per family, nearest earlier change of the same tool on
+  the same resource or the step's own; built in CloudFormation stacks, RDS,
+  ElastiCache, ECS services), `cmd/unknown-option` (on: an option missing
+  from a profile's complete `known_options` list + `global_options`, with
+  did-you-mean; built in for a few stable `aws` reads; no list, no finding),
+  `step/restricted` (team rules as options, like ESLint
+  `no-restricted-syntax`: entries `{command, class: read|mutating|backup|deletes-data|secret-read,
+  in: forward|rollback, unless: [expect|confirm|capture|evidence|rollback],
+  message}`; no entries, no findings), opt-in `flow/cleanup` and
+  `flow/hold-release` (errors under all: profile `pairs` — mktemp→rm,
+  `kubectl run` w/o `--rm`→delete, background `port-forward &`→kill, SG
+  authorize→revoke, iam access key, amtool silence add→expire;
+  cordon/drain→uncordon, rollout pause→resume, ASG suspend/standby, elbv2
+  deregister→register, systemctl stop/disable/mask, mysql read_only ON→OFF,
+  `crontab -r`; the close may be a later step, ANY rollback, or a `trap
+  '<close>' EXIT` handler in the step or later, same resource
+  when both name one, per env, `keep: true` exempts), opt-in
+  `flow/restore-original` (a restore — a rollback set, or a later set after
+  a 0/false/off one — of a written value with no earlier read of the same
+  resource saved to a file or as required evidence; a `capture:` counts only
+  when the restore uses `${NAME}`, an unused one is named), expect vs command
   (`expect/contains-vs-matches`, `json-shape`, `multiline-contains`),
   instruction prose (`instruction/vague-decision`: "consider pausing",
   "surface them", "as needed"/"as appropriate"/"if necessary" next to an
   action verb; `instruction` only, fences and inline code skipped; warning,
-  error under strict/all; team phrases in `lint.vague_phrases`), and the
+  error under strict/all; team phrases in `lint.vague_phrases`), team
+  terminology (`style/terminology`: a `lint.glossary` mapping wrong term →
+  replacement, read in step `name`/`instruction`/`description` of every step,
+  sub-step, variant and rollback step; not `command`/`expect`, fences or
+  inline code; whole words, any case; warning, also in validate; silent
+  without a glossary), and the
   existing validate checks under ids (`expect/*`, `deps/*`,
   `steps/duplicate-id`, `vars/*`, `evidence/*`, `rollback/empty`, `style/*`,
   `compat/discarded-verify`, `shell/shellcheck`), plus fields that do
   nothing: `schema/unknown-key` (a top-level key samaritan does not read,
   with a did-you-mean; `x-…` keys allowed; warning, shown by `validate`),
   `compat/unused-field` (step `retry`, `manual_override`,
-  `manual_instructions`, `approval` keys but `required`, and the top-level
+  `manual_instructions`, `approval` keys but `required` (and `allow_skip` on a
+  `type: approval` step), and the top-level
   `tags`/`matrix`/`reporting`/`last_executed`; warning, shown by
   `validate`) and opt-in `compat/common-variables` (strict/all).
 - Exit `0` = no error-severity findings, `1` = errors or more warnings than
@@ -75,10 +129,17 @@ directory or example ships with this repo today.
   scalar is shell, not a directive; unknown rule → `lint/invalid-directive`.
 - Config: `lint:` in the nearest `samaritan.config.yaml` above the file, or the
   global `--config <path>` when given: `extends` (`samaritan:recommended|strict|all`
-  or a local file, relative), `rules` (`off|warning|error`), `banned`
-  (`{pattern, message}`), `required` (`{pattern, flags, message}`),
+  or a local file, relative), `rules` (ESLint style: `id: severity` with
+  `off|warn|warning|error|0|1|2`, or `id: [severity, ...options]`; options
+  validated against the rule's schema, a rule without one rejects options; a
+  later severity-only entry keeps earlier options), `banned`
+  (`{pattern, message, loop}`; `loop: outside|inside` = only commands
+  outside / inside a `while`/`until`/`for` condition or body, e.g. `sleep *`
+  with `loop: outside` leaves a loop's tick alone), `required` (`{pattern, flags, message}`),
   `protected_branches`, `identities`, `known_binaries`, `aws_sessions`,
-  `aws_create_allowlist`, `vague_phrases` (adds up across `extends`). Unknown keys / rule ids / presets, extends cycles →
+  `aws_create_allowlist`, `vague_phrases` (adds up across `extends`),
+  `glossary` (`{term: replacement}`; adds up, a later key replaces the same
+  term; a non-string value is a config error). Unknown keys / rule ids / presets, extends cycles →
   exit 2.
 - Patterns are parsed like commands: same program, every option anywhere
   (combined short flags expand, `--x=v` splits), assignments by name
@@ -102,8 +163,18 @@ directory or example ships with this repo today.
 - Tool profiles (`src/lib/lint/tools/`): per-program data (option spec,
   `mutating` / `backup` / `deletes_data` verbs, `dry_run` (invocations that only
   preview, e.g. kubectl `--dry-run` built in), `resource_options`,
-  `output_options`). Teams add/extend with `lint.tools` (`binaries`,
-  `value_options`, `verb_depth`, …); verbs: words vs operands, `*` in a word,
+  `output_options`, and for read-back `reads`, `resources` (first matching
+  entry: `kind`, `kind_at`, `kind_prefix`, `name_at`, `name_rest`,
+  `name_options`, `name_options_match`, `name_matches`, `name_pattern`,
+  `default_name`),
+  `scope_options`, `kind_aliases`, `read_back_exempt`, `secret_reads`,
+  `hides_input`, `shows_content`, `outcomes` (`family`, `verb`, `tokens`),
+  `known_options` (`verb`, `options`), `global_options`, `pairs` (`family`, `open`, `close`, `close_binaries`,
+  `keep`), `settings` (`verb`, `options`, `operand_pattern`); verb objects
+  also take `background` and `without_option`, resources
+  `from_assignment`). Teams add/extend with `lint.tools` (`binaries`,
+  `value_options`, `verb_depth`, …; name and scope options take a value
+  automatically); verbs: words vs operands, `*` in a word,
   `a|b`, lone `*` = a word, `''` = any; or `{verb, option, matches,
   any_operand, redirect}`. Same-program profiles merge (lists add). No JS
   plugins (configs never run code).
@@ -148,9 +219,35 @@ directory or example ships with this repo today.
 ### generate manual / confluence
 - `--env <name>` — single-environment heading format. Omitting it produces the
   multi-environment table format. These are two distinct rendering paths.
-- `--output <path>` — write to file (defaults to stdout for Markdown).
+- `--output <path>` — write to file (default:
+  `manuals/<file>[-<env>]-manual.md`).
 - `--resolve-vars` — substitute `${VAR}` against the selected env's variables at
   generation time.
+- `--minimal` — a third Markdown layout (`src/manuals/minimal-generator.ts`):
+  one environment, a one-line `# <number>. <name>` heading per step
+  (sub-steps `## 3.1. <name>`; the numbers of the `--env` manual and `run`,
+  so a step `when:` leaves out keeps the others' numbers), `### if <cond>`,
+  the description's first prose line as `### note <line>` then its code
+  blocks, instruction prose as numbered
+  items (as written) or `### note <paragraph>` lines (an instruction is never
+  a command), command lines (only a whole-command fence removed),
+  variables always resolved, `### approval <approvers>`, one
+  `### expect <check>` per check (multi-line value as `\n`, `retry` left out),
+  `### confirm <question>`, `### rollback` + each entry's raw commands and its
+  own expect/confirm, a final `# rollback` for explicit `rollback.steps`.
+  `script:` is the line `bash <path>` (vars resolved). A code block in an
+  instruction or description tagged `bash`/`sh`/`shell`/`zsh`/`ksh` renders as
+  plain command lines; any other (untagged, `text`, `markdown`, …) is a paste
+  target and keeps a fence (lengthened past any fence-like payload line;
+  pairing as CommonMark: a fence line indented > 3 past the opener is
+  content), text as parsed. Invariant: every unmarked plain line is a
+  command. A fence is NOT shell-safe: pasted into bash, a fenced block runs
+  (backtick command substitution, or line by line); only `#`/`###` lines are
+  comments. No tables, front
+  matter, PIC or evidence. Needs `--env` (must be declared) or
+  `--all-envs` unless the file has one environment; refused with `-f` other
+  than markdown, `--gantt` or `--run`. Default output
+  `manuals/<file>-<env>-minimal.md`.
 
 ### generate postmortem / postmortem from-run
 - `generate postmortem <file>` renders a **postmortem / incident report (RCA)** —
@@ -237,11 +334,13 @@ Per manual/sidecar step:
 - Sidecar `↵` with a command, no `[p]` this step and NO pane output since step start asks `Mark done anyway? [y / n=go back]` (stray-Enter guard; `y` → `done_without_run` event + ⚠️ report note)
 - Failed verify prompt is single-key; in sidecar with a pane it offers `y=re-run` first: paste the same command again + guarded Enter + wait + re-verify (one key instead of Enter → `[p]` → `[y]`). Enter = back to the step bar (never ends the run); the non-sidecar `automatic` prompt stops the run only on `q`. When the pane is not back at the prompt of this step's `[p]` (`paneLooksBusy`), the prompt reads `⏳ Command may still be running — output not final yet.` with `v=re-verify` first and no `y=re-run`; `[y]`'s quiet fallback prints `⏸ … may still be running` instead of `✔ Finished.`
 - First sidecar bar with `[p]` and a pane prints a one-time `ℹ️  Flow: p … → y … → ↵ …` legend (`sidecarFlowLegend`)
-- `[b]` back — go back to an earlier step and re-run from there (resets it + later steps to pending; audit log keeps the prior attempt); not offered on the first step. With steps in between, it first asks `Re-run only "<picked>", then come back to "<current>"? [y / n=rewind]`: `y` resets only the picked step and returns to the current one after it, leaving the in-between steps' status untouched (events `rerun` / `rerun_return`); `n` = the rewind
+- `[b]` back — go back to an earlier step and re-run from there (resets it + later steps to pending; audit log keeps the prior attempt); not offered on the first step. With steps in between, it first asks `Re-run only "<picked>", then come back to "<current>"? [y / n=rewind]`: `y` resets only the picked step and returns to the current one after it, leaving the in-between steps' status untouched (events `rerun` / `rerun_return`, each with the pending `return_stack`, so a `resume` after an abort during the re-run picks the re-run step up and still comes back); `n` = the rewind
 - `[j]` jump — jump **forward** to a later step; the current step through the target are recorded as **skipped** (⏭) in the report, execution resumes at the target; not offered on the last step. Startup equivalent: `run --from-step <step>`
-- `[r]` rollback — run *this step's* `rollback`, stay on the step. Sidecar/manual rollback is operator-driven per entry: `↵` done — I ran it · `p` paste into pane (no Enter) · `c` copy · `v` verify its `expect` · `s` skip · `a` abort rollback; commands are `${VAR}`-resolved and the report records completed / partial / NOT executed (never an assumed success). Only non-sidecar spawn-own `sessions:` runs send rollback commands via tmux. When this step has no rollback of its own, offers the **nearest upstream** step's rollback instead (needs chain first, else document order; only completed steps qualify).
+- `[r]` rollback — preview + `Run this step's rollback? [y/N]` (not asked for a step picked by number on the completion screen); when nothing runs (declined, no rollback anywhere, nearest-upstream declined) the run stays on the step's bar. Otherwise run *this step's* `rollback`, then the run moves on (the step is left not done; the report marks it `↩ rolled back`). The entries are **walked as steps** by the same loop: `[↩ Rollback 1.2 · 3/5]` headings with section labels, `when:` at every level (other environments' entries left out, siblings keep their numbers), `script:` entries, and every gate and key a step has (`type: approval`, `evidence.required` + `[e]`, `confirm:`, `[v]`, `[p]`/`[y]`/`[!]`, `[b]`/`[j]`, `--pic`, `needs:`). An entry has no `[r]`/`[g]`; `q` (or `a`) then `y` at `Abort this rollback? [y/N]` aborts the rest of the rollback. An entry with no `type:` is `manual`; `type: automatic` gets the `↵ send` bar in a non-sidecar spawned-tmux run — samaritan never sends a rollback command without a key. The report lists each entry with its number, outcome (completed / partial / NOT executed overall, never an assumed success), approval, verify checklist, notes and evidence. When this step has no rollback of its own, offers the **nearest upstream** step's rollback instead (needs chain first, else document order; only completed steps qualify).
 - `[g]` global rollback — only when the operation declares a top-level `rollback:`. Previews + runs the consolidated recovery (explicit `rollback.steps` + every **completed** step's rollback in reverse step order — each step's own entries in authored order — when `aggregate_step_rollbacks: true`; ordered by reverse-topological order when `needs` are present) after a single-key `y`, then aborts the operation. After the last step an **All steps done** screen still offers `r`/`g` before the run exits
-- `q` / `quit` / `Ctrl+C` — **aborts** the operation, persists session as `paused` (resumable) and prints a resume hint (`Ctrl+C` saves too — it no longer hard-quits without saving)
+- While the command `[y]`/`[!]` started is not back at its prompt (after "any key: stop waiting"): `!`/`p` ask `Paste anyway? [y/N]` (the paste and Enter would reach the running program), `↵` asks `Mark done anyway? [y/N]` and `s` asks `Skip anyway? [y/N]` (not after a passed verify). Failed-verify `o` needs a non-empty reason: Enter cancels.
+- `q` asks `Abort this run? [y/N]` first (`Abort this rollback?` on a rollback entry; `a` too): `y` aborts, `n` / Enter / any other key returns to the bar unchanged. A stray key after `[y]`'s "any key: stop waiting" lands on the bar, which is why a lone `q` no longer aborts. The typed words `quit` / `abort` (+ Enter) and `Ctrl+C` act at once; closed stdin (piped input that ended) aborts at the question.
+- `q`+`y` / `quit` / `abort` / `Ctrl+C` — **aborts** the operation, persists session as `paused` (resumable) and prints a resume hint (`Ctrl+C` saves too — it no longer hard-quits without saving)
 
 ## Evidence-required gate
 
@@ -268,13 +367,14 @@ renders `**Confirmation (out of band)**: ✅ CONFIRMED by <op> at <time>` +
 `☑️ confirmed` in the "Steps at a glance" table. Not asked on `approval` steps
 or in non-sidecar `automatic` runs.
 
-**Forward gating (`needs`):** before a step whose `needs` aren't all completed (e.g. a dependency was skipped by `[j]` jump or `--from-step`), the run loop warns (`⚠️ This step needs: …`) and prompts `Start anyway? [y=proceed / Enter=go back]`. `y` proceeds (logging a `needs_override` audit event); Enter rewinds to the first unmet dependency. Skipped ≠ completed.
+**Prerequisites (`needs`):** before a step whose `needs` have not completed in this run (skipped by `[j]`, `--from-step` or `s`), the run prints `⛓ This step needs: Step 1: … (skipped)` and asks `Start anyway? [y=start without it / Enter=run Step 1: … first, then come back]`. Enter walks the prerequisite as a normal step (heading `Next : back to Step 3: … (it needs this step)`), then `↪ Back at Step 3`; several run in listed order, each one's own unmet needs first, asked once (events `needs_goto`, then `rerun_return`). Run-once: a completed prerequisite is never walked again (re-run one on purpose with `[b]`). A prerequisite skipped again → the gate asks again, `y` starts without it (`needs_override`). Report notes on both steps (`needs_prerequisite` / `needs_satisfied` / `needs_override`). Works in rollback walks within one rollback list. Skipped ≠ completed.
 
 ## Run artifacts
 
 Each `run`/`resume` writes a black box beside the operation at
 `<op-dir>/.samaritan-runs/<id>/`:
 - `events.jsonl` — append-only event stream
+- `approval` steps fail closed: `approve`+Enter passes; `reject`+Enter **stops the run** (`run_stopped` event, session paused, `resume` asks again; report `Stopped at Step N: … — approval rejected`, outcome `⛔ rejected — run stopped`); `s` skips only with `approval.allow_skip: true`; anything else (bare Enter, typo) asks again; `r`/`g` need Enter on this bar and return to the same approval. Same gate on a `type: approval` rollback entry (reject stops the run too)
 - `report.md` — always-on (always Markdown; HTML via `run --report-format html` or `report --format html`) per-step verification ledger + approval trail; terminal-escape noise is cleaned from captured output and operator-local path prefixes (home `→ ~`, run dir, operation dir) are stripped so it's safe to share. Counts only genuinely completed steps (`Steps completed: N/total`, where total leaves out steps whose `when:` names other environments); an aborted/cancelled run flags where it stopped — an `Aborted at step N: <name>` summary line plus a `🛑 (aborted here — in progress)` marker on the in-progress step's heading
 
 `.samaritan-runs/` is gitignored (force-add to commit a run). Sessions also
@@ -289,6 +389,10 @@ saves its attached pane (`--attach`/`[t]`) as the stable pane id (`%3`) in
 **Resume never resumes blind** (`src/lib/resume-state.ts`, from `events.jsonl`):
 - Earlier steps keep the status they ended with (skipped stays skipped, so
   `needs` still gates; rolled back stays pending), not all "completed".
+- Stopped while a `needs` prerequisite (or a `[b]` re-run-only step) was up:
+  `pendingReturns` reads the last `return_stack`; resume starts on that step
+  (`Then back to Step 3: … (it needs this step).`) and comes back. The steps
+  in between keep their recorded status.
 - `session_start` records the flat step list (`steps: [{label, name}]`).
   `resume` refuses (exit 1) when a recorded step, or the step it resumes at,
   is no longer at the same position (a step added/removed/reordered at or

@@ -1,0 +1,21 @@
+name: E2E Busy Pane
+version: 1.0.0
+description: >-
+  Fixture for the stray-key e2e test: step 1's command waits for input in the
+  pane, so after "any key: stop waiting" the pane is still busy. A stray
+  [!]/[p], Enter or [s] must ask first, and [r] asks before its rollback.
+
+environments:
+  - name: staging
+    description: Staging environment
+    variables: {}
+
+steps:
+  - name: Ask for the release tag
+    type: manual
+    command: "read -p 'Release tag: ' tag; echo TAG=$tag"
+    rollback:
+      - command: echo UNDO_TAG
+  - name: Close out
+    type: manual
+    command: echo BYE_DONE

@@ -1,0 +1,34 @@
+name: Rollback Nested When
+version: 1.0.0
+description: |
+  `when:` on rollback entries at every level. Production-only entries must
+  not reach the staging manual (or the staging row of a multi-environment
+  table), and their siblings keep their authored numbers.
+environments:
+  - name: staging
+    description: Staging
+  - name: production
+    description: Production
+steps:
+  - name: Deploy web server
+    type: manual
+    command: kubectl apply -f web-server.yaml
+    rollback:
+      - name: Restore traffic
+        sub_steps:
+          - name: Drain the canary
+            command: echo prod-only-drain
+            when: [production]
+          - name: Warm the cache
+            command: echo warm-both
+      - name: Page the database owner
+        instruction: prod-only-page
+        when: [production]
+rollback:
+  steps:
+    - name: Restore the plan
+      command: echo restore
+      sub_steps:
+        - name: Production check
+          command: echo prod-only-global
+          when: [production]

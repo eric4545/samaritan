@@ -465,8 +465,15 @@ describe('sidecar e2e (real tmux)', () => {
         // The rollback entry sets no `session:`; it inherits `app` from its
         // step. Before, the sidecar rollback bar offered no [p] at all.
         d.key('r');
-        await d.waitFor('Rollback 1/1', { timeoutMs: 15_000 });
-        await d.waitFor('p paste into pane', { timeoutMs: 15_000 });
+        await d.waitFor("Run this step's rollback? [y/N]", {
+          timeoutMs: 15_000,
+        });
+        d.key('y');
+        // Walked as a step: the step bar's keys, numbered like a step.
+        await d.waitFor('[↩ Rollback 1 · 1/1] MANUAL: Undo in app pane', {
+          timeoutMs: 15_000,
+        });
+        await d.waitFor('p paste', { timeoutMs: 15_000 });
         d.key('p');
         await d.waitFor('undo E2E_RBS_UNDO', {
           pane: appPane,
@@ -481,7 +488,7 @@ describe('sidecar e2e (real tmux)', () => {
           pane: appPane,
           timeoutMs: 15_000,
         });
-        d.enter(); // ↵ done — I ran it
+        d.enter(); // ↵ done
         await d.waitFor('Rollback complete', { timeoutMs: 15_000 });
         // The only step was rolled back: the run ends and writes its log.
         await d.waitFor('Execution Summary', { timeoutMs: 15_000 });
@@ -495,7 +502,7 @@ describe('sidecar e2e (real tmux)', () => {
           .map((l) => JSON.parse(l));
         const shown = events.find(
           (e) =>
-            e.type === 'command_displayed' &&
+            e.type === 'step_start' &&
             e.context === 'rollback' &&
             e.command === 'echo "undo E2E_RBS_UNDO"',
         );
@@ -972,7 +979,9 @@ describe('sidecar e2e (real tmux)', () => {
         d.key('g');
         await d.waitFor('Run global rollback and abort the operation?');
         d.key('y');
-        await d.waitFor('Rollback 1/2: Restore traffic', { timeoutMs: 15_000 });
+        await d.waitFor('[↩ Rollback 1 · 1/2] MANUAL: Restore traffic', {
+          timeoutMs: 15_000,
+        });
 
         // [p] pastes the ${MARK}-resolved command WITHOUT running it.
         d.key('p');
@@ -989,10 +998,10 @@ describe('sidecar e2e (real tmux)', () => {
           pane: work,
           timeoutMs: 15_000,
         });
-        d.enter(); // ↵ done — I ran it
+        d.enter(); // ↵ done
 
-        // Entry 2/2 (aggregated step rollback): paste, run, [v] its expect.
-        await d.waitFor('Rollback 2/2', { timeoutMs: 15_000 });
+        // Entry 2 (aggregated step rollback): paste, run, [v] its expect.
+        await d.waitFor('[↩ Rollback 2 · 2/2]', { timeoutMs: 15_000 });
         d.key('p');
         await d.waitFor('echo "UNDO_DEPLOY E2E_RB_MARK"', {
           pane: work,
@@ -1014,7 +1023,7 @@ describe('sidecar e2e (real tmux)', () => {
         const report = readReport(ws.dir);
         assert.ok(
           report.includes(
-            '- ✅ run by operator: Restore traffic — `echo "GLOBAL_RESTORE E2E_RB_MARK"` (pasted into pane)',
+            '- ✅ run by operator: 1 Restore traffic — `echo "GLOBAL_RESTORE E2E_RB_MARK"` (pasted into pane)',
           ),
           report,
         );
@@ -1062,7 +1071,9 @@ describe('sidecar e2e (real tmux)', () => {
         d.key('r');
         await d.waitFor('Roll back which step?');
         d.type('1');
-        await d.waitFor('Rollback 1/1: Undo deploy', { timeoutMs: 15_000 });
+        await d.waitFor('[↩ Rollback 1 · 1/1] MANUAL: Undo deploy', {
+          timeoutMs: 15_000,
+        });
         d.key('s'); // skip it → rollback NOT complete
         await d.waitFor(
           'Rollback NOT complete — 0/1 step(s) confirmed run, 1 skipped',
@@ -1137,6 +1148,234 @@ describe('sidecar e2e (real tmux)', () => {
   );
 
   it(
+    'needs: the prerequisite runs first in the same pane, the step comes back, abort → resume comes back too',
+    { skip, timeout: 180_000 },
+    async () => {
+      const ws = workspace('e2e-needs.yaml');
+      const d = TmuxDriver.create({ split: true });
+      try {
+        const work = d.work as string;
+        // Start at Step 3: the derivation (Step 1) is recorded as skipped.
+        d.type(
+          launch(
+            ws.dir,
+            `run ${ws.op} --env staging --attach ${work} --from-step 3`,
+          ),
+        );
+        await d.waitFor('This step needs: Step 1: Derive service name', {
+          timeoutMs: 40_000,
+        });
+        await d.waitFor('Enter=run Step 1: Derive service name first');
+        d.enter();
+        await d.waitFor(
+          'Next     : back to Step 3: Update service (it needs this step)',
+          { timeoutMs: 15_000 },
+        );
+        await d.waitFor(/↵ done .*\? more/);
+        // Abort while the prerequisite is up.
+        await d.quit();
+        const aborted = await d.waitFor(RESUME_HINT, { timeoutMs: 15_000 });
+        const sessionId = (aborted.match(RESUME_HINT) as RegExpMatchArray)[1];
+
+        d.type(launch(ws.dir, `resume ${sessionId}`));
+        await d.waitFor('Resuming at Step 1: Derive service name', {
+          timeoutMs: 30_000,
+        });
+        await d.waitFor(
+          'Then back to Step 3: Update service (it needs this step).',
+        );
+        await d.waitFor(/↵ done .*\? more/, { timeoutMs: 15_000 });
+        // Run the derivation in the work pane: it sets SERVICE_NAME there.
+        d.key('p');
+        await d.waitFor('[y] to run it', { timeoutMs: 15_000 });
+        d.key('y');
+        await d.waitFor('✅ contains: derived web-blue', { timeoutMs: 15_000 });
+        d.enter();
+        await d.waitFor('Back at Step 3: Update service.', {
+          timeoutMs: 15_000,
+        });
+        await d.waitFor(/\[Step 3 · \d+\/\d+\][\s\S]*\? more/, {
+          timeoutMs: 15_000,
+        });
+        // The variable reached this step through the pane's shell.
+        d.key('p');
+        await d.waitFor('[y] to run it', { timeoutMs: 15_000 });
+        d.key('y');
+        await d.waitFor('✅ contains: updating web-blue', {
+          timeoutMs: 15_000,
+        });
+        await sleep(ENTER_DEBOUNCE_MS + 100);
+        d.enter();
+        await d.waitFor('Session resumed and completed', {
+          timeoutMs: 20_000,
+        });
+
+        const report = readReport(ws.dir);
+        assert.ok(report.includes('Steps completed: 2/3'), report);
+        assert.ok(
+          report.includes('⛓ Run first: Step 3: Update service needs it'),
+          report,
+        );
+        assert.ok(
+          report.includes('⛓ Its needs ran first: Step 1: Derive service name'),
+          report,
+        );
+        const events = readFileSync(
+          findFile(ws.dir, 'events.jsonl') as string,
+          'utf8',
+        );
+        // Run-once: the derivation completed exactly once.
+        assert.strictEqual(
+          events
+            .trim()
+            .split('\n')
+            .map((l) => JSON.parse(l))
+            .filter((e) => e.type === 'step_complete' && e.step === 0).length,
+          1,
+        );
+      } finally {
+        d.kill();
+        ws.cleanup();
+      }
+    },
+  );
+
+  it(
+    'needs: y at the gate starts the step without its prerequisite, which never runs',
+    { skip, timeout: 120_000 },
+    async () => {
+      const ws = workspace('e2e-needs.yaml');
+      const d = TmuxDriver.create({ split: true });
+      try {
+        const work = d.work as string;
+        d.type(
+          launch(
+            ws.dir,
+            `run ${ws.op} --env staging --attach ${work} --from-step 3`,
+          ),
+        );
+        await d.waitFor('Enter=run Step 1: Derive service name first', {
+          timeoutMs: 40_000,
+        });
+        // The gate reads a line on a TTY too: `y` then Enter.
+        d.type('y');
+        await d.waitFor(/\[Step 3 · \d+\/\d+\][\s\S]*\? more/, {
+          timeoutMs: 15_000,
+        });
+        // Without the derivation the variable is unset in the pane.
+        d.key('p');
+        await d.waitFor('[y] to run it', { timeoutMs: 15_000 });
+        d.key('y');
+        await d.waitFor(/SERVICE_NAME: parameter (null or )?not set/, {
+          pane: work,
+          timeoutMs: 15_000,
+        });
+        await d.waitFor('Assertion failed', { timeoutMs: 15_000 });
+        d.enter(); // back to the step bar
+        await d.waitFor('Back to the step', { timeoutMs: 15_000 });
+        await sleep(ENTER_DEBOUNCE_MS + 100);
+        await d.quit();
+        await d.waitFor(RESUME_HINT, { timeoutMs: 15_000 });
+
+        const report = readReport(ws.dir);
+        assert.ok(
+          report.includes(
+            '⚠️ Started without its needs: Step 1: Derive service name',
+          ),
+          report,
+        );
+        const events = readFileSync(
+          findFile(ws.dir, 'events.jsonl') as string,
+          'utf8',
+        )
+          .trim()
+          .split('\n')
+          .map((l) => JSON.parse(l));
+        assert.ok(
+          !events.some((e) => e.type === 'step_start' && e.step === 0),
+          'the prerequisite never started',
+        );
+        assert.ok(!events.some((e) => e.action === 'needs_goto'));
+      } finally {
+        d.kill();
+        ws.cleanup();
+      }
+    },
+  );
+
+  it(
+    'needs in a rollback list: [r] → skip the derivation → the undo entry walks it first in the same pane, then comes back',
+    { skip, timeout: 180_000 },
+    async () => {
+      const ws = workspace('e2e-needs-rollback.yaml');
+      const d = TmuxDriver.create({ split: true });
+      try {
+        const work = d.work as string;
+        d.type(launch(ws.dir, `run ${ws.op} --env staging --attach ${work}`));
+        await d.waitFor('Deploy the new version.', { timeoutMs: 40_000 });
+        d.enter(); // the step has no command: ↵ completes it
+        await d.waitFor('All steps done.', { timeoutMs: 15_000 });
+        d.key('r');
+        await d.waitFor('Roll back which step?');
+        d.type('1');
+        await d.waitFor('MANUAL: Derive service name', { timeoutMs: 15_000 });
+        d.key('s'); // skip the derivation entry
+        await d.waitFor(
+          'This step needs: Rollback 1: Derive service name (skipped)',
+          { timeoutMs: 15_000 },
+        );
+        await d.waitFor('Enter=run Rollback 1: Derive service name first');
+        d.enter();
+        await d.waitFor(
+          /\[↩ Rollback 1 · \d+\/\d+\] MANUAL: Derive service name[\s\S]*back to Rollback 2: Undo the deploy/,
+          { timeoutMs: 15_000 },
+        );
+        d.key('p');
+        await d.waitFor('[y] to run it', { timeoutMs: 15_000 });
+        d.key('y');
+        await d.waitFor('✅ contains: derived web-blue', { timeoutMs: 15_000 });
+        d.enter();
+        await d.waitFor('Back at Rollback 2: Undo the deploy.', {
+          timeoutMs: 15_000,
+        });
+        // The variable the derivation set reached the undo through the pane.
+        d.key('p');
+        await d.waitFor(/\[y\] to run it[\s\S]*\[y\] to run it/, {
+          timeoutMs: 15_000,
+        });
+        d.key('y');
+        await d.waitFor('✅ contains: undoing web-blue', { timeoutMs: 15_000 });
+        await sleep(ENTER_DEBOUNCE_MS + 100);
+        d.enter();
+        await d.waitFor('Rollback complete', { timeoutMs: 15_000 });
+        await d.waitFor(/All steps done\.[\s\S]*All steps done\./, {
+          timeoutMs: 15_000,
+        });
+        await sleep(ENTER_DEBOUNCE_MS + 100);
+        d.enter();
+        await d.waitFor('Operation completed successfully', {
+          timeoutMs: 15_000,
+        });
+
+        const report = readReport(ws.dir);
+        assert.ok(
+          report.includes(
+            '⛓ Its needs ran first: Rollback 1: Derive service name',
+          ),
+          report,
+        );
+        assert.ok(
+          report.includes('⛓ Run first: Rollback 2: Undo the deploy needs it'),
+          report,
+        );
+      } finally {
+        d.kill();
+        ws.cleanup();
+      }
+    },
+  );
+
+  it(
     'rollback [p] then [y]: Enter sent for the rollback entry, auto-verified, credited in the report',
     { skip, timeout: 120_000 },
     async () => {
@@ -1153,7 +1392,9 @@ describe('sidecar e2e (real tmux)', () => {
         d.key('r');
         await d.waitFor('Roll back which step?');
         d.type('1');
-        await d.waitFor('Rollback 1/1: Undo deploy', { timeoutMs: 15_000 });
+        await d.waitFor('[↩ Rollback 1 · 1/1] MANUAL: Undo deploy', {
+          timeoutMs: 15_000,
+        });
         d.key('p');
         await d.waitFor('[y] to run it', { timeoutMs: 15_000 });
         d.key('y');
@@ -1284,6 +1525,221 @@ describe('sidecar e2e (real tmux)', () => {
           !/> z/.test(d.capture()),
           'the stop key must not leak into the next prompt',
         );
+      } finally {
+        d.kill();
+        ws.cleanup();
+      }
+    },
+  );
+
+  it(
+    'q after "stop waiting" only asks: n / Enter / any key keep the run, y aborts (resumable), Ctrl+C at the wait still saves',
+    { skip, timeout: 150_000 },
+    async () => {
+      // Operator feedback on a sidecar run: a key pressed to stop waiting,
+      // then `q`, ended the run with no prompt. A single `q` now asks first.
+      const ws = workspace('e2e-slow-run.yaml');
+      const d = TmuxDriver.create({ split: true });
+      const count = (s: string, re: RegExp): number =>
+        (s.match(re) ?? []).length;
+      const ASKED = /Abort this run\? \[y\/N\]/g;
+      const DECLINED = /Not aborted — back at the step/g;
+      const events = (): Array<Record<string, any>> => {
+        const path = findFile(ws.dir, 'events.jsonl') as string;
+        return readFileSync(path, 'utf8')
+          .trim()
+          .split('\n')
+          .map((l) => JSON.parse(l));
+      };
+      try {
+        const work = d.work as string;
+        d.type(launch(ws.dir, `run ${ws.op} --env staging --attach ${work}`));
+        await d.waitFor('Slow rollout', { timeoutMs: 40_000 });
+        d.key('p');
+        await d.waitFor('[y] to run it', { timeoutMs: 15_000 });
+        d.key('y');
+        await d.waitFor('Running… verify follows', { timeoutMs: 15_000 });
+        d.key(' '); // stop waiting while the command still runs
+        await d.waitFor('Stopped waiting', { timeoutMs: 15_000 });
+
+        // q then n, q then Enter, q then any other key: back at the bar.
+        for (const [k, answer] of [
+          [1, 'n'],
+          [2, 'Enter'],
+          [3, 'x'],
+        ] as const) {
+          d.key('q');
+          await d.waitFor((s) => count(s, ASKED) === k);
+          if (answer === 'Enter') d.enter();
+          else d.key(answer);
+          await d.waitFor((s) => count(s, DECLINED) === k);
+        }
+        assert.ok(!d.capture().includes('aborted by operator'));
+        assert.ok(
+          !events().some((e) => e.type === 'session_end'),
+          'the run is still going',
+        );
+
+        // Run state unchanged: the same step, and its command verifies.
+        await d.waitFor(/^SLOW_DONE$/m, { pane: work, timeoutMs: 20_000 });
+        d.key('v');
+        await d.waitFor('✅ contains: SLOW_DONE', { timeoutMs: 15_000 });
+        assert.strictEqual(
+          events().filter((e) => e.type === 'step_start').length,
+          1,
+        );
+
+        // q then y: aborted, recorded, resumable.
+        await d.quit();
+        const aborted = await d.waitFor(RESUME_HINT, { timeoutMs: 15_000 });
+        const id = RESUME_HINT.exec(aborted)?.[1] as string;
+        assert.ok(aborted.includes('Execution aborted by operator'));
+        assert.strictEqual(
+          events().find((e) => e.type === 'session_end')?.status,
+          'cancelled',
+        );
+        assert.match(
+          readReport(ws.dir),
+          /^- Aborted at Step 1: Slow rollout$/m,
+        );
+
+        // Ctrl+C at the wait is unchanged: saves and aborts, no question.
+        d.type('clear');
+        d.type(launch(ws.dir, `resume ${id}`));
+        await d.waitFor(/Resuming at Step [\s\S]*\? more/, {
+          timeoutMs: 40_000,
+        });
+        d.key('p');
+        await d.waitFor('[y] to run it', { timeoutMs: 15_000 });
+        d.key('y');
+        await d.waitFor('Running… verify follows', { timeoutMs: 15_000 });
+        tmux(['send-keys', '-t', d.main, 'C-c']);
+        await d.waitFor(RESUME_HINT, { timeoutMs: 15_000 });
+        assert.ok(!d.capture().includes('Abort this run?'));
+      } finally {
+        d.kill();
+        ws.cleanup();
+      }
+    },
+  );
+
+  it(
+    'a stray key while the command still runs: [!] / ↵ / s ask first, [r] asks before its rollback, nothing reaches the program',
+    { skip, timeout: 120_000 },
+    async () => {
+      // A program waiting for input after "any key: stop waiting": a stray
+      // `!` pasted the command into it and pressed Enter, so the program
+      // took the command text as its answer.
+      const ws = workspace('e2e-busy-pane.yaml');
+      const d = TmuxDriver.create({ split: true });
+      const count = (s: string, re: RegExp): number =>
+        (s.match(re) ?? []).length;
+      const events = (): Array<Record<string, any>> =>
+        readFileSync(findFile(ws.dir, 'events.jsonl') as string, 'utf8')
+          .trim()
+          .split('\n')
+          .map((l) => JSON.parse(l));
+      try {
+        const work = d.work as string;
+        d.type(launch(ws.dir, `run ${ws.op} --env staging --attach ${work}`));
+        await d.waitFor('Ask for the release tag', { timeoutMs: 40_000 });
+        d.key('!');
+        await d.waitFor('Release tag:', { pane: work, timeoutMs: 15_000 });
+        await d.waitFor('Running…', { timeoutMs: 15_000 });
+        d.key(' '); // stop waiting: the program still waits for input
+        await d.waitFor('Stopped waiting', { timeoutMs: 15_000 });
+
+        // [!] again: asks; any other key = nothing pasted.
+        d.key('!');
+        await d.waitFor('Paste anyway? [y/N]', { timeoutMs: 15_000 });
+        d.key(' ');
+        await d.waitFor('Nothing pasted', { timeoutMs: 15_000 });
+        // ↵ and s ask too; n / any key = back at the step.
+        await sleep(ENTER_DEBOUNCE_MS + 100);
+        d.enter();
+        await d.waitFor('Mark done anyway? [y/N]', { timeoutMs: 15_000 });
+        d.key('n');
+        await d.waitFor(
+          (s) => count(s, /Back to the step\. Wait for it/g) === 1,
+        );
+        d.key('s');
+        await d.waitFor('Skip anyway? [y/N]', { timeoutMs: 15_000 });
+        d.key('x');
+        await d.waitFor(
+          (s) => count(s, /Back to the step\. Wait for it/g) === 2,
+        );
+        // [r] previews the step's rollback and asks.
+        d.key('r');
+        await d.waitFor("Run this step's rollback? [y/N]", {
+          timeoutMs: 15_000,
+        });
+        assert.ok(d.capture().includes('$ echo UNDO_TAG'));
+        d.key('n');
+        await d.waitFor('Rollback not started', { timeoutMs: 15_000 });
+
+        // The program got nothing; the run state did not move.
+        assert.strictEqual(
+          count(d.capture(work), /read -p/g),
+          1,
+          'the command was not pasted into the running program',
+        );
+        const types = events().map((e) => e.type);
+        for (const t of ['step_complete', 'step_skip', 'rollback_start'])
+          assert.ok(!types.includes(t), `no ${t}`);
+        assert.ok(!d.capture(work).includes('UNDO_TAG\n'));
+
+        // Answer the program: the pane is back at its prompt, nothing asks.
+        d.type('v1.2.3', work);
+        await d.waitFor(/^TAG=v1\.2\.3$/m, { pane: work, timeoutMs: 15_000 });
+        await sleep(ENTER_DEBOUNCE_MS + 100);
+        d.enter();
+        await d.waitFor('Close out', { timeoutMs: 15_000 });
+        d.key('!');
+        await d.waitFor(/^BYE_DONE$/m, { pane: work, timeoutMs: 15_000 });
+        assert.strictEqual(count(d.capture(), /Mark done anyway\?/g), 1);
+        assert.strictEqual(count(d.capture(), /Paste anyway\?/g), 1);
+      } finally {
+        d.kill();
+        ws.cleanup();
+      }
+    },
+  );
+
+  it(
+    'failed verify: o then a bare Enter does not override; a reason does',
+    { skip, timeout: 90_000 },
+    async () => {
+      const ws = workspace('e2e-override.yaml');
+      const d = TmuxDriver.create({ split: true });
+      const overrides = (): Array<Record<string, any>> =>
+        readFileSync(findFile(ws.dir, 'events.jsonl') as string, 'utf8')
+          .trim()
+          .split('\n')
+          .map((l) => JSON.parse(l))
+          .filter((e) => e.action === 'override');
+      try {
+        const work = d.work as string;
+        d.type(launch(ws.dir, `run ${ws.op} --env staging --attach ${work}`));
+        await d.waitFor('Check web-server health', { timeoutMs: 40_000 });
+        d.key('!');
+        await d.waitFor('o=override with reason', { timeoutMs: 20_000 });
+        d.key('o');
+        await d.waitFor('Reason for override (Enter = cancel):');
+        d.enter(); // a stray Enter: no reason, no override
+        await d.waitFor('No reason given — not overridden.');
+        assert.strictEqual(overrides().length, 0);
+        await d.waitFor(/o=override with reason[\s\S]*o=override with reason/);
+        d.key('o');
+        await d.waitFor(
+          /Reason for override[\s\S]*Reason for override \(Enter = cancel\): $/m,
+        );
+        d.type('degraded is expected during the drill');
+        await d.waitFor('Override accepted.');
+        const [ov] = overrides();
+        assert.strictEqual(ov?.reason, 'degraded is expected during the drill');
+        await d.quit();
+        await d.waitFor(RESUME_HINT, { timeoutMs: 15_000 });
+        assert.match(readReport(ws.dir), /OVERRIDDEN/);
       } finally {
         d.kill();
         ws.cleanup();
@@ -1660,6 +2116,12 @@ describe('sidecar e2e (real tmux)', () => {
         d.type('approve');
         await d.waitFor('Rationale (optional)');
         d.enter();
+        // Both steps completed (the evidence-required one used to stay
+        // `waiting`), so the one with a rollback is offered on the
+        // completion screen: finish from there.
+        await d.waitFor('All steps done.', { timeoutMs: 20_000 });
+        await sleep(ENTER_DEBOUNCE_MS + 100);
+        d.enter();
         await d.waitFor('Report:', { timeoutMs: 20_000 });
 
         const report = readReport(ws.dir);
@@ -1887,7 +2349,7 @@ describe('sidecar e2e (real tmux)', () => {
         await d.waitFor('Description (optional');
         d.enter();
         await evidenceRecorded(d, 1);
-        d.key('q');
+        await d.quit();
         const aborted = await d.waitFor(RESUME_HINT);
         const sessionId = aborted.match(RESUME_HINT)?.[1] as string;
         const [stored] = readdirSync(runEvidenceDir(ws.dir));
@@ -1916,7 +2378,7 @@ describe('sidecar e2e (real tmux)', () => {
         await sleep(ENTER_DEBOUNCE_MS + 100);
         d.enter();
         await d.waitFor('This step requires evidence (screenshot)');
-        d.key('q');
+        await d.quit();
         await d.waitFor(RESUME_HINT); // screen was cleared: this run's hint
         assert.ok(
           !readReport(ws.dir).includes('**Evidence**'),
@@ -2012,7 +2474,7 @@ describe('sidecar e2e (real tmux)', () => {
 
         // Abort on step 2, resume: the confirmation is in the log, not asked again.
         await d.waitFor('Close out');
-        d.key('q');
+        await d.quit();
         const aborted = await d.waitFor(RESUME_HINT, { timeoutMs: 20_000 });
         const id = RESUME_HINT.exec(aborted)?.[1] as string;
         d.type('clear');
@@ -2185,6 +2647,48 @@ describe('sidecar e2e (real tmux)', () => {
         );
         const report = readReport(ws.dir);
         assert.ok(report.includes('Steps completed: 5/5'), report);
+      } finally {
+        d.kill();
+        ws.cleanup();
+      }
+    },
+  );
+  it(
+    'approval bar on a TTY: ↵ is not a decision, reject is typeable and stops the run',
+    { skip, timeout: 120_000 },
+    async () => {
+      const ws = workspace('e2e-approval.yaml');
+      const d = TmuxDriver.create();
+      try {
+        d.type(launch(ws.dir, `run ${ws.op} --env staging --mode manual`));
+        await d.waitFor('APPROVAL: Change window approval', {
+          timeoutMs: 40_000,
+        });
+        await d.waitFor('reject (stops the run)', { timeoutMs: 15_000 });
+        // A bare Enter used to skip the approval and run the next step.
+        d.enter();
+        await d.waitFor('Not a decision: type approve or reject', {
+          timeoutMs: 15_000,
+        });
+        // `r` used to fire rollback on the first letter of `reject`.
+        d.type('reject');
+        await d.waitFor('Rationale (optional)', { timeoutMs: 15_000 });
+        d.type('window closed');
+        await d.waitFor('Approval rejected at Step 1: Change window approval', {
+          timeoutMs: 15_000,
+        });
+        await d.waitFor('Run aborted', { timeoutMs: 15_000 });
+        const screen = d.capture();
+        assert.ok(
+          !screen.includes('E2E_APPROVAL_DESTRUCTIVE'),
+          'the step after a rejected approval never shows',
+        );
+        assert.ok(!screen.includes('Initiating rollback'), screen);
+        const report = readReport(ws.dir);
+        assert.match(
+          report,
+          /- Stopped at Step 1: Change window approval — approval rejected/,
+        );
       } finally {
         d.kill();
         ws.cleanup();

@@ -66,6 +66,39 @@ describe('tool registry', () => {
     );
   });
 
+  it('sameTool: programs one profile describes, also after other profiles add to one of them', () => {
+    // `cat` is also a file printer and `head` also has its own option spec:
+    // the merged profiles differ, the shared file-reads profile still counts.
+    assert.ok(BUILTIN_TOOLS.sameTool(cmd('cat a'), cmd('ls -l a')));
+    assert.ok(BUILTIN_TOOLS.sameTool(cmd('head -n 5 a'), cmd('ls -l a')));
+    assert.ok(
+      BUILTIN_TOOLS.sameTool(cmd('kubectl get pods'), cmd('oc get pods')),
+    );
+    assert.ok(!BUILTIN_TOOLS.sameTool(cmd('cat a'), cmd('kubectl get pods')));
+    assert.ok(!BUILTIN_TOOLS.sameTool(cmd('nope a'), cmd('nope b')));
+    const team = BUILTIN_TOOLS.with([toolProfile({ binaries: ['kubectl'] })]);
+    assert.ok(team.sameTool(cmd('kubectl get pods'), cmd('oc get pods')));
+  });
+
+  it('showsContent: an invocation that hides its input prints nothing', () => {
+    assert.ok(BUILTIN_TOOLS.showsContent(cmd('grep KEY app.env')));
+    assert.ok(!BUILTIN_TOOLS.showsContent(cmd('grep -q KEY app.env')));
+    assert.ok(!BUILTIN_TOOLS.showsContent(cmd('grep -l KEY app.env')));
+  });
+
+  it('isInert: prints or tests and changes nothing (echo, jq), sleep is not', () => {
+    assert.ok(BUILTIN_TOOLS.isInert(cmd('echo "${ACTIVE:?}"')));
+    assert.ok(BUILTIN_TOOLS.isInert(cmd("printf '%s\\n' web")));
+    assert.ok(BUILTIN_TOOLS.isInert(cmd('jq -r .name')));
+    assert.ok(!BUILTIN_TOOLS.isInert(cmd('sleep 30')));
+    assert.ok(!BUILTIN_TOOLS.isInert(cmd('kubectl get pods')));
+    const team = BUILTIN_TOOLS.with([
+      { id: 'web-ctl', binaries: ['web-ctl'], inert: ['version'] },
+    ]);
+    assert.ok(team.isInert(cmd('web-ctl version', team)));
+    assert.ok(!team.isInert(cmd('web-ctl deploy', team)));
+  });
+
   it('a team profile extends a built-in one: lists add, unset settings keep', () => {
     const tools = BUILTIN_TOOLS.with([
       toolProfile({

@@ -16,10 +16,13 @@ export interface PendingPaste {
   backend: CaptureBackend;
   sessionName: string;
   command: string;
-  /** Flat step index the paste was made on. */
-  step: number;
-  /** Rollback context (`step` / `global`) when pasted from a rollback. */
-  context?: string;
+  /**
+   * The step or rollback entry the paste was made on (`step:3`,
+   * `rollback:2:0`): the same key `[y]` pins its armed Enter to.
+   */
+  where: string;
+  /** Its name, for the "still has the paste from …" warning. */
+  name: string;
 }
 
 /**

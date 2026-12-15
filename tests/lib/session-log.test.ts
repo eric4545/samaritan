@@ -569,3 +569,138 @@ describe('foldEvents — [y] Enter sent from samaritan', () => {
     assert.strictEqual(rollbacks[0].commands[0].enterSent, true);
   });
 });
+
+describe('foldEvents — a rollback walked as steps', () => {
+  const rb = (
+    type: string,
+    index: number,
+    extra: Record<string, unknown> = {},
+  ) => ev({ type, step: 0, index, context: 'rollback', ...extra });
+
+  it('one record per entry, by index; entry events never touch the step', () => {
+    const { steps, rollbacks } = foldEvents([
+      ev({ type: 'step_start', step: 0, label: '1', name: 'Deploy' }),
+      ev({ type: 'rollback_start', step: 0, context: 'rollback' }),
+      rb('step_start', 0, { label: '1', name: 'Restore', section: true }),
+      rb('step_complete', 0),
+      rb('step_start', 2, {
+        label: '1.2',
+        name: 'Undo',
+        command: 'echo undo',
+        session: 'tmux pane w:0.0',
+      }),
+      rb('user_input', 2, { action: 'note', notes: 'first try' }),
+      // [b] back inside the rollback: the re-run replaces the attempt.
+      rb('step_start', 2, { label: '1.2', name: 'Undo', command: 'echo undo' }),
+      rb('assert_result', 2, {
+        pass: true,
+        checks: [{ pass: true, type: 'contains', expected: 'undo' }],
+        output: 'undo',
+      }),
+      rb('evidence_captured', 2, {
+        evidence_id: 'e1',
+        evidence_type: 'text',
+        content: 'restored',
+      }),
+      rb('step_complete', 2),
+      rb('rollback_step', 2, { outcome: 'executed', verified: true }),
+      // [j] over entry 3: never started.
+      rb('step_skip', 3, { label: '2', name: 'Purge' }),
+      rb('step_start', 4, { label: '3', name: 'Sign-off' }),
+      rb('user_input', 4, { action: 'rejected', actor: 'alice' }),
+      rb('rollback_step', 4, { outcome: 'rejected' }),
+      ev({
+        type: 'rollback_complete',
+        step: 0,
+        context: 'rollback',
+        status: 'partial',
+      }),
+    ]);
+    assert.strictEqual(steps.length, 1);
+    assert.deepStrictEqual(steps[0].notes, []);
+    assert.deepStrictEqual(steps[0].evidence, []);
+    assert.strictEqual(steps[0].status, 'pending');
+
+    const entries = rollbacks[0].commands;
+    assert.deepStrictEqual(
+      entries.map((c) => [c.label, c.outcome, c.section ?? false]),
+      [
+        ['1', undefined, true],
+        ['1.2', 'executed', false],
+        ['2', 'skipped', false],
+        ['3', 'rejected', false],
+      ],
+    );
+    const undo = entries[1];
+    assert.strictEqual(undo.notes, undefined, 'the re-run replaced it');
+    assert.strictEqual(undo.verification?.pass, true);
+    assert.strictEqual(undo.verified, true);
+    assert.deepStrictEqual(
+      undo.evidence?.map((e) => e.content),
+      ['restored'],
+    );
+    assert.strictEqual(entries[3].approval?.approved, false);
+  });
+});
+
+describe('foldEvents: notes from the needs gate', () => {
+  it('folds needs_prerequisite / needs_satisfied / needs_override as step notes', () => {
+    const { steps } = foldEvents([
+      ev({ type: 'step_start', step: 0, name: 'derive' }),
+      ev({
+        type: 'user_input',
+        step: 0,
+        action: 'needs_prerequisite',
+        notes: '⛓ Run first: Step 3: update needs it',
+      }),
+      ev({ type: 'step_complete', step: 0 }),
+      ev({ type: 'step_start', step: 2, name: 'update' }),
+      ev({
+        type: 'user_input',
+        step: 2,
+        action: 'needs_satisfied',
+        notes: '⛓ Its needs ran first: Step 1: derive',
+      }),
+      ev({ type: 'step_start', step: 3, name: 'verify' }),
+      ev({
+        type: 'user_input',
+        step: 3,
+        action: 'needs_override',
+        notes: '⚠️ Started without its needs: Step 1: derive (skipped)',
+      }),
+    ]);
+    assert.deepStrictEqual(
+      steps.map((s) => s.notes),
+      [
+        ['⛓ Run first: Step 3: update needs it'],
+        ['⛓ Its needs ran first: Step 1: derive'],
+        ['⚠️ Started without its needs: Step 1: derive (skipped)'],
+      ],
+    );
+  });
+
+  it('folds them onto a rollback entry too', () => {
+    const { rollbacks } = foldEvents([
+      ev({ type: 'rollback_start', step: 1, context: 'rollback' }),
+      ev({
+        type: 'step_start',
+        step: 1,
+        index: 1,
+        label: '2',
+        name: 'undo',
+        context: 'rollback',
+      }),
+      ev({
+        type: 'user_input',
+        step: 1,
+        index: 1,
+        action: 'needs_satisfied',
+        notes: '⛓ Its needs ran first: Rollback 1: derive',
+        context: 'rollback',
+      }),
+    ]);
+    assert.deepStrictEqual(rollbacks[0].commands.at(-1)?.notes, [
+      '⛓ Its needs ran first: Rollback 1: derive',
+    ]);
+  });
+});

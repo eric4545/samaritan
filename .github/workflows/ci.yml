@@ -122,6 +122,33 @@ jobs:
     - name: Run linting
       run: npx @biomejs/biome check .
 
+  # Lean proofs of the core algorithms (formal/). `lake build` fails if any
+  # proof breaks; the vectors must be what the proved models compute, and
+  # `npm test` (tests/formal/) checks the TypeScript against them.
+  formal:
+    name: Formal proofs (Lean)
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v5
+
+    - name: Install elan (the toolchain comes from formal/lean-toolchain)
+      run: |
+        curl -sSfL https://raw.githubusercontent.com/leanprover/elan/v4.5.0/elan-init.sh -o /tmp/elan-init.sh
+        sh /tmp/elan-init.sh -y --default-toolchain none
+        echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+    - name: Check the proofs
+      working-directory: formal
+      run: lake build
+
+    - name: Vectors are up to date
+      working-directory: formal
+      run: |
+        lake exe vectors
+        git diff --exit-code -- vectors/
+
   validate-examples:
     runs-on: ubuntu-latest
 

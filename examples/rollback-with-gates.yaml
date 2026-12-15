@@ -1,0 +1,55 @@
+name: Rollback With Gates
+version: 1.0.0
+description: |
+  Approvals fail closed, and a rollback entry is walked like a step.
+  The change-window approval cannot be skipped: approve continues, reject
+  stops the run (resume asks again). The smoke-test sign-off may be skipped
+  (approval.allow_skip). The deploy's rollback has a section with
+  sub-steps (one only for production), a script entry, an entry that needs
+  evidence, and an approval before the destructive purge.
+
+environments:
+  - name: staging
+    description: Staging environment
+    variables:
+      NAMESPACE: web-staging
+  - name: production
+    description: Production environment
+    variables:
+      NAMESPACE: web-prod
+
+steps:
+  - name: Change window approval
+    type: approval
+    instruction: Confirm the change window is open (OPS-0000) before deploying.
+
+  - name: Deploy web server
+    command: kubectl apply -f deployment.yaml -n ${NAMESPACE}
+    expect:
+      contains: deployment.apps/web-server
+    rollback:
+      - name: Restore traffic
+        sub_steps:
+          - name: Drain the canary
+            command: kubectl scale deployment/web-canary --replicas=0 -n ${NAMESPACE}
+            when: [production]
+          - name: Undo the rollout
+            command: kubectl rollout undo deployment/web-server -n ${NAMESPACE}
+            expect:
+              contains: rolled back
+      - name: Collect the restore log
+        script: scripts/rollback.sh
+        evidence:
+          required: true
+          types: [command_output]
+      - name: Owner sign-off before purging
+        type: approval
+        instruction: The service owner approves purging the cache.
+      - name: Purge the cache
+        command: kubectl exec deploy/web-server -n ${NAMESPACE} -- cache purge --all
+
+  - name: Smoke-test sign-off
+    type: approval
+    instruction: QA signs off the smoke test, or skip it when QA is not on shift.
+    approval:
+      allow_skip: true

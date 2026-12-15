@@ -1,0 +1,65 @@
+# Clean under ./samaritan.config.yaml. Try breaking it, then run
+#   samaritan lint examples/lint/review-checks/create-cache-stack.yaml
+# - expect UPDATE_COMPLETE on "Read the stack status"  → expect/verb-token
+# - write --filter on "List the cache nodes"           → cmd/unknown-option
+# - drop the expect from "List the cache nodes"        → flow/read-without-verify
+# - copy "Read the stack status" right after itself    → flow/duplicate-command
+# - add a step `cat /etc/web-server/db.vault`          → shell/secret-printed
+# - drop the rollback from "Create the cache stack"    → step/restricted
+name: Create Web Server Cache Stack
+version: 1.0.0
+description: Create the web-server cache stack and check it came up
+author: ops@example.com
+category: deployment
+
+environments:
+  - name: staging
+    description: Staging account
+    variables:
+      REGION: us-east-1
+      STACK: web-server-cache-staging
+  - name: production
+    description: Production account
+    variables:
+      REGION: us-east-1
+      STACK: web-server-cache-production
+
+steps:
+  - name: Check the account
+    type: manual
+    command: aws sts get-caller-identity --region ${REGION} --no-cli-pager
+    expect:
+      contains: '123456789012'
+
+  - name: Create the cache stack
+    type: manual
+    command: |
+      aws cloudformation create-stack --stack-name ${STACK} \
+        --template-url https://example.com/templates/web-server-cache.yaml \
+        --region ${REGION} --no-cli-pager
+    confirm: The stack appears in the console as CREATE_IN_PROGRESS
+    rollback:
+      - command: aws cloudformation delete-stack --stack-name ${STACK} --region ${REGION} --no-cli-pager
+        confirm: The stack is gone from the console
+
+  - name: Wait for the stack
+    type: manual
+    command: aws cloudformation wait stack-create-complete --stack-name ${STACK} --region ${REGION} --no-cli-pager
+    confirm: The command returned without an error
+
+  - name: Read the stack status
+    type: manual
+    command: |
+      aws cloudformation describe-stacks --stack-name ${STACK} --region ${REGION} \
+        --no-cli-pager --query 'Stacks[0].StackStatus' --output text
+    expect:
+      contains: CREATE_COMPLETE
+
+  - name: List the cache nodes
+    type: manual
+    command: |
+      aws ec2 describe-instances --region ${REGION} --no-cli-pager \
+        --filters Name=tag:aws:cloudformation:stack-name,Values=${STACK} \
+        --query 'Reservations[].Instances[].State.Name' --output text
+    expect:
+      contains: running

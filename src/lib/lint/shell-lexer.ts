@@ -9,7 +9,8 @@
  * Supported: quotes and escapes, `\`-continuations, `#` comments, newlines and
  * `;` `&&` `||` `|` `&` as command boundaries, `( … )` subshells, `$( … )`
  * substitutions (also inside double quotes, analysed recursively), redirects
- * (`2>&1`, `>>`, `<<<`), and the `if`/`while`/`until`/`for`/`{ }` keywords.
+ * (`2>&1`, `>>`, `<<<`), and the `if`/`while`/`until`/`for`/`{ }` keywords
+ * (loops are tracked: a command in a loop's condition or body is `loop`).
  *
  * Anything else that could hide a command is reported in `unsupported`, never
  * skipped silently: heredocs (the lines after `<<` are not analysed), process
@@ -39,6 +40,18 @@ export interface SimpleCommand {
   line: number;
   /** Operator before this command: `&&`, `||`, `|`, `;`, `&`, newline, `(`, or '' at the start. */
   prefix: string;
+  /** Ended by `&`: runs in the background (`kubectl port-forward … &`). */
+  background?: boolean;
+  /**
+   * In the condition or body of a `while` / `until` / `for` / `select`
+   * loop (`while sleep 1; do …; done`): runs once per pass, not once.
+   */
+  loop: boolean;
+  /**
+   * Inside a `$( … )` that is the whole value of an assignment
+   * (`TMP=$(mktemp -d)`, `export ID=$(…)`): the variable its output goes to.
+   */
+  assignedTo?: string;
 }
 
 export interface ParsedShell {
@@ -70,6 +83,18 @@ const LEADING_KEYWORDS = new Set([
 ]);
 
 const ASSIGNMENT = /^[A-Za-z_][A-Za-z0-9_]*=/;
+
+/** Builtins whose `NAME=value` operands assign (`export ID=$(…)`). */
+const DECLARING = new Set([
+  'export',
+  'local',
+  'readonly',
+  'declare',
+  'typeset',
+]);
+
+/** A word that is exactly one command substitution, quotes removed. */
+const WHOLE_SUBSTITUTION = '$(…)';
 
 /** Index just after the `)` closing a `(` opened before `start`. */
 function findClosingParen(text: string, start: number): number {
@@ -132,6 +157,8 @@ interface LexState {
   tokens: Token[];
   nested: ParsedShell[];
   nestedLines: number[];
+  /** Token index of the word each nested parse sits in. */
+  nestedOwners: number[];
   unsupported: Set<string>;
 }
 
@@ -162,6 +189,8 @@ function lex(text: string, state: LexState): void {
   const substitution = (inner: string, atLine: number, kind: string) => {
     state.nested.push(parseShell(inner, 'substitution'));
     state.nestedLines.push(atLine - 1);
+    // The word being built is the next token pushed.
+    state.nestedOwners.push(state.tokens.length);
     if (kind !== '$(') state.unsupported.add(kind);
   };
 
@@ -347,20 +376,31 @@ export function parseShell(
     tokens: [],
     nested: [],
     nestedLines: [],
+    nestedOwners: [],
     unsupported: new Set(),
   };
   lex(text, state);
+  /** Token index of a `NAME=$(…)` word → NAME. */
+  const assignedBy = new Map<number, string>();
+  /** Open loops: `while`/`until`/`for`/`select` not yet closed by `done`. */
+  let loops = 0;
+  /** Token indexes of the words in a loop (read for their `$( … )`). */
+  const loopedWords = new Set<number>();
 
   const commands: SimpleCommand[] = [];
   const contexts: CommandContext[] = [context];
-  let words: { value: string; line: number }[] = [];
+  let words: { value: string; line: number; token: number }[] = [];
   let redirects: Redirect[] = [];
   let pendingRedir: string | undefined;
   let lastOp = '';
   /** Close the current command, then remember the operator that ended it. */
   const closeWith = (op: string) => {
     const hadContent = words.length > 0 || redirects.length > 0;
+    const before = commands.length;
     close();
+    if (op === '&' && commands.length > before) {
+      commands[commands.length - 1].background = true;
+    }
     // `a &&⏎ b`: a newline right after && / || / | keeps the chain.
     if (hadContent || !['&&', '||', '|'].includes(lastOp)) lastOp = op;
   };
@@ -368,13 +408,29 @@ export function parseShell(
   const close = () => {
     const current = contexts[contexts.length - 1];
     let argv = words.map((w) => w.value);
+    words.forEach((w, k) => {
+      const eq = w.value.indexOf('=');
+      const assigns =
+        ASSIGNMENT.test(w.value) &&
+        w.value.slice(eq + 1) === WHOLE_SUBSTITUTION &&
+        (words.slice(0, k).every((p) => ASSIGNMENT.test(p.value)) ||
+          DECLARING.has(words[0].value));
+      if (assigns) assignedBy.set(w.token, w.value.slice(0, eq));
+    });
     const line = words[0]?.line ?? 1;
     while (argv.length > 0 && LEADING_KEYWORDS.has(argv[0])) {
+      if (argv[0] === 'while' || argv[0] === 'until') loops++;
+      if (argv[0] === 'done') loops = Math.max(0, loops - 1);
       argv = argv.slice(1);
     }
+    // `for x in $(seq 3)`: the list is read once, before the first pass.
+    if (loops > 0 && state.nested.length > 0) {
+      for (const w of words) loopedWords.add(w.token);
+    }
+    const listLoop = argv[0] === 'for' || argv[0] === 'select';
+    if (listLoop) loops++;
     const skip =
-      argv[0] === 'for' ||
-      argv[0] === 'select' ||
+      listLoop ||
       argv[0] === '[[' ||
       argv[0] === 'case' ||
       argv[0] === 'function';
@@ -398,6 +454,7 @@ export function parseShell(
         context: current,
         line,
         prefix: lastOp,
+        loop: loops > 0,
       });
     }
     words = [];
@@ -415,7 +472,7 @@ export function parseShell(
         redirects.push({ op: pendingRedir, target: token.value });
         pendingRedir = undefined;
       } else {
-        words.push({ value: token.value, line: token.line });
+        words.push({ value: token.value, line: token.line, token: t });
       }
       continue;
     }
@@ -449,8 +506,15 @@ export function parseShell(
 
   state.nested.forEach((nested, k) => {
     const offset = state.nestedLines[k];
+    const assignedTo = assignedBy.get(state.nestedOwners[k]);
+    const looped = loopedWords.has(state.nestedOwners[k]);
     for (const cmd of nested.commands) {
-      commands.push({ ...cmd, line: cmd.line + offset });
+      commands.push({
+        ...cmd,
+        line: cmd.line + offset,
+        ...(assignedTo ? { assignedTo: cmd.assignedTo ?? assignedTo } : {}),
+        loop: cmd.loop || looped,
+      });
     }
     for (const u of nested.unsupported) state.unsupported.add(u);
   });

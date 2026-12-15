@@ -1,7 +1,8 @@
 # A release operation that is clean under ./samaritan.config.yaml.
 # Try breaking it: drop `--context` from a kubectl command, push to
-# HEAD:release, add `set -e` to a command, or write "retry as needed" in an
-# instruction, then run
+# HEAD:release, add `set -e` to a command, write "retry as needed" in an
+# instruction, or call a step "Undo rollout" (the team glossary says
+# "rollback"), then run
 #   samaritan lint examples/lint/release.yaml
 name: Release Web Server
 version: 1.0.0
@@ -54,7 +55,7 @@ steps:
     expect:
       contains: successfully rolled out
     rollback:
-      - name: Undo rollout
+      - name: Roll back the rollout
         command: kubectl --context ${CLUSTER} rollout undo deployment/web-server
 
 rollback:

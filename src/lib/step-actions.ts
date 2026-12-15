@@ -39,6 +39,12 @@ export interface StepActionContext {
   canGoBack: boolean;
   canJump: boolean;
   hasGlobalRollback: boolean;
+  /**
+   * The bar of a rollback entry (`[r]`, nearest-upstream or `[g]` walks the
+   * same loop as forward steps): there is no rollback of a rollback, and
+   * `q` aborts the rollback, not the run. Optional: absent = forward step.
+   */
+  inRollback?: boolean;
 }
 
 export const MORE_KEY: KeyHint = { key: '?', label: 'more' };
@@ -64,7 +70,8 @@ export function stepActionHints(ctx: StepActionContext): {
       label: 'attach pane',
     }),
     { key: 's', label: 'skip' },
-    { key: 'r', label: 'rollback' },
+    ...when(!ctx.inRollback, { key: 'r', label: 'rollback' }),
+    ...when(!!ctx.inRollback, { key: 'q', label: 'abort rollback' }),
     MORE_KEY,
   ];
   const more: KeyHint[] = [
@@ -78,8 +85,11 @@ export function stepActionHints(ctx: StepActionContext): {
     }),
     ...when(ctx.canGoBack, { key: 'b', label: 'back' }),
     ...when(ctx.canJump, { key: 'j', label: 'jump' }),
-    ...when(ctx.hasGlobalRollback, { key: 'g', label: 'global rollback' }),
-    { key: 'abort', label: 'abort' },
+    ...when(ctx.hasGlobalRollback && !ctx.inRollback, {
+      key: 'g',
+      label: 'global rollback',
+    }),
+    ...when(!ctx.inRollback, { key: 'abort', label: 'abort' }),
   ];
   return { primary, more };
 }
@@ -173,7 +183,13 @@ export function unavailableKeyMessage(
         return ctx.canGoBack ? undefined : 'this is the first step';
       case 'j':
         return ctx.canJump ? undefined : 'this is the last step';
+      case 'r':
+        return ctx.inRollback
+          ? 'this is a rollback entry, and a rollback has no rollback of its own'
+          : undefined;
       case 'g':
+        if (ctx.inRollback)
+          return 'this is a rollback entry, and a rollback has no rollback of its own';
         return ctx.hasGlobalRollback
           ? undefined
           : 'this operation has no operation-level rollback';
@@ -182,6 +198,6 @@ export function unavailableKeyMessage(
     }
   })();
   return reason
-    ? `[${key}] — ${reason}. The step is not marked done (↵ does that).`
+    ? `[${key}] — ${reason}. The ${ctx.inRollback ? 'entry' : 'step'} is not marked done (↵ does that).`
     : undefined;
 }

@@ -216,9 +216,10 @@ describe('confirm: validate, manuals, run', () => {
   it('run: n keeps the step open, y records who/what, the report says CONFIRMED', () => {
     const out = runSequenced(
       ['run', op, '--env', 'staging'],
-      // step 1: ↵ → n · ↵ → y → result · step 2: r → ↵ (entry done) → y → ↵
-      // (no result); a rolled-back step is left, so step 3: ↵
-      ['', 'n', '', 'y', 'rate 0.3 over 5 minutes', 'r', '', 'y', '', ''],
+      // step 1: ↵ → n · ↵ → y → result · step 2: r → y (run its rollback) →
+      // ↵ (entry done) → y → ↵ (no result); a rolled-back step is left, so
+      // step 3: ↵
+      ['', 'n', '', 'y', 'rate 0.3 over 5 minutes', 'r', 'y', '', 'y', '', ''],
     );
     assert.match(
       out,
@@ -240,6 +241,8 @@ describe('confirm: validate, manuals, run', () => {
       'confirmed_out_of_band@0',
       'confirmed@0',
       'confirmed_out_of_band@1:rollback',
+      // The rollback entry is walked as a step: ↵ records it like one.
+      'confirmed@1:rollback',
       'confirmed@2',
     ]);
 

@@ -44,7 +44,7 @@ keys are added, never removed or renamed.
 
 ## What the rules look at
 
-There are three families of rules, a check on instruction prose, plus the
+There are three families of rules, checks on step prose, plus the
 checks `validate` already did, now under rule ids. The full list, generated from the code, is on
 [Lint rules](/reference/lint-rules).
 
@@ -54,6 +54,7 @@ checks `validate` already did, now under rule ids. The full list, generated from
 | Between steps | The steps in run order, per environment | `flow/forward-var`, `flow/unproduced-capture`, `flow/session-undeclared`, `flow/when-undeclared`, `flow/mutate-without-verify` |
 | `expect` vs the command | The check against the output the command declares | `expect/json-shape`, `expect/contains-vs-matches`, `expect/multiline-contains` |
 | The instruction prose | Each step's `instruction` text, line by line | `instruction/vague-decision` |
+| The team's terms | Each step's `name`, `instruction` and `description`, against `lint.glossary` | `style/terminology` |
 | Existing checks | What `validate` reported before `lint` existed | `expect/invalid-regex`, `deps/cycle`, `steps/duplicate-id`, `vars/undefined` |
 | Fields that do nothing | Keys the parser accepts but nothing reads | `schema/unknown-key`, `compat/unused-field`, `compat/discarded-verify`, `compat/common-variables` (opt-in) |
 
@@ -129,6 +130,49 @@ rollback step is checked like any step. Add your team's phrases with
 finding with `# samaritan-lint-disable-next-line instruction/vague-decision`
 above `instruction:`.
 
+### One term per concept: the team glossary
+
+`style/terminology` (tier 3, a warning, also in `validate`, which never changes
+its exit code) flags a word your team has agreed to replace. The vocabulary is
+yours: list each wrong term and its replacement under `lint.glossary`.
+
+```yaml
+lint:
+  glossary:
+    revert: rollback
+    undo: rollback
+    "roll back": rollback
+```
+
+```yaml
+steps:
+  - name: Revert traffic
+    type: manual
+    description: A revert takes one minute.
+    instruction: Run the rollback if 5xx exceeds 1%.
+```
+
+```text
+  8:5   warning  style/terminology  step "Revert traffic": "Revert" → "rollback" (team glossary)
+  10:5  warning  style/terminology  step "Revert traffic" (description): "revert" → "rollback" (team glossary)
+```
+
+When a runbook says "revert the change" in one step and "run the rollback" in
+the next, the operator cannot tell whether those are the same action. The rule
+reads the prose a manual renders: each step's `name`, `instruction` and
+`description`, and the same fields of every sub-step, `variants.<env>` entry
+and rollback step (a step's `rollback` and the operation's `rollback.steps`).
+It does not read `command` or `expect`, `inline code`, or lines inside a
+``` or `~~~` fence, so `git revert HEAD` in a paste block is fine.
+
+A key matches literally, in any case, across any whitespace, as whole words:
+`revert` does not match `reverted`. Add the inflections you want flagged as
+their own keys. The replacement is printed as written, so a longer reason fits
+there (`revert: rollback (revert means git revert only)`). Without a
+`glossary` the rule reports nothing. Silence one finding with
+`# samaritan-lint-disable-next-line style/terminology` above the field, for
+example when the text quotes a vendor UI button.
+
 ### Between steps
 
 These rules walk the steps in the order a run takes them (a parent before its
@@ -150,12 +194,239 @@ sub-steps) and, where it matters, once per environment, using `when:`:
   step that changes state (`kubectl apply`, `aws … create-`, `git push`,
   `systemctl restart`, …) with no check on it or the next step, or with no
   rollback anywhere.
+- `flow/read-without-verify` (tier 3, opt-in; a warning under `samaritan:strict`
+  and `samaritan:all`): a step whose commands only read state (`kubectl get`,
+  `aws … describe-*`, `cat`) with nothing that checks what they print, no
+  `expect`, `confirm`, `capture` or required evidence. A step that changes
+  state is left to `flow/mutate-without-verify`, so a step gets one finding,
+  never two. Output redirected to a file and `type: approval` steps count as
+  checked; a command no tool profile calls a read (`./check.sh`) is not
+  reported.
+- `flow/duplicate-command` (tier 3): a command an earlier step already ran,
+  with the same `expect`, when nothing in between could change what it shows.
+  It also reports a variable derived again (`NAME=$(read)`) and names the
+  step to list in `needs:` instead.
+  See [Checks from review feedback](#checks-from-review-feedback).
+
+### Read back what you changed
+
+`flow/read-back` (opt-in, tier 3) asks for proof that a change landed: a
+command that changes a named resource must be followed, later in the same step
+or in the next one, by a command that **reads that same resource**. An
+`expect` on the change itself does not count: it checks what the command
+printed ("created"), not the resource.
+
+```yaml
+- name: Create the deployment
+  command: kubectl -n web create deployment web-server --image=nginx:1.27
+  expect: { contains: created }       # checks the message, not the deployment
+- name: Check it
+  command: kubectl -n web get pods    # flow/read-back: pods are another resource
+```
+
+Reading `kubectl -n web rollout status deployment/web-server` in the second
+step makes it pass. How lint decides two commands are about the same
+resource:
+
+| The text says | Result |
+| --- | --- |
+| Same kind and name: `create deployment web-server` → `get deploy/web-server` (`deploy`, `deployments`, `deployment.apps` are one kind) | read back |
+| A listing of the kind: `kubectl get deploy`, `helm list` | read back |
+| Different identifier options for one name: `create-secret --name x` → `describe-secret --secret-id x` | read back (aws: same service, same value) |
+| A directory or prefix above the path: `sed -i … /etc/web/app.conf` → `ls -l /etc/web` | read back |
+| Another kind or name: `get pods`, `get deploy api-gateway` | **not** read back |
+| The same `-n` / `--context` / `--region` / `--profile` option with another value | **not** read back |
+| A variable on one side only (`deploy/${APP}` vs `deploy/web-server`), a scope option on one side only, `kubectl get all` | cannot tell: passes |
+| The change names nothing (`kubectl apply -f web.yaml`, `git push` with no ref) | not checked (`flow/mutate-without-verify` still is) |
+
+It is checked once per environment: a read whose step has `when: [staging]`
+does not read back a change that also runs in production ("reads it back in
+'production'"), and `variants.<env>` commands are used where they apply.
+
+Rollback entries are checked the same way, inside their own list: a change in
+a rollback entry must be read back in that entry or the next entry of the
+same list (a step's `rollback:`, or the operation's `rollback.steps`). A
+forward step, or another step's rollback, does not read it back: the
+rollback runs instead of them.
+
+```yaml
+rollback:
+  - command: kubectl rollout undo deployment/web-server
+  - command: kubectl rollout status deployment/web-server   # reads it back
+```
+Built in: `kubectl` (get, describe, wait, rollout status), `helm` (status,
+get, list), `aws` (describe-, get-, list-, head-, wait, `s3 ls`), `systemctl`
+and `service` (status, is-active, …), `git push` (ls-remote, log of the
+pushed ref: a bare `git log` reads `HEAD`, not the remote), `crontab`
+(`-l`), and file changes by `sed -i`, `mv`, `chmod`, `chown` (ls, cat, grep,
+stat, diff, sha256sum, …). Removing a file (`rm`) needs no read-back. Teach
+it your own tools with `reads` and `resources` under `lint.tools` (below).
+
+`shell/secret-printed` (opt-in, tier 2) is the other half of reading a secret
+back: `aws secretsmanager get-secret-value`, `aws ssm get-parameter
+--with-decryption` and `kubectl get secret … -o yaml|json|jsonpath` print the
+value into the pane, the captured evidence and `report.md`. Compare it
+instead: pipe it into a digest (`| sha256sum`), `grep -q` or `wc`, capture it
+with `X=$( … )`, redirect it to a file, or read the metadata
+(`describe-secret`, `kubectl get secret web-db` without `-o`).
+
+### Undo what the run set up
+
+Three more opt-in rules check that a run leaves things as it found them.
+Each is checked per environment, like `flow/read-back`, and matches the two
+halves on the same resource when both name one (`cordon node-1` is not
+released by `uncordon node-2`). When the text cannot compare them (`$WORK`
+against `/tmp/other`, `kill %1`), the undo counts.
+
+`flow/cleanup` (error under `samaritan:all`) flags something set up for the
+run that nothing removes, later in the run or in **any** rollback:
+
+| Set up | Undone by |
+| --- | --- |
+| `TMP=$(mktemp -d)` | `rm -rf "$TMP"` (`${TMP}` is the same variable) |
+| `kubectl run debug --image=busybox` (without `--rm`) | `kubectl delete pod debug` |
+| `kubectl port-forward svc/web 8080:80 &` (in the background) | `kill` / `pkill` |
+| `aws ec2 authorize-security-group-ingress` / `-egress` | `aws ec2 revoke-security-group-ingress` / `-egress` on the same group |
+| `aws iam create-access-key` | `aws iam delete-access-key` for the same user |
+| `ID=$(amtool silence add …)` | `amtool silence expire "$ID"` |
+
+`flow/hold-release` (error under `samaritan:all`) flags something paused that
+nothing resumes:
+
+| Hold | Release |
+| --- | --- |
+| `kubectl cordon` / `drain` | `kubectl uncordon` (same node) |
+| `kubectl rollout pause` | `kubectl rollout resume` |
+| `aws autoscaling suspend-processes` / `enter-standby` | `resume-processes` / `exit-standby` |
+| `aws elbv2 deregister-targets` | `aws elbv2 register-targets` |
+| `systemctl stop` / `disable` / `mask` (also `service … stop`) | `start` or `restart` / `enable` / `unmask` |
+| `mysql -e 'SET GLOBAL read_only = ON'` | `… read_only = OFF` |
+| `crontab -r` | `crontab <file>` |
+
+A release in a rollback is enough: an abort after the hold runs it. So is a
+`trap '<undo>' EXIT` (or `INT`, `TERM`, …) set in the same step, before or
+after the set-up, or later: lint reads the handler as commands
+(`trap 'rm -rf "$WORK"' EXIT` cleans up `WORK=$(mktemp -d)`). In an inline
+`command:` that trap only runs when the operation shell exits, which
+`shell/errexit` reports separately. If you
+leave something in place on purpose, say so once for the team with
+`keep: true` (see `pairs` below), or for one step with
+`# samaritan-lint-disable-next-line flow/cleanup -- <why>`.
+
+`flow/restore-original` (warning under `samaritan:all`) flags a value put
+back by hand when nothing recorded the old one:
+
+```yaml
+- name: Pause the worker
+  command: kubectl -n batch scale deployment/batch-worker --replicas=0
+- name: Resume the worker
+  command: kubectl -n batch scale deployment/batch-worker --replicas=3   # was it 3?
+```
+
+Record it first with a read of the same resource, before the change: save it
+to a file (`kubectl get deployment/batch-worker -o yaml > before.yaml`), keep
+the read as required evidence, or `capture:` it and put back `${NAME}`. A
+capture the restore does not use is not enough: the message names it ("step
+"Record replicas" captured it as `${REPLICAS}`: put that back instead"). A
+later set counts as a restore when it is in a rollback, or when the first set
+turned the thing off (`0`, `false`, `off`); `--replicas=3` then `6` then `10`
+is a rollout, not a restore. Built in: `kubectl scale --replicas`, `kubectl
+set image|env`, `aws autoscaling update-auto-scaling-group`
+(`--desired-capacity`, `--min-size`, `--max-size`), `aws ecs update-service
+--desired-count`.
+
+`examples/lint/paired-actions/` has two operations that pass all five rules,
+and lists in each file how to break them.
 
 The opt-in ordering rules match identifiers where the command writes them: a
 snapshot counts as the backup only for the resource it names
 (`--db-instance-identifier web-db`), a `wait` only for its `--stack-name`, an
 `aws sts get-caller-identity` only in the same `session:`. Where a command
 names no identifier, any matching step counts.
+
+### Checks from review feedback
+
+These rules come from what reviewers keep asking for on operation manuals.
+Each looks at the parsed commands and the tool profiles, so a team teaches
+them its own CLI with `lint.tools`, never by changing the rule.
+
+| Rule | Reports | Passes |
+| --- | --- | --- |
+| `flow/duplicate-command` | `kubectl get pods -n web` in two steps in a row, same `expect`; `ACTIVE_COLOR=$(kubectl get service web …)` in two steps of one session with only reads between | the second read after a change (`kubectl scale`), a `sleep`, a step done by hand, or with another `expect`; `foreach` items (each step's `${VAR}`s are put in first); a derivation in another `session:` or another copy of a `uses:` file |
+| `expect/verb-token` | `update-stack`, then `describe-stacks` expecting `CREATE_COMPLETE` | the status the change ends in (`UPDATE_COMPLETE`), another stack, a `not_contains` check, a command with no known status |
+| `cmd/unknown-option` | `aws ec2 describe-instances --filter …` (did you mean `--filters`?) | a valid or global option (`--region`, `--query`, `--no-cli-pager`), `--no-x` for a known `--x`, an operation with no option list |
+| `shell/secret-printed` | `cat /etc/app/credentials.env`, `tail ~/.ssh/id_ed25519`, `grep PASSWORD secrets.yaml` | `sha256sum`, `grep -q`, `ls -l` of the same file, `\| sha256sum`, `> file`, `X=$(cat …)`, `cat ca.pem` |
+| `flow/read-without-verify` (opt-in) | `kubectl get pods` with no check | any `expect`, `confirm`, `capture` or required evidence |
+
+`flow/duplicate-command` compares the parsed command, so option order does
+not matter. Only reads in between keep two commands "the same moment"; any
+other command (a change, a `sleep`, an unknown script) or a step with no
+command resets it.
+
+**Derivations.** A step that sets a variable from a read
+(`ACTIVE_COLOR=$(kubectl get service web …) && echo "${ACTIVE_COLOR:?}"`) is
+compared with the earlier derivations of the same variable in the same
+`session:`. Commands between them that only print or test (`echo`,
+`printf`, `jq`: the profiles' `inert` verbs) do not count. A change counts
+unless it is by the same tool to another resource of the same kind
+(`kubectl patch service api` between two reads of `service web`): kinds are
+related (a deployment owns pods, `helm` changes services). The fix is one
+derivation step and `needs:` on the steps that use the variable (see
+[`needs`](operation-yaml.md#step-dependencies-needs)): `run` walks that step first when it has not
+run, so the variable is set in the pane. The message names the step to
+list, or says to remove the copy when the step already needs it. Two uses
+of one `uses:` file each keep their own derivation and are not compared.
+
+A repeat on purpose goes in the rule's `allow` option. Since derivations
+move to `needs`, `allow` is for checks repeated on purpose, such as an
+identity check at a phase boundary:
+
+```yaml
+lint:
+  rules:
+    flow/duplicate-command: [warn, { allow: ['aws sts get-caller-identity'] }]
+```
+
+`expect/verb-token` takes the nearest earlier change of the same tool on the
+same resource (or the step's own) and reads the status that change ends in
+from the tool profile's `outcomes`. Built in: CloudFormation stacks
+(`create-stack` → `CREATE_COMPLETE`, `update-stack` → `UPDATE_COMPLETE`,
+`delete-stack` → `DELETE_COMPLETE`, `deploy` → either), RDS (`stop-db-instance`
+→ `stopped`, `start-db-instance` → `available`, …), ElastiCache and ECS
+services. A status is a whole word, case sensitive: `UPDATE_ROLLBACK_COMPLETE`
+is not `UPDATE_COMPLETE`. Statuses of other families never count, so an RDS
+`available` after a CloudFormation change is not compared.
+
+`cmd/unknown-option` checks only invocations whose complete option list a
+profile gives (`known_options`). Built in for a few `aws` reads whose
+parameters have been stable for years (`sts get-caller-identity`,
+`ec2 describe-instances`, `cloudformation describe-stacks`, `ssm get-parameter`,
+…), plus the AWS CLI's global options. An operation with no list is not
+checked: no data, no finding. Lists go stale as a CLI grows; add yours from
+`<tool> <command> --help`, and suppress a finding the list is wrong about.
+
+`shell/secret-printed` reports a program that prints a file (`cat`, `head`,
+`tail`, `less`, `base64`, `xxd`, `grep` without `-q`/`-c`/`-l`, …: tool-profile
+`shows_content`) when the file's path matches a secret pattern. The defaults
+are `*credentials*`, `*secret*`, `.env`, `*.env`, `*.key`, `*.p12`, `*.pfx`,
+`*.jks`, `id_rsa`, `id_dsa`, `id_ecdsa`, `id_ed25519`, `.netrc`, `.pgpass`,
+`.my.cnf` and `/etc/shadow`; not `*.pem`, which is also every public
+certificate. A pattern without `/` matches the file name, `**` spans
+directories, case is ignored. Add, drop or replace patterns with the rule's
+options:
+
+```yaml
+lint:
+  rules:
+    shell/secret-printed:
+      - warn
+      - paths: ['*.vault']                  # added to the defaults
+        ignore_paths: ['/etc/ssl/certs/*']  # never counts
+        # default_paths: false              # only your own patterns
+```
+
+`examples/lint/review-checks/` has an operation that passes all of these
+under its `samaritan.config.yaml`, and lists how to break it for each rule.
 
 ## Tiers: how sure a rule is
 
@@ -237,9 +508,10 @@ instead. Only the `lint:` section matters here:
 lint:
   extends: [samaritan:recommended, ./presets/ops-team.yaml]
 
-  rules:                         # off | warning | error, per rule id
+  rules:                         # off | warn | warning | error (or 0 | 1 | 2)
     git/protected-push: error
     analysis/unsupported: off
+    flow/duplicate-command: [warn, { allow: ['aws sts get-caller-identity'] }]
 
   protected_branches: [main, release]   # git/protected-push (default: main, master)
 
@@ -248,6 +520,9 @@ lint:
       message: stage explicit paths
     - pattern: 'AWS_PAGER='      # matches the assignment, any value
       message: use --no-cli-pager instead
+    - pattern: 'sleep *'
+      loop: outside              # a loop's `sleep` is its tick, not a wait
+      message: wait for the state (aws … wait, a status poll), not a fixed time
 
   required:                      # → cmd/required-flag
     - pattern: 'kubectl *'
@@ -259,11 +534,15 @@ lint:
   aws_sessions: [ops]            # flow/aws-local-session
   aws_create_allowlist: [create-topic]   # aws/cli-create-managed
   vague_phrases: [use your judgement]    # instruction/vague-decision
+  glossary:                      # style/terminology: wrong term → replacement
+    revert: rollback
 ```
 
 An unknown key, an unknown rule id or preset, a severity other than `off` /
-`warning` / `error`, an `extends` cycle, or a pattern that is not a single
-command is a config error (`lint` exits `2`).
+`warn` / `warning` / `error` / `0` / `1` / `2`, options for a rule that takes
+none or that do not fit the rule's schema, an `extends` cycle, or a pattern that is not a single
+command, a `glossary` value that is not text, or a blank `vague_phrases` entry
+or `glossary` key (it would match every line) is a config error (`lint` exits `2`).
 
 ### Presets and `extends`
 
@@ -272,11 +551,13 @@ command is a config error (`lint` exits `2`).
 | Preset | What it sets |
 | --- | --- |
 | `samaritan:recommended` | The defaults: what you get without `extends`. |
-| `samaritan:strict` | What `validate --strict` tightens, as severities (`deps/unknown-ref` → error, `style/hardcoded-env` on, …). `samaritan lint --strict` applies it before your config. |
+| `samaritan:strict` | What `validate --strict` tightens, as severities (`expect/redos-prone` → error, `style/hardcoded-env` on, …). `samaritan lint --strict` applies it before your config. |
 | `samaritan:all` | Every rule on, the opt-in ones included, at their preset level. |
 | `./path/to/preset.yaml` | A local file, relative to the file naming it: a `lint:` section (or the section itself), which may `extends` further. |
 
-`rules` merge (later wins), `banned`, `required` and `vague_phrases` add up, and the other lists
+`rules` merge (later wins; a later entry that gives only a severity keeps
+the options set before it, an entry with options replaces them), `banned`, `required` and `vague_phrases` add up,
+`glossary` adds up with a later key replacing the same term (any case), and the other lists
 (`protected_branches`, `identities`, …) are replaced by the later one. Remote
 presets are not supported.
 
@@ -302,6 +583,72 @@ no `session:` and now runs in an inherited one. Before sessions were
 inherited, those steps ran in the default pane: turn the rule on once after
 upgrading, check each session it names, then write `session:` on the step or
 turn the rule off again.
+
+### Rule options
+
+Rules are configured the way ESLint configures them: `id: severity`, or
+`id: [severity, ...options]` with the options the rule documents. The
+options of each rule, and what they mean, are on
+[Lint rules](/reference/lint-rules#rule-options). A rule that takes no
+options rejects them, and options are checked against the rule's schema
+when the config is read, so a typo fails the run (exit `2`) instead of
+being ignored.
+
+```yaml
+lint:
+  rules:
+    shell/secret-printed: [warn, { paths: ['*.vault'] }]
+    flow/duplicate-command: [error, { allow: ['kubectl get nodes'] }]
+```
+
+### Team rules as data (`step/restricted`)
+
+A team writes its own rules as options of `step/restricted`, the way ESLint
+teams use `no-restricted-syntax`: no code, nothing to install, checked like
+any other rule (suppression comments, severities, `--format json`). Each
+entry picks commands and says what makes them fine:
+
+```yaml
+lint:
+  rules:
+    step/restricted:
+      - error
+      - command: 'aws cloudformation delete-stack'   # a pattern, as in `banned`
+        in: forward                                   # forward | rollback
+        message: stacks are deleted by the platform pipeline
+      - class: mutating             # read | mutating | backup | deletes-data | secret-read
+        in: forward
+        unless: [rollback]          # expect | confirm | capture | evidence | rollback
+        message: every change carries its own rollback
+```
+
+| Key | Meaning |
+| --- | --- |
+| `command` | A pattern over the parsed command, matched as in `banned` (whole tokens, `*` any one). |
+| `class` | What the tool profiles say the command does: `read`, `mutating`, `backup`, `deletes-data`, `secret-read`. With `command`, both must hold. |
+| `in` | Only `forward` steps or only `rollback` entries. Default both. |
+| `loop` | Only commands `inside` or `outside` a `while` / `until` / `for` loop (its condition or body). Default both. |
+| `unless` | Step fields that make the command fine: `expect`, `confirm`, `capture`, `evidence` (required evidence), `rollback` (a step-level rollback; a rollback entry counts as one). |
+| `message` | What the finding says after the command. |
+
+An entry needs `command` or `class`. Without entries the rule reports
+nothing.
+
+#### Bans that depend on a loop (`loop:`)
+
+A `banned` entry, like a `step/restricted` entry, can take `loop: outside`
+or `loop: inside`. The usual case is `sleep`: a fixed `sleep 30` before a
+`describe-stacks` waits for a state and should be `aws … wait` or a status
+poll, but in `while sleep 0.2; do …; done` or `until …; do sleep 5; done` the
+sleep is the loop's clock. `pattern: 'sleep *'` with `loop: outside` reports
+the first and leaves the loops alone, without a suppression comment at each
+one. Without `loop:` the ban applies everywhere, as before.
+
+A command is in a loop when it is in the condition or the body of a
+`while`, `until`, `for` or `select` (a `$( … )` there too). The list of a
+`for` (`for x in $(seq 3)`) and what follows `done` (`done | tee log`) are
+not: they run once. Its severity is the rule's: split entries that need another
+severity into a preset that sets it differently, or use `cmd/banned`.
 
 ### Teaching lint about a tool (`tools`)
 
@@ -332,6 +679,51 @@ earlier `web-ctl snapshot create --app web-server` (`flow/backup-before-delete`,
 matched by `--app`), `web-ctl` is a known program, and `banned:` /
 `required:` patterns parse it with its options.
 
+To make `flow/read-back` check `web-ctl`, say which verbs read and how a
+command names its app:
+
+```yaml
+lint:
+  tools:
+    - binaries: [web-ctl]
+      value_options: [--cluster]
+      mutating: ['deploy|rollback|scale']
+      reads: [status]
+      resources:
+        - kind: app
+          name_options: [--app]       # `--app web-server` names the app
+      scope_options: [[--cluster]]    # another cluster is another app
+```
+
+`web-ctl --cluster c1 deploy --app web-server` is then read back by
+`web-ctl --cluster c1 status --app web-server` in the same or the next step,
+and not by `status --app api-gateway` or `--cluster c2`.
+
+Pairs and settings work the same way, and `keep` turns a built-in pair off
+for your team:
+
+```yaml
+lint:
+  tools:
+    - binaries: [web-ctl]
+      mutating: ['freeze|unfreeze|scale']
+      resources:
+        - kind: app
+          name_options: [--app]
+      pairs:
+        - family: hold
+          open: freeze
+          close: unfreeze             # `freeze --app x` needs `unfreeze --app x`
+      settings:
+        - verb: scale
+          options: [--count]          # `--count 0` … `--count 4` is a restore
+    - binaries: [kubectl]
+      pairs:
+        - family: cleanup
+          open: run
+          keep: true                  # our debug pods are reaped by a policy
+```
+
 | Key | Meaning |
 | --- | --- |
 | `binaries` | Program names the profile applies to (required). |
@@ -341,6 +733,23 @@ matched by `--app`), `web-ctl` is a known program, and `banned:` /
 | `dry_run` | Verbs (usually an option, `{ option: --plan }`) that make a mutating invocation a preview: lint then does not count it as a change. Built in for `kubectl --dry-run` (any value but `none`). |
 | `resource_options` / `resource_operand` | Options (they take a value) or the operand index that name a resource. |
 | `output_options` | Option whose value is the output format (`expect/json-shape`). |
+| `reads` | Verbs that only read state (`flow/read-back`). |
+| `inert` | Verbs that print or test and change nothing (`flow/duplicate-command` looks past them between two derivations). Built in for `echo`, `printf`, `true`, `false`, `:`, `export`, `local`, `declare`, `readonly`, `typeset`, `jq`. |
+| `resources` | How invocations name what they act on, a list where the first entry whose `verb` matches is used: `kind` (fixed), `kind_at` (operand index holding the kind; `kind/name` there gives both), `kind_prefix`, `name_at` (operand index; default right after the kind), `name_rest` (every operand from `name_at`), `name_options` (options whose value is a name; they take a value), `name_options_match` (a regex over option names), `name_matches` (a regex over operands), `name_pattern` (a regex whose group 1 is the name kept), `default_name` (the name meant when an invocation gives none: git `log` → `HEAD`; without it, no name is a listing of the whole kind). |
+| `scope_options` | Lists of option spellings that scope a resource (`[[-n, --namespace], [--context]]`): two commands that give different values act on different resources. |
+| `kind_aliases` | Kind spellings folded to one (`dep: deployment`). |
+| `read_back_exempt` | Mutating verbs that need no read-back. |
+| `secret_reads` / `hides_input` | Verbs that print a secret's value, and verbs that consume their input without printing it (`shell/secret-printed`). |
+| `shows_content` | Verbs that print the content of the files they name (`shell/secret-printed` checks those paths). The files are the command's `resources` of kind `path`. |
+| `outcomes` | The status a change leaves its resource in (`expect/verb-token`): `family` (entries compared with each other; default the profile), `verb`, `tokens` (whole words, case sensitive). A team entry without `family` is compared only with the profile's other entries without one. |
+| `known_options` / `global_options` | Complete option lists per invocation (`verb`, `options`), and options every listed invocation also takes (`cmd/unknown-option`). They do not change how options parse: an option that takes a value still goes in `value_options`. |
+| `pairs` | Set-up / undo pairs (`flow/cleanup`, `flow/hold-release`): `family` (`cleanup` or `hold`), `open` and `close` verbs, `close_binaries` (programs that close it; default the profile's), `keep: true` (an `open` left in place on purpose needs no `close`). |
+| `settings` | Values a later step may put back (`flow/restore-original`): `verb`, `options` (whose value is the setting; they take a value), `operand_pattern` (a regex over `name=value` operands: group 1 the setting, group 2 its value). |
+
+A verb object can also say `background: true` (the command ends with `&`) or
+`without_option: --rm` (the option is absent), and a `resources` entry
+`from_assignment: true` (the name is the variable a `NAME=$( … )` assigns,
+`$NAME`).
 
 A verb is words matched against the start of the operands: `*` inside a word
 is any text, `|` separates alternatives, a lone `*` is any one word, `''` is
@@ -353,7 +762,8 @@ preset (`extends:`) and in your file add up too.
 
 There are no JavaScript plugins: a `samaritan.config.yaml` in a repository you
 clone never runs code, and lint stays deterministic. Rules are built in; tool
-knowledge is data you can share.
+knowledge is data you can share, and a team's own rules are data too
+(`step/restricted`).
 
 ### How a pattern matches
 

@@ -17,6 +17,15 @@ const ALL: LintConfig = {
   banned: [{ pattern: 'git add -A', message: 'stage explicit paths' }],
   required: [{ pattern: 'kubectl *', flags: ['--context'] }],
   identities: ['alice'],
+  glossary: { revert: 'rollback' },
+  ruleOptions: {
+    'step/restricted': [
+      {
+        command: 'kubectl delete *',
+        message: 'deletes go through the pipeline',
+      },
+    ],
+  },
 };
 
 type Sample = { steps: unknown[]; extra?: Record<string, unknown> };
@@ -37,6 +46,9 @@ const SAMPLES: Record<string, Sample> = {
   'shell/errexit': cmd('set -e'),
   'shell/password-on-cmdline': cmd('mysql -psecret'),
   'shell/env-echo': cmd('env | sort'),
+  'shell/secret-printed': cmd(
+    'aws secretsmanager get-secret-value --secret-id web-server/db',
+  ),
   'shell/unguarded-rm-rf': cmd('rm -rf "$DIR/cache"'),
   'tmux/kill-commands': cmd('tmux killp'),
   'tmux/input-injection': cmd('tmux send-keys -t ops ls Enter'),
@@ -56,6 +68,19 @@ const SAMPLES: Record<string, Sample> = {
   'cmd/unknown-binary': cmd('kubeclt get pods'),
   'style/full-width-space': cmd('echo　hi'),
   'cmd/banned': cmd('git add -Av'),
+  'cmd/unknown-option': cmd(
+    'aws ec2 describe-instances --filter Name=tag:app,Values=web',
+  ),
+  'step/restricted': cmd('kubectl delete pod web-0'),
+  'flow/read-without-verify': cmd('kubectl get pods -n web'),
+  'flow/duplicate-command': steps([
+    { name: 'A', type: 'manual', command: 'kubectl get pods -n web' },
+    { name: 'B', type: 'manual', command: 'kubectl get pods -n web' },
+  ]),
+  'expect/verb-token': cmd(
+    'aws cloudformation create-stack --stack-name web --template-body file://t.yaml',
+    { expect: { contains: 'UPDATE_COMPLETE' } },
+  ),
   'cmd/required-flag': cmd('kubectl get pods'),
   'analysis/unsupported': cmd('echo `date`'),
   'flow/forward-var': steps([
@@ -77,6 +102,29 @@ const SAMPLES: Record<string, Sample> = {
   ),
   'flow/when-undeclared': steps([
     { name: 'S', type: 'manual', command: 'x', when: ['dev'] },
+  ]),
+  'flow/read-back': steps([
+    {
+      name: 'A',
+      type: 'manual',
+      command: 'kubectl create deployment web-server --image=nginx',
+      expect: { contains: 'created' },
+    },
+    { name: 'B', type: 'manual', command: 'kubectl get pods' },
+  ]),
+  'flow/cleanup': cmd('WORK=$(mktemp -d)'),
+  'flow/hold-release': cmd('kubectl cordon node-1'),
+  'flow/restore-original': steps([
+    {
+      name: 'A',
+      type: 'manual',
+      command: 'kubectl scale deploy/web-server --replicas=0',
+    },
+    {
+      name: 'B',
+      type: 'manual',
+      command: 'kubectl scale deploy/web-server --replicas=3',
+    },
   ]),
   'flow/mutate-without-verify': steps([
     { name: 'A', type: 'manual', command: 'kubectl apply -f web.yaml' },
@@ -142,6 +190,9 @@ const SAMPLES: Record<string, Sample> = {
   'instruction/vague-decision': steps([
     { name: 'S', type: 'manual', instruction: 'Retry as needed.' },
   ]),
+  'style/terminology': steps([
+    { name: 'Revert traffic', type: 'manual', instruction: 'Watch.' },
+  ]),
   'steps/duplicate-id': steps([
     { id: 'a', name: 'A', type: 'manual' },
     { id: 'a', name: 'B', type: 'manual' },
@@ -167,6 +218,19 @@ const SAMPLES: Record<string, Sample> = {
     { id: 'b', name: 'B', type: 'manual' },
   ]),
   'deps/unknown-ref': steps([{ name: 'A', type: 'manual', needs: ['nope'] }]),
+  'deps/env-excluded': steps([
+    { name: 'A', type: 'manual', when: ['production'] },
+    { name: 'B', type: 'manual', needs: ['A'] },
+  ]),
+  'deps/rollback-forward-ref': steps([
+    { name: 'A', type: 'manual', command: 'echo a' },
+    {
+      name: 'B',
+      type: 'manual',
+      command: 'echo b',
+      rollback: [{ name: 'Undo B', command: 'echo undo', needs: ['A'] }],
+    },
+  ]),
   'deps/ambiguous-ref': steps([
     { name: 'X', type: 'manual' },
     { name: 'X', type: 'manual' },
@@ -343,6 +407,7 @@ describe('opt-in rules (product decision: off by default, on through a preset)',
   // to a default is a deliberate change: edit this list with it.
   const OPT_IN: Record<string, 'error' | 'warning'> = {
     'shell/env-echo': 'warning',
+    'shell/secret-printed': 'warning',
     'shell/unguarded-rm-rf': 'warning',
     'shell/crontab-mutation': 'warning',
     'tmux/input-injection': 'error',
@@ -355,6 +420,11 @@ describe('opt-in rules (product decision: off by default, on through a preset)',
     'style/full-width-space': 'warning',
     'style/hardcoded-env': 'warning',
     'shell/shellcheck': 'warning',
+    'flow/read-back': 'warning',
+    'flow/read-without-verify': 'warning',
+    'flow/cleanup': 'error',
+    'flow/hold-release': 'error',
+    'flow/restore-original': 'warning',
     'flow/sts-before-mutate': 'warning',
     'flow/wait-after-async': 'warning',
     'flow/backup-before-delete': 'warning',

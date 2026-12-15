@@ -1,0 +1,8 @@
+# Used twice by needs-fragment.yaml: each copy keeps its own derivation.
+- name: Read the current image
+  type: manual
+  command: IMAGE=$(kubectl get deployment ${SERVICE} -n web -o jsonpath='{.spec.template.spec.containers[0].image}') && echo "${IMAGE:?}"
+- name: Restart ${SERVICE}
+  type: manual
+  needs: [Read the current image]
+  command: kubectl rollout restart deployment/${SERVICE} -n web && echo "was ${IMAGE:?}"

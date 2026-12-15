@@ -1,0 +1,24 @@
+name: Needs prerequisite
+version: 1.0.0
+description: One derivation step that the steps using its shell variable need
+
+environments:
+  - name: staging
+    description: Staging
+
+steps:
+  - name: derive-service-name
+    id: derive
+    type: manual
+    command: SERVICE_NAME=web-blue && echo "${SERVICE_NAME:?}"
+  - name: announce
+    type: manual
+    command: echo announce
+  - name: update-service
+    type: manual
+    needs: [derive]
+    command: echo update "${SERVICE_NAME:?}"
+  - name: verify-rollout
+    type: manual
+    needs: [derive]
+    command: echo verify "${SERVICE_NAME:?}"

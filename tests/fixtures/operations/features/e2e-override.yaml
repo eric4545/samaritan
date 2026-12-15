@@ -1,0 +1,17 @@
+name: E2E Override
+version: 1.0.0
+description: >-
+  Fixture for the override e2e test: the check always fails, so the failed
+  verify prompt offers o=override, which needs a reason.
+
+environments:
+  - name: staging
+    description: Staging environment
+    variables: {}
+
+steps:
+  - name: Check web-server health
+    type: manual
+    command: echo HEALTH=degraded
+    expect:
+      contains: HEALTH=ok

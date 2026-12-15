@@ -17,6 +17,14 @@ import {
 import { Command, Option } from 'commander';
 import { detectMimeType } from '../../evidence/collector';
 import {
+  ABORT_KEY_ANSWERS,
+  type AbortTarget,
+  abortConfirmed,
+  abortDeclinedMessage,
+  abortNeedsConfirm,
+  abortPrompt,
+} from '../../lib/abort-confirm';
+import {
   cleanTerminalOutput,
   renderExpectDescription,
   sliceFromLastCommandEcho,
@@ -86,7 +94,9 @@ import {
 import {
   type InterruptedStepRecap,
   interruptedStepRecap,
+  pendingReturns,
   type RecordedStep,
+  type ReturnFrame,
   type RunbookMismatch,
   recapLines,
   recapNote,
@@ -121,7 +131,12 @@ import {
   stepActionHints,
   unavailableKeyMessage,
 } from '../../lib/step-actions';
-import { buildStepDepGraph, unmetNeeds } from '../../lib/step-deps';
+import {
+  buildStepDepGraph,
+  prerequisitesToRun,
+  type StepDepGraph,
+  unmetNeeds,
+} from '../../lib/step-deps';
 import {
   childStepLabel,
   describeStepPosition,
@@ -147,7 +162,6 @@ import {
   validateTmuxTarget,
 } from '../../lib/tmux-session';
 import {
-  flattenRollbackSteps,
   renderAssertOutcome,
   renderCodeBlock,
   renderKeyHints,
@@ -178,19 +192,73 @@ import { OperationValidator } from './validate';
 /** What an operator-driven rollback achieved (recorded on `rollback_complete`). */
 type RollbackStatus = 'completed' | 'partial' | 'not_executed';
 
+/** Which rollback a walked entry belongs to: `[r]`, nearest-upstream, `[g]`. */
+type RollbackContext = 'rollback' | 'global' | 'nearest';
+
+/**
+ * Where something done on a step belongs: its events, its evidence, the `[y]`
+ * armed paste, the verify-pass mark. Forward steps and rollback entries walk
+ * ONE loop (`walkSteps`); only the site differs.
+ */
+interface StepSite {
+  /** Position in the walked list: the step index, or the rollback entry's. */
+  index: number;
+  /**
+   * Spread into every event about it: `{step}` for a forward step;
+   * `{step: owner, index, context}` for a rollback entry, so `foldEvents`
+   * puts it on that entry of the open rollback record.
+   */
+  tag: { step: number; index?: number; context?: RollbackContext };
+  /** Evidence `step_id`, and the key of the verify-pass / auto-evidence marks. */
+  key: string;
+  /** What `[p]` / `[y]` pin an armed paste to. */
+  where: string;
+  context?: RollbackContext;
+}
+
+const forwardSite = (i: number): StepSite => ({
+  index: i,
+  tag: { step: i },
+  key: String(i),
+  where: `step:${i}`,
+});
+
+/** The controller's event tag for a rollback entry (none for a step). */
+const rollbackTagOf = (
+  site: StepSite,
+): { index: number; context: RollbackContext } | undefined =>
+  site.context ? { index: site.index, context: site.context } : undefined;
+
+/**
+ * One walk of the step loop: the forward run, or one rollback. A rollback's
+ * entries are flattened like steps (labels, nested `when:`, `variants`) and
+ * get their own executor, so every gate, key and event a step has, an entry
+ * has too.
+ */
+interface StepTrack {
+  executor: OperationExecutor;
+  flat: FlatStep[];
+  site: (k: number) => StepSite;
+  depGraph: StepDepGraph;
+  /** Save the run's progress (forward walk; a rollback is not resumable). */
+  persist: () => void;
+  /** Set for a rollback walk. */
+  context?: RollbackContext;
+  /** `resume`: the return stack the run stopped with (`pendingReturns`). */
+  returns?: ReturnFrame[];
+}
+
+/** What ended a walk of the step loop. */
+type WalkEnd = 'done' | 'aborted' | 'rejected';
+
 // Single-key answers for a y/n confirmation (fire without Enter on a TTY).
 const CONFIRM_KEYS: ReadonlySet<string> = new Set(['y', 'n']);
 // Single-key actions on the all-steps-done completion screen.
 const COMPLETION_KEYS: ReadonlySet<string> = new Set(['r', 'g']);
-// Single-key actions on an operator-driven rollback step.
-const ROLLBACK_ACTION_KEYS: ReadonlySet<string> = new Set([
-  'p',
-  'y',
-  'c',
-  'v',
-  's',
-  'a',
-]);
+// Single-key actions on an approval step. `r` (rollback) and `g` (global
+// rollback) are NOT here: they need Enter, so `reject` can be typed — with `r`
+// firing on its first letter, a TTY could never reach reject.
+const APPROVAL_ACTION_KEYS: ReadonlySet<string> = new Set(['e', 'n', 's', 'q']);
 
 // Bracketed paste: the terminal wraps a paste in ESC[200~ / ESC[201~.
 const BRACKETED_PASTE_ON = '\x1b[?2004h';
@@ -415,6 +483,34 @@ function flattenAndMarkForEnv(
     }
   });
   return result;
+}
+
+/**
+ * Step dependency graph (from `needs`) over a flat walked list: the run's
+ * steps or a rollback's entries. The forward flow honors `needs` on
+ * TOP-LEVEL steps only (matching validate), so a sub-step's outgoing needs
+ * are cleared. A rollback list is scoped like validate scopes it: an entry
+ * needs a sibling (same parent label), so the entries of a step's rollback
+ * folded into the global rollback still find each other. `needs` names a
+ * step as the author wrote it (`Deploy ${APP}`), so the graph matches on the
+ * authored name, not the resolved one.
+ */
+function depGraphOf(
+  flat: FlatStep[],
+  scope: 'forward' | 'rollback' = 'forward',
+): StepDepGraph {
+  const parentOf = (label: string) => label.replace(/\.?[^.]+$/, '');
+  return buildStepDepGraph(
+    flat.map((f) => {
+      const authored = f.authoredName
+        ? { ...f.step, name: f.authoredName }
+        : f.step;
+      return scope === 'rollback' || /^\d+$/.test(f.label)
+        ? authored
+        : { ...authored, needs: undefined };
+    }),
+    scope === 'rollback' ? { scopeOf: (k) => parentOf(flat[k].label) } : {},
+  );
 }
 
 class OperationRunner {
@@ -999,7 +1095,22 @@ class OperationRunner {
     // stays skipped, so `needs` still gates on it); env-filtered steps are
     // excluded from the counts, as in an uninterrupted run.
     const recap = interruptedStepRecap(priorEvents, startIndex);
-    executor.resumeFromIndex(startIndex, recordedStatusOf(priorEvents));
+    // Stopped while a prerequisite (or a [b] re-run) ran out of order: pick
+    // it up again and still come back to the step that was waiting for it.
+    // `--from-step` is an explicit restart point: nothing to come back to.
+    const returns =
+      options.fromStep === undefined
+        ? pendingReturns(priorEvents, startIndex)
+        : [];
+    executor.resumeFromIndex(startIndex, recordedStatusOf(priorEvents), {
+      recordedUpTo: Math.max(startIndex, ...returns.map((f) => f.to)),
+      pending: returns.map((f) => f.revisiting),
+    });
+    const waitingFor = returns.at(-1);
+    if (waitingFor && waitingFor.revisiting === startIndex)
+      console.log(
+        `   Then back to ${stepRef(toPositioned(flatSteps), waitingFor.to)}${waitingFor.needs ? ' (it needs this step)' : ''}.\n`,
+      );
 
     await this.runInteractiveStepLoop(
       executor,
@@ -1014,7 +1125,7 @@ class OperationRunner {
       resumeFocusPic,
       options.skipOthers !== false,
       session.environment,
-      recap ? { recap } : undefined,
+      recap || returns.length > 0 ? { recap, returns } : undefined,
     );
     executor.finalizeOperation();
     // Capture backend first (never kills the operator's pane), then spawn-own.
@@ -1125,7 +1236,7 @@ class OperationRunner {
     skipOthers: boolean,
     targetEnv: string,
     /** `resume` only: the step the run stopped on, and what was done on it. */
-    resumed?: { recap: InterruptedStepRecap },
+    resumed?: { recap?: InterruptedStepRecap; returns?: ReturnFrame[] },
   ): Promise<string> {
     const rl = createReadlineInterface({
       input: process.stdin,
@@ -1158,6 +1269,49 @@ class OperationRunner {
     };
 
     if (process.stdin.isTTY) emitKeypressEvents(process.stdin);
+
+    // A single-letter abort (`q`, `a` in a rollback) only asks: a stray key
+    // after "any key: stop waiting" used to end the run. `y` aborts; Enter,
+    // `n` or any other key keeps everything as it was. Closed stdin (piped
+    // input that ended) has no one left to answer: it aborts, as before, so
+    // the run is saved and resumable instead of spinning on EOF.
+    // A `[y/N]` question where every key answers on press: only `y` / `yes`
+    // is Yes; Enter, `n` or any other key is No. Used where the key that
+    // lands here may be a stray one. `undefined` = stdin closed (piped input
+    // that ended), so no one can answer: the caller picks the safe side.
+    const askDefaultNo = async (
+      prompt: string,
+    ): Promise<boolean | undefined> => {
+      if (rlClosed) return undefined;
+      let onClose = (): void => {};
+      const closed = new Promise<undefined>((resolve) => {
+        onClose = () => resolve(undefined);
+        rl.once('close', onClose);
+      });
+      const answer = await Promise.race([
+        readActionKey(ABORT_KEY_ANSWERS, prompt),
+        closed,
+      ]);
+      rl.removeListener('close', onClose);
+      return answer === undefined ? undefined : abortConfirmed(answer);
+    };
+    const confirmAbort = async (target: AbortTarget): Promise<boolean> => {
+      const prompt = `    ${abortPrompt(target)}`;
+      const yes = await askDefaultNo(prompt);
+      if (yes === undefined) {
+        console.log(`${prompt}(stdin closed — no one to answer: aborting)`);
+        return true;
+      }
+      if (!yes) console.log(`    ${abortDeclinedMessage(target)}`);
+      return yes;
+    };
+    // True when `choice` (an abort at this bar) may go ahead: a typed word
+    // acts at once, a single letter only after `y`.
+    const abortGoesAhead = async (
+      choice: string,
+      target: AbortTarget,
+    ): Promise<boolean> =>
+      !abortNeedsConfirm(choice) || (await confirmAbort(target));
 
     // Single-char action keys that fire immediately without pressing Enter.
     // Multi-char words (abort, approve, reject) still require Enter — intentional.
@@ -1382,6 +1536,37 @@ class OperationRunner {
     // line until the operator runs or clears it. A later [p] would append to
     // it (`echo aecho b`), and ↵ would mark a never-run step done (#115).
     let lastPaste: PendingPaste | undefined;
+    // The last command `[y]` / `[!]` started, until its pane is seen back at
+    // the prompt it was pasted at. "any key: stop waiting" hands the bar back
+    // while it still runs (a `read` prompt, a silent `read -s`, a long
+    // rollout): a stray `!` / `p` then pasted the NEXT command into that
+    // program and could press Enter on it, and a stray ↵ / `s` marked the
+    // step done or skipped. `stillRunning` asks first.
+    let lastRun:
+      | {
+          backend: CaptureBackend;
+          sessionName: string;
+          watch: RunWatch;
+          where: string;
+        }
+      | undefined;
+    // Is the last `[y]` command still in front in this pane (`where`: only
+    // when it was started from that step / rollback entry)? Forgets it once
+    // the pane is back at its prompt.
+    const stillRunning = (
+      backend: CaptureBackend | undefined,
+      sessionName: string,
+      where?: string,
+    ): boolean => {
+      const run = lastRun;
+      if (!run || run.backend !== backend || run.sessionName !== sessionName)
+        return false;
+      if (!paneLooksBusy(run.watch, backend.paneState?.(sessionName))) {
+        lastRun = undefined;
+        return false;
+      }
+      return where === undefined || run.where === where;
+    };
     // The p → y → ↵ legend prints once per run (sidecarFlowLegend).
     let flowLegendShown = false;
     // `resume`: the interrupted step's recap prints once, not on [b] back.
@@ -1407,14 +1592,11 @@ class OperationRunner {
      * run, say so and ask. `false` = go back to the bar.
      */
     const confirmDoneWithUnrunPaste = async (
-      step: number,
-      context?: string,
+      site: StepSite,
       indent = '    ',
     ): Promise<boolean> => {
       const stale = unrunPaste(lastPaste);
-      if (!stale || stale.step !== step || stale.context !== context) {
-        return true;
-      }
+      if (!stale || stale.where !== site.where) return true;
       console.log(
         `\n${indent}⚠️  The command pasted into ${stale.backend.describeTarget(stale.sessionName)} was not run. It is still on the pane's input line: ${pastePreview(stale.command)}`,
       );
@@ -1424,10 +1606,9 @@ class OperationRunner {
       logger.emit({
         type: 'user_input',
         action: 'paste_not_run',
-        step,
+        ...site.tag,
         actor: state.context.operator,
         command: stale.command,
-        ...(context ? { context } : {}),
       });
       return true;
     };
@@ -1440,17 +1621,15 @@ class OperationRunner {
      * bar. `false` = not confirmed, stay on the bar.
      */
     const askConfirm = async (
-      step: number,
+      site: StepSite,
       confirm: ResolvedConfirm | undefined,
-      context?: string,
     ): Promise<boolean> => {
       if (!confirm) return true;
       const base = {
         type: 'user_input' as const,
-        step,
+        ...site.tag,
         actor: state.context.operator,
         prompt: confirm.prompt,
-        ...(context ? { context } : {}),
       };
       console.log(`\n    ☑️  Confirm: ${confirm.prompt}`);
       if (!(await confirmKey('    Confirmed? [y / n=not yet]: '))) {
@@ -1496,18 +1675,7 @@ class OperationRunner {
     // once; the topology never changes during a run. v1 honors `needs` on
     // TOP-LEVEL steps only (matching validate), so sub-step entries (labels with
     // a letter suffix, e.g. "1a") have their outgoing needs cleared here.
-    const depGraph = buildStepDepGraph(
-      executor.getState().steps.map((s, idx) => {
-        const flat = flatSteps[idx];
-        const isTopLevel = /^\d+$/.test(flat?.label ?? '');
-        // `needs` names a step as the author wrote it (`Deploy ${APP}`), so
-        // the graph matches on the authored name, not the resolved one.
-        const authored = flat?.authoredName
-          ? { ...s.step, name: flat.authoredName }
-          : s.step;
-        return isTopLevel ? authored : { ...authored, needs: undefined };
-      }),
-    );
+    const depGraph = depGraphOf(flatSteps);
     const stepIsCompleted = (idx: number): boolean =>
       executor.getState().steps[idx]?.status === 'completed';
 
@@ -1539,7 +1707,7 @@ class OperationRunner {
     // log it to the audit stream, and persist an ApprovalRecord. Shared by
     // both branches so the audit/approval shape stays in one place.
     const recordApprovalDecision = async (
-      stepIndex: number,
+      site: StepSite,
       step: { id?: string },
       approved: boolean,
     ): Promise<void> => {
@@ -1547,12 +1715,12 @@ class OperationRunner {
       logger.emit({
         type: 'user_input',
         action: approved ? 'approved' : 'rejected',
-        step: stepIndex,
+        ...site.tag,
         actor: state.context.operator,
         ...(rationale ? { rationale } : {}),
       });
       sessionManager.addApprovalRecord(state.context.sessionId, {
-        step_id: step.id ?? String(stepIndex),
+        step_id: site.context ? site.key : (step.id ?? String(site.index)),
         approver: state.context.operator,
         approved,
         timestamp: new Date(),
@@ -1594,8 +1762,8 @@ class OperationRunner {
     // `run.advance_on_pass`: a verify PASS completes the step (the remaining
     // gates — evidence, confirm — still ask). Off by default.
     const advanceOnPass = operation.run?.advance_on_pass ?? false;
-    // The step whose latest [v] passed, for advance_on_pass.
-    let verifyPassedStep: number | undefined;
+    // The step (site key) whose latest [v] passed, for advance_on_pass.
+    let verifyPassedStep: string | undefined;
     const autoSend = operation.run?.auto_send ?? false;
     const autoExec = operation.run?.auto_exec ?? false;
 
@@ -1780,13 +1948,9 @@ class OperationRunner {
      * is exactly as the paste left it (`checkEnterSafe`). A refusal keeps it
      * armed (e.g. leave copy-mode and press [y] again) and sends nothing.
      */
-    const pressArmedEnter = (
-      where: string,
-      step: number,
-      context?: string,
-    ): RunWatch | undefined => {
+    const pressArmedEnter = (site: StepSite): RunWatch | undefined => {
       const armed = armedEnter;
-      if (!armed || armed.where !== where) {
+      if (!armed || armed.where !== site.where) {
         console.log('    ⚠️  Nothing pasted here to run — press [p] first.');
         return undefined;
       }
@@ -1812,20 +1976,26 @@ class OperationRunner {
       logger.emit({
         type: 'user_input',
         action: 'enter_sent',
-        step,
+        ...site.tag,
         session: armed.backend.describeTarget(armed.sessionName),
         command: armed.command,
         actor: state.context.operator,
-        ...(context ? { context } : {}),
       });
       console.log(
         `    ⏎  Enter sent to ${armed.backend.describeTarget(armed.sessionName)}.`,
       );
-      return {
+      const watch: RunWatch = {
         promptRow: armed.promptRow,
         shell: armed.state.currentCommand,
         offsetAtEnter: armed.offset,
       };
+      lastRun = {
+        backend: armed.backend,
+        sessionName: armed.sessionName,
+        watch,
+        where: armed.where,
+      };
+      return watch;
     };
     /**
      * After [y]: wait until the command finishes (`commandFinished` — back at
@@ -1974,255 +2144,146 @@ class OperationRunner {
       }
     };
 
-    // Resolve ${VAR} in a rollback tree (command/instruction, recursively) so
-    // what is sent, pasted, shown and logged is what actually runs — never a
-    // literal `${REGION}`. `ownerVars` are the owning step's variables.
-    const resolveRollbackTree = (
+    // A rollback's entries as the step loop walks them, exactly as the same
+    // YAML would be as a step: `when:` applies at every level; an entry with
+    // no `type:` is `manual` and one with no `name:` is named by its first
+    // line (a step's short form does both); an authored `type:` (`approval`,
+    // `automatic` for the ↵-send bar of a spawned tmux session) is kept. The
+    // owning step's variables sit under the entry's own. Then flattened with
+    // labels like the run's steps.
+    const rollbackPlan = (
       rbSteps: RollbackStep[],
       ownerVars?: Record<string, any>,
-    ): RollbackStep[] =>
-      rbSteps.map((rb) => {
-        const scope = { ...ownerVars, ...rb.variables };
+    ): FlatStep[] => {
+      const asStep = (
+        rb: RollbackStep,
+        scope: Record<string, any> | undefined,
+      ): Step => {
+        const variables = { ...scope, ...rb.variables };
+        const nested = !!rb.sub_steps?.length;
+        const firstLine = (text?: string) =>
+          text
+            ?.split('\n')
+            .find((l) => l.trim())
+            ?.trim();
         return {
           ...rb,
-          name: tryResolve(rb.name, scope),
-          command: tryResolve(rb.command, scope),
-          instruction: tryResolve(rb.instruction, scope),
-          sub_steps: rb.sub_steps
-            ? resolveRollbackTree(rb.sub_steps, scope)
-            : undefined,
-        };
+          name:
+            rb.name ??
+            firstLine(rb.command) ??
+            firstLine(rb.instruction)?.slice(0, 60) ??
+            (rb.script ? `Run ${rb.script}` : 'Rollback'),
+          type: rb.type ?? 'manual',
+          ...(Object.keys(variables).length ? { variables } : {}),
+          ...(nested
+            ? {
+                sub_steps: (rb.sub_steps ?? []).map((sub) =>
+                  asStep(sub, variables),
+                ),
+              }
+            : {}),
+        } as Step;
+      };
+      // Not pre-filtered: entries for other environments are marked (and
+      // skipped silently), so the others keep their authored numbers.
+      const entries = rbSteps.map((rb) => asStep(rb, ownerVars));
+      return flattenAndMarkForEnv(entries, targetEnv).map((flat) => {
+        const name = substituteVariables(
+          flat.step.name,
+          vars,
+          flat.step.variables,
+        );
+        return name === flat.step.name
+          ? flat
+          : {
+              ...flat,
+              authoredName: flat.step.name,
+              step: { ...flat.step, name },
+            };
       });
+    };
 
-    // Rollback delivery. Only a non-sidecar run with spawn-own tmux sessions
-    // sends rollback commands itself (send + Enter, like its forward steps).
-    // Everything else — sidecar (`--attach`, `[t]`, spawn-own) and manual
-    // without tmux — is OPERATOR-DRIVEN, exactly like a forward step: each
-    // command is shown, `[p]` pastes it into the attached pane (bracketed, no
-    // Enter), `[v]` verifies its `expect`, and the operator confirms it ran.
-    // The recorded status reflects what was confirmed, never an assumed success.
-    const autoSendsRollback = (): boolean =>
-      mode !== 'sidecar' && !!tmuxSession && !!controller;
+    // What a rollback will walk, for the "run it?" previews of `[g]` and the
+    // nearest-upstream fallback: one line per entry, with its label.
+    const printRollbackPreview = (flat: FlatStep[]): void => {
+      for (const f of flat) {
+        if (f.filteredByEnv) continue;
+        const { step } = f;
+        const cmd = tryResolve(
+          step.command ?? (step.script ? `bash ${step.script}` : undefined),
+          step.variables,
+        );
+        const what = step.sub_steps?.length
+          ? ''
+          : step.type === 'approval'
+            ? '(approval)'
+            : cmd
+              ? `$ ${cmd}`
+              : step.instruction
+                ? `(manual) ${tryResolve(step.instruction, step.variables)}`
+                : '';
+        console.log(
+          `      ${f.label}  ${step.name}${what ? ` — ${what}` : ''}`.trimEnd(),
+        );
+      }
+    };
 
+    // Every rollback ([r], nearest-upstream, [g]) is walked by the step loop
+    // (walkSteps) with its own executor: an entry has every gate a step has.
+    // The `rollback_start` / `rollback_step` / `rollback_complete` envelope
+    // is kept, so reports and older consumers read it as before. Nothing is
+    // sent without an operator key: in a spawned tmux session an automatic
+    // entry waits for ↵ (send), like an automatic step.
+    let rollbackRuns = 0;
     const runRollback = async (
       rbSteps: RollbackStep[],
       stepIndex: number,
-      context: 'rollback' | 'global' | 'nearest',
+      context: RollbackContext,
       ownerVars?: Record<string, any>,
     ): Promise<RollbackStatus> => {
-      const resolved = resolveRollbackTree(rbSteps, ownerVars);
-      if (autoSendsRollback() && controller) {
-        console.log(`    🔄 Sending rollback to tmux...`);
-        await controller.runRollbackSteps(
-          resolved,
-          stepIndex,
-          state.context.operator,
-          context,
-        );
-        console.log('    ↩  Rollback sent.');
-        return 'completed';
-      }
-      return runOperatorRollback(resolved, stepIndex, context, ownerVars);
-    };
-
-    const runOperatorRollback = async (
-      resolved: RollbackStep[],
-      stepIndex: number,
-      context: 'rollback' | 'global' | 'nearest',
-      ownerVars?: Record<string, any>,
-    ): Promise<RollbackStatus> => {
-      const entries = flattenRollbackSteps(resolved).filter(
-        (rb) => rb.command || rb.instruction,
+      const flat = rollbackPlan(rbSteps, ownerVars);
+      rollbackRuns += 1;
+      const run = rollbackRuns;
+      const rbExecutor = new OperationExecutor(
+        { ...operation, steps: flat.map((f) => f.step) },
+        { ...state.context },
       );
+      rbExecutor.excludeSteps(envFilteredIndices(flat));
+      rbExecutor.startInteractive();
+      const site = (k: number): StepSite => ({
+        index: k,
+        tag: { step: stepIndex, index: k, context },
+        key: `rollback:${run}:${k}`,
+        where: `rollback:${run}:${k}`,
+        context,
+      });
       logger.emit({
         type: 'rollback_start',
         step: stepIndex,
         triggered_by: state.context.operator,
         context,
       });
-      let executed = 0;
-      let skipped = 0;
-      let aborted = false;
+      const ended = await walkSteps({
+        executor: rbExecutor,
+        flat,
+        site,
+        depGraph: depGraphOf(flat, 'rollback'),
+        persist: () => {},
+        context,
+      });
 
-      for (let k = 0; k < entries.length; k++) {
-        const rb = entries[k];
-        const cmd = rb.command;
-        const sessionName = rb.session ?? 'default';
-        repairCapture(sessionName);
-        const backend = captureRef.backend;
-        const canCapture = !!backend?.hasTarget(sessionName);
-        const target = canCapture
-          ? (backend as CaptureBackend).describeTarget(sessionName)
-          : undefined;
-        const offset = canCapture
-          ? (backend as CaptureBackend).currentOffset(sessionName)
-          : 0;
-        const canPaste = !!(cmd && canCapture && backend?.pasteCommand);
-        // [y] only ever presses Enter for a paste made from THIS entry.
-        const rbWhere = `rollback:${context}:${stepIndex}:${k}`;
-        armedEnter = undefined;
-        const rbExpect = rb.expect
-          ? substituteExpectVars(
-              rb.expect,
-              {
-                ...getBuiltinVariables({ startTime: runStartedAt }),
-                ...vars,
-              },
-              { ...ownerVars, ...rb.variables },
-            )
-          : undefined;
-
-        console.log(
-          `\n    ↩  Rollback ${k + 1}/${entries.length}${rb.name ? `: ${rb.name}` : ''}`,
-        );
-        if (rb.instruction) console.log(`    ${rb.instruction}`);
-        if (cmd) console.log(renderCodeBlock(cmd));
-        if (rbExpect)
-          console.log(`    Expected: ${renderExpectDescription(rbExpect)}`);
-        logger.emit({
-          type: 'command_displayed',
-          step: stepIndex,
-          session: target ?? sessionName,
-          command: cmd ?? rb.instruction,
-          context,
-          ...(rb.name ? { name: rb.name } : {}),
-          ...(cmd ? {} : { instruction: true }),
-        });
-
-        let outcome: 'executed' | 'skipped' | 'aborted' | undefined;
-        let verified: boolean | undefined;
-        while (!outcome) {
-          console.log(
-            `\n${renderKeyHints([
-              ...(isArmedAt(rbWhere) ? [{ key: 'y', label: 'run it' }] : []),
-              { key: '↵', label: cmd ? 'done — I ran it' : 'done' },
-              ...(canPaste ? [{ key: 'p', label: 'paste into pane' }] : []),
-              ...(cmd ? [{ key: 'c', label: 'copy' }] : []),
-              ...(rbExpect && canCapture
-                ? [{ key: 'v', label: 'verify' }]
-                : []),
-              { key: 's', label: 'skip' },
-              { key: 'a', label: 'abort rollback' },
-            ])}`,
-          );
-          let choice = (await readActionKey(ROLLBACK_ACTION_KEYS))
-            .trim()
-            .toLowerCase();
-          if (choice === 'p' && canPaste && cmd && backend?.pasteCommand) {
-            if (blockedByUnrunPaste()) continue;
-            const beforePaste = backend.paneState?.(sessionName);
-            backend.pasteCommand(sessionName, cmd);
-            lastPaste = {
-              backend,
-              sessionName,
-              command: cmd,
-              step: stepIndex,
-              context,
-            };
-            logger.emit({
-              type: 'user_input',
-              action: 'send_to_pane',
-              step: stepIndex,
-              session: target ?? sessionName,
-              command: cmd,
-              actor: state.context.operator,
-              context,
-            });
-            const armed = await armAfterPaste(
-              backend,
-              sessionName,
-              cmd,
-              rbWhere,
-              beforePaste,
-            );
-            console.log(
-              armed
-                ? `    ⌨️  Pasted into ${target} — review it there, then [y] to run it${rbExpect && canCapture ? ' (verify follows)' : ''}.`
-                : `    ⌨️  Pasted into ${target} — review it, press Enter there to run, then ${rbExpect ? '[v] to verify or ' : ''}↵ here.`,
-            );
-            continue;
-          }
-          if (choice === 'y') {
-            const verifyNext = !!(rbExpect && canCapture && controller);
-            const watch = pressArmedEnter(rbWhere, stepIndex, context);
-            if (!watch || !backend) continue;
-            const end = await waitForCommand(
-              backend,
-              sessionName,
-              watch,
-              verifyNext,
-            );
-            if (end === 'key' || end === 'gone' || !verifyNext) continue;
-            choice = 'v'; // auto-verify: fall through to the [v] branch
-          }
-          if (choice === 'c' && cmd) {
-            await copyCommand(cmd, '    ');
-            continue;
-          }
-          if (choice === 'v' && rbExpect && canCapture && controller) {
-            const raw = (backend as CaptureBackend).readOutput(
-              sessionName,
-              offset,
-            );
-            try {
-              const { detailed } = controller.verifyOutput(
-                { name: rb.name ?? 'rollback', expect: rbExpect } as Step,
-                stepIndex,
-                raw,
-                cmd,
-                backend?.promptLine?.(sessionName),
-                context,
-              );
-              if (detailed) {
-                verified = detailed.pass;
-                console.log(renderVerifyOutcome(detailed, rbExpect));
-              }
-            } catch (err: any) {
-              console.log(`    ⚠️  Could not verify: ${err.message}`);
-            }
-            continue;
-          }
-          if (choice === 's' || choice === 'skip') outcome = 'skipped';
-          else if (choice === 'a' || choice === 'abort') outcome = 'aborted';
-          else if (
-            (await confirmDoneWithUnrunPaste(stepIndex, context)) &&
-            (await askConfirm(
-              stepIndex,
-              normalizeConfirm(rb.confirm, (text) =>
-                substituteVariables(
-                  text,
-                  {
-                    ...getBuiltinVariables({ startTime: runStartedAt }),
-                    ...vars,
-                  },
-                  { ...ownerVars, ...rb.variables },
-                ),
-              ),
-              context,
-            ))
-          ) {
-            outcome = 'executed';
-          }
-        }
-
-        logger.emit({
-          type: 'rollback_step',
-          step: stepIndex,
-          context,
-          index: k,
-          outcome,
-          actor: state.context.operator,
-          ...(verified !== undefined ? { verified } : {}),
-        });
-        if (outcome === 'executed') executed += 1;
-        else if (outcome === 'skipped') skipped += 1;
-        else {
-          aborted = true;
-          break;
-        }
-      }
-
-      const total = entries.length;
+      // Sections (entries with sub-steps) are headings, not work: not counted.
+      const states = rbExecutor.getState().steps;
+      const counted = flat.flatMap((f, k) =>
+        f.filteredByEnv || f.step.sub_steps?.length ? [] : [k],
+      );
+      const executed = counted.filter(
+        (k) => states[k].status === 'completed',
+      ).length;
+      const skipped = counted.filter(
+        (k) => states[k].status === 'skipped',
+      ).length;
+      const total = counted.length;
       const status: RollbackStatus =
         total > 0 && executed === total
           ? 'completed'
@@ -2237,25 +2298,46 @@ class OperationRunner {
         executed,
         skipped,
         total,
-        ...(aborted ? { aborted: true } : {}),
+        ...(ended === 'aborted' ? { aborted: true } : {}),
+        ...(ended === 'rejected' ? { rejected: true } : {}),
       });
       console.log(
         status === 'completed'
           ? `    ↩  Rollback complete — ${executed}/${total} step(s) run by the operator.`
-          : `    ⚠️  Rollback NOT complete — ${executed}/${total} step(s) confirmed run${skipped ? `, ${skipped} skipped` : ''}${aborted ? ', aborted' : ''}.`,
+          : `    ⚠️  Rollback NOT complete — ${executed}/${total} step(s) confirmed run${skipped ? `, ${skipped} skipped` : ''}${ended === 'aborted' ? ', aborted' : ended === 'rejected' ? ', approval rejected' : ''}.`,
       );
       return status;
     };
 
-    const doRollback = async (step: Step, i: number): Promise<void> => {
-      // Filter rollback entries to those applicable to the current environment.
+    // True when a rollback walk ran. False (nothing ran: declined, or none
+    // to run) keeps the caller on its bar: before, the automatic bars and
+    // the step bar moved on to the next step, leaving this one unrun and
+    // unlogged. `ask: false` for a step picked by number (completion screen).
+    const doRollback = async (
+      step: Step,
+      i: number,
+      ask = true,
+    ): Promise<boolean> => {
+      // The rollback entries that apply to this environment (at every level).
       const envRollback = filterRollbackByEnv(step.rollback ?? [], targetEnv);
       const stateSteps = executor.getState().steps;
 
       if (envRollback.length > 0) {
+        // One key used to start the walk: `r` sits on the primary bar, and
+        // the key after "any key: stop waiting" lands there. Preview and ask,
+        // as [g] and the nearest-upstream rollback already do.
+        console.log("\n    ↩  This step's rollback:");
+        printRollbackPreview(rollbackPlan(step.rollback ?? [], step.variables));
+        if (
+          ask &&
+          !(await askDefaultNo("    Run this step's rollback? [y/N]: "))
+        ) {
+          console.log('    ↩  Rollback not started — back at the step.');
+          return false;
+        }
         console.log('    🔄 Initiating rollback...');
-        await runRollback(envRollback, i, 'rollback', step.variables);
-        return;
+        await runRollback(step.rollback ?? [], i, 'rollback', step.variables);
+        return true;
       }
 
       // This step has no rollback applicable to this environment — offer the
@@ -2268,16 +2350,14 @@ class OperationRunner {
       );
       if (!nearest) {
         console.log('    ℹ️  No rollback defined for this step.');
-        return;
+        return false;
       }
       const sourceStep = stateSteps[nearest.stepIndex].step;
       const label = flatSteps[nearest.stepIndex].label;
       console.log('\n    This step has no rollback.');
-      for (const rb of flattenRollbackSteps(
-        resolveRollbackTree(nearest.rollback, sourceStep.variables),
-      )) {
-        if (rb.command) console.log(`      $ ${rb.command}`);
-      }
+      printRollbackPreview(
+        rollbackPlan(sourceStep.rollback ?? [], sourceStep.variables),
+      );
       const ans = (
         await question(
           `    Nearest rollback comes from step [${label}] "${sourceStep.name}" — run it? [y/N]: `,
@@ -2286,10 +2366,16 @@ class OperationRunner {
         .trim()
         .toLowerCase();
       if (ans === 'y' || ans === 'yes') {
-        await runRollback(nearest.rollback, i, 'nearest', sourceStep.variables);
-        return;
+        await runRollback(
+          sourceStep.rollback ?? [],
+          i,
+          'nearest',
+          sourceStep.variables,
+        );
+        return true;
       }
-      console.log('    ↩  Skipped.');
+      console.log('    ↩  Rollback not started — back at the step.');
+      return false;
     };
 
     // Jump to the global rollback: build the consolidated recovery from the
@@ -2302,11 +2388,8 @@ class OperationRunner {
         .getState()
         .steps.filter((s) => s.status === 'completed')
         .map((s) => s.step);
-      const rbSteps = filterRollbackByEnv(
-        buildEffectiveRollback(operation.rollback, completed),
-        targetEnv,
-      );
-      if (rbSteps.length === 0) {
+      const rbSteps = buildEffectiveRollback(operation.rollback, completed);
+      if (filterRollbackByEnv(rbSteps, targetEnv).length === 0) {
         console.log(
           '    ℹ️  Nothing to roll back globally (no rollback plan and no completed steps with rollback).',
         );
@@ -2316,17 +2399,7 @@ class OperationRunner {
       console.log(
         '\n    🔄 Global rollback will run the following (reverse order):',
       );
-      for (const rb of flattenRollbackSteps(resolveRollbackTree(rbSteps))) {
-        const cmd = rb.command
-          ? `$ ${rb.command}`
-          : rb.instruction
-            ? `(manual) ${rb.instruction}`
-            : '';
-        const label = rb.name ?? '';
-        console.log(
-          `      • ${label}${label && cmd ? ' — ' : ''}${cmd}`.trimEnd(),
-        );
-      }
+      printRollbackPreview(rollbackPlan(rbSteps));
 
       if (
         !(await confirmKey(
@@ -2339,6 +2412,8 @@ class OperationRunner {
 
       console.log('    🔄 Running global rollback...');
       await runRollback(rbSteps, i, 'global');
+      // A rejected approval inside it already stopped the run.
+      if (stoppedByRejection) return true;
 
       executor.cancel();
       console.log('\n⛔ Operation aborted after global rollback.');
@@ -2367,7 +2442,7 @@ class OperationRunner {
     // everywhere else): in `[v]` it goes back to the step bar, and where the
     // caller would stop the run (`quitKey`) only `q` does.
     const promptAssertFailureAction = async (
-      stepIndex: number,
+      site: StepSite,
       opts?: {
         allowReVerify?: boolean;
         allowMore?: boolean;
@@ -2395,7 +2470,9 @@ class OperationRunner {
         const running = opts?.stillRunning?.() ?? false;
         const allowRerun = !!opts?.allowRerun && !running;
         // Single key, like the action bar: each choice fires on press.
-        const keys = new Set(['o', 'r']);
+        // A rollback entry has no rollback of its own.
+        const canRollback = !site.context;
+        const keys = new Set(canRollback ? ['o', 'r'] : ['o']);
         if (opts?.commandToCopy) keys.add('c');
         if (opts?.allowMore) keys.add('m');
         if (opts?.allowReVerify) keys.add('v');
@@ -2406,7 +2483,7 @@ class OperationRunner {
           ...(running ? reverify : []),
           ...(allowRerun ? ['y=re-run'] : []),
           'o=override with reason',
-          'r=rollback',
+          ...(canRollback ? ['r=rollback'] : []),
           ...(opts?.commandToCopy ? ['c=copy command'] : []),
           ...(opts?.allowMore ? ['m=more'] : []),
           ...(running ? [] : reverify),
@@ -2427,18 +2504,28 @@ class OperationRunner {
           continue;
         }
         if (oc === 'o' || oc === 'override') {
-          const reason = await question('    Reason for override: ');
+          const reason = (
+            await question('    Reason for override (Enter = cancel): ')
+          ).trim();
+          // `o` then a stray Enter accepted a failed check with no reason.
+          // An override is a decision the report must explain: no reason,
+          // no override.
+          if (!reason) {
+            console.log('    ↩  No reason given — not overridden.');
+            if (rlClosed) return 'stop';
+            continue;
+          }
           logger.emit({
             type: 'user_input',
             action: 'override',
-            step: stepIndex,
+            ...site.tag,
             actor: state.context.operator,
-            reason: reason.trim(),
+            reason,
           });
           console.log('    ⚠️  Override accepted.');
           return 'override';
         }
-        if (isRollback(oc)) return 'rollback';
+        if (canRollback && isRollback(oc)) return 'rollback';
         if (opts?.allowMore && (oc === 'm' || oc === 'more')) return 'more';
         if (
           opts?.allowReVerify &&
@@ -2451,6 +2538,12 @@ class OperationRunner {
           );
           continue;
         }
+        if (
+          opts?.quitKey &&
+          isQuit(oc) &&
+          !(await abortGoesAhead(oc, site.context ? 'rollback' : 'run'))
+        )
+          continue;
         return 'stop';
       }
     };
@@ -2458,9 +2551,10 @@ class OperationRunner {
     const promptAction = async (
       hints: Array<{ key: string; label: string }>,
       commandToCopy?: string,
+      keys?: ReadonlySet<string>,
     ): Promise<string> => {
       console.log(`\n${renderKeyHints(hints)}`);
-      const ans = await readActionKey();
+      const ans = await readActionKey(keys);
       const choice = ans.trim().toLowerCase();
       if (commandToCopy && (choice === 'c' || choice === 'copy')) {
         await copyCommand(commandToCopy);
@@ -2503,7 +2597,7 @@ class OperationRunner {
         : undefined;
 
     const captureEvidence = async (
-      stepIndex: number,
+      site: StepSite,
       evidenceConfig: Step['evidence'],
       captureSinceStepStart: () => string | undefined,
       // The pane's rendered screen — offered when nothing new was printed
@@ -2718,7 +2812,7 @@ class OperationRunner {
       // into the persisted session.
       const item: EvidenceItem = {
         id,
-        step_id: String(stepIndex),
+        step_id: site.key,
         type: evidenceType,
         content: storedPath ?? content,
         filename,
@@ -2740,7 +2834,7 @@ class OperationRunner {
 
       logger.emit({
         type: 'evidence_captured',
-        step: stepIndex,
+        ...site.tag,
         evidence_id: item.id,
         evidence_type: evidenceType,
         automatic,
@@ -2755,23 +2849,23 @@ class OperationRunner {
       if (mismatch) console.log(`    ℹ️  ${mismatch}`);
     };
 
-    const stepEvidence = (stepIndex: number): EvidenceItem[] =>
+    const stepEvidence = (site: StepSite): EvidenceItem[] =>
       (
         sessionManager.getSession(state.context.sessionId)?.evidence ?? []
-      ).filter((e) => e.step_id === String(stepIndex));
+      ).filter((e) => e.step_id === site.key);
 
     // Whether step i requires evidence, none has been captured yet, and
     // enforcement is enabled (default on; --no-require-evidence disables it).
-    const needsEvidenceGate = (stepIndex: number, s: Step): boolean =>
+    const needsEvidenceGate = (site: StepSite, s: Step): boolean =>
       requireEvidence &&
       !!s.evidence?.required &&
-      stepEvidence(stepIndex).length === 0;
+      stepEvidence(site).length === 0;
 
     // Remove a previously captured evidence item from the current step — lists
     // the step's evidence, lets the operator pick one, and deletes any copied
     // file from the session's evidence directory along with the session record.
-    const removeStepEvidence = async (stepIndex: number): Promise<void> => {
-      const items = stepEvidence(stepIndex);
+    const removeStepEvidence = async (site: StepSite): Promise<void> => {
+      const items = stepEvidence(site);
       if (items.length === 0) {
         console.log('    ⚠️  No evidence captured for this step yet.');
         return;
@@ -2830,7 +2924,7 @@ class OperationRunner {
 
       logger.emit({
         type: 'evidence_removed',
-        step: stepIndex,
+        ...site.tag,
         evidence_id: removed.id,
         evidence_type: removed.type,
         description: removed.description,
@@ -2846,18 +2940,18 @@ class OperationRunner {
     // re-assert), or show the full (non-truncated) output.
     // Steps whose passing verify already auto-captured evidence — so repeated
     // [v] presses don't record duplicate command_output items.
-    const autoVerifiedSteps = new Set<number>();
+    const autoVerifiedSteps = new Set<string>();
 
     // Close the loop between expect and evidence: a PASSING [v] verify records
     // the verified pane output as command_output evidence (once per step), so
     // the output you checked also becomes the output you keep.
     const captureVerifiedEvidence = (
-      stepIndex: number,
+      site: StepSite,
       output: string,
       captureScreen?: () => string | undefined,
     ): void => {
-      if (autoVerifiedSteps.has(stepIndex) || !output.trim()) return;
-      autoVerifiedSteps.add(stepIndex);
+      if (autoVerifiedSteps.has(site.key) || !output.trim()) return;
+      autoVerifiedSteps.add(site.key);
 
       // Prefer the pane's rendered SCREEN (capture-pane -p -J) over the raw
       // pipe-pane slice used for assertion: the screen is clean text with no
@@ -2868,7 +2962,7 @@ class OperationRunner {
       if (!evidenceOutput) return;
 
       const item = buildVerifiedEvidenceItem(
-        stepIndex,
+        site.key,
         evidenceOutput,
         state.context.operator,
       );
@@ -2876,7 +2970,7 @@ class OperationRunner {
       sessionManager.addEvidence(state.context.sessionId, item);
       logger.emit({
         type: 'evidence_captured',
-        step: stepIndex,
+        ...site.tag,
         evidence_id: item.id,
         evidence_type: 'command_output',
         automatic: true,
@@ -2888,7 +2982,7 @@ class OperationRunner {
 
     const verifyManualOutput = async (
       step: Step,
-      stepIndex: number,
+      site: StepSite,
       captureSinceStepStart: () => string | undefined,
       // ${VAR}-resolved copy of step.expect, used only for rendering the
       // checklist so it matches the "Expected:" line. The assertion itself
@@ -2931,13 +3025,15 @@ class OperationRunner {
         console.log('    🔍 Checking expected output...');
         const { assertResult, detailed } = controller.verifyOutput(
           step,
-          stepIndex,
+          site.tag.step,
           output,
           commandToCopy,
           readPromptLine?.(),
+          rollbackTagOf(site),
         );
 
         if (!assertResult || !detailed) return;
+        verifyResults.set(site.key, assertResult.pass);
 
         console.log(
           renderVerifyOutcome(detailed, displayExpect ?? step.expect, {
@@ -2946,8 +3042,8 @@ class OperationRunner {
         );
 
         if (assertResult.pass) {
-          captureVerifiedEvidence(stepIndex, output, captureScreen);
-          verifyPassedStep = stepIndex;
+          captureVerifiedEvidence(site, output, captureScreen);
+          verifyPassedStep = site.key;
           console.log(
             advanceOnPass
               ? '    ✅ Verify passed.'
@@ -2971,7 +3067,7 @@ class OperationRunner {
           );
         }
 
-        const action = await promptAssertFailureAction(stepIndex, {
+        const action = await promptAssertFailureAction(site, {
           allowReVerify: true,
           allowMore: !expand,
           commandToCopy,
@@ -2991,8 +3087,8 @@ class OperationRunner {
           expand = false;
           continue;
         }
-        if (action === 'rollback') {
-          await doRollback(step, stepIndex);
+        if (action === 'rollback' && !site.context) {
+          await doRollback(step, site.index);
         } else if (action === 'stop') {
           // Back to the step bar — the run goes on; the step is not done.
           console.log('    ↩  Back to the step — not marked done.');
@@ -3074,12 +3170,16 @@ class OperationRunner {
     process.on('SIGINT', onAbortSignal);
     rl.on('SIGINT', onAbortSignal);
 
-    try {
-      const steps = executor.getState().steps;
-      // ONE step number in the run: the manual's (`flatSteps[k].label`).
-      // Every picker, message, event note and the report use it via `ref`.
-      const pickableSteps = toPositioned(flatSteps);
-      const ref = (k: number): string => stepRef(pickableSteps, k);
+    // The step numbers of one walked list (the run's steps, or a rollback's
+    // entries): ONE number per step, the manual's label (`flat[k].label`).
+    // Every picker, message, event note and the report use it via `ref`.
+    const makeStepNav = (
+      flat: FlatStep[],
+      noun: string,
+      siteOf: (k: number) => StepSite,
+    ) => {
+      const pickableSteps = toPositioned(flat);
+      const ref = (k: number): string => stepRef(pickableSteps, k, noun);
       const labelOf = (k: number): string =>
         pickableSteps[k]?.label ?? String(k + 1);
 
@@ -3126,13 +3226,161 @@ class OperationRunner {
 
       // Record a step as skipped in the black box so the report/step_log shows
       // it (StepRecord.status 'skipped'). Used by [j] jump and run --from-step.
+      // A rollback entry also ends with its `rollback_step` (the envelope).
       const logSkip = (k: number): void => {
+        const site = siteOf(k);
         logger.emit({
           type: 'step_skip',
-          step: k,
+          ...site.tag,
           label: labelOf(k),
-          name: flatSteps[k].step.name,
+          name: flat[k].step.name,
         });
+        if (site.context && !flat[k].step.sub_steps?.length)
+          logger.emit({
+            type: 'rollback_step',
+            ...site.tag,
+            outcome: 'skipped',
+            actor: state.context.operator,
+          });
+      };
+      return { ref, labelOf, pickStep, logSkip };
+    };
+
+    // Set when an approval is rejected, in the run or in a rollback walked
+    // from it: the run stops there (fail closed) and is saved, so `resume`
+    // asks for the approval again. Nothing after the rejected step runs.
+    let stoppedByRejection: string | undefined;
+    const stopForRejection = (site: StepSite, what: string): void => {
+      stoppedByRejection = what;
+      logger.emit({
+        type: 'run_stopped',
+        reason: 'approval_rejected',
+        ...site.tag,
+        actor: state.context.operator,
+      });
+      if (site.context)
+        logger.emit({
+          type: 'rollback_step',
+          ...site.tag,
+          outcome: 'rejected',
+          actor: state.context.operator,
+        });
+      // The RUN's executor: a rejection inside a rollback stops the run too.
+      executor.cancel();
+      persistProgress();
+      console.log(
+        `\n⛔ Approval rejected at ${what}${site.context ? ' (in a rollback)' : ''} — the run stops here; nothing after it runs.`,
+      );
+      console.log(
+        site.context
+          ? '   Once it is approved, resume this session: the run is back at the step the rollback started from, and the rollback can be run again.'
+          : '   Once it is approved, resume this session: the approval is asked again.',
+      );
+    };
+
+    // The latest verify result per step / rollback entry (site key), for the
+    // `verified` field of a rollback entry's `rollback_step`.
+    const verifyResults = new Map<string, boolean>();
+
+    // ONE loop for everything the operator walks: the run's steps, and each
+    // rollback's entries ([r], nearest-upstream, [g]). A rollback entry gets
+    // what a step gets (approval, evidence, verify, confirm, [p]/[y]/[!],
+    // [b]/[j], --pic focus, needs, sub-step labels) because it IS walked as a
+    // step; its events carry the rollback's context (StepSite) so they fold
+    // into the rollback record. There is no rollback of a rollback.
+    const walkSteps = async (track: StepTrack): Promise<WalkEnd> => {
+      // The walked list's executor, steps, graph and progress-save shadow
+      // the run's: for the forward walk they ARE the run's.
+      const { executor, flat: flatSteps, depGraph } = track;
+      const persistProgress = track.persist;
+      const inRollback = !!track.context;
+      const noun = inRollback ? 'Rollback' : 'Step';
+      const stepIsCompleted = (idx: number): boolean =>
+        executor.getState().steps[idx]?.status === 'completed';
+      const steps = executor.getState().steps;
+      const { ref, labelOf, pickStep, logSkip } = makeStepNav(
+        flatSteps,
+        noun,
+        track.site,
+      );
+      let end: WalkEnd = 'done';
+
+      // In a rollback, `q` (or `a`, the old rollback key) aborts the
+      // rollback, not the run.
+      const barKeys = inRollback
+        ? new Set([...IMMEDIATE_ACTION_CHARS, 'a'])
+        : IMMEDIATE_ACTION_CHARS;
+      const isQuitHere = (c: string): boolean =>
+        isQuit(c) || (inRollback && (c === 'a' || c === 'abort'));
+      // What a `q` here ends (the abort question names it).
+      const walkKind: AbortTarget = inRollback ? 'rollback' : 'run';
+      const quitMenuItem = {
+        key: 'q',
+        label: inRollback ? 'abort rollback' : 'quit',
+      };
+      const rollbackMenuItems = inRollback
+        ? []
+        : [{ key: 'r', label: 'rollback' }, ...globalRollbackMenuItem];
+      // `r` / `g` on a rollback entry: refused, the bar asks again.
+      const rollbackRefused = (c: string): boolean => {
+        if (!inRollback || !(isRollback(c) || isGlobalRollback(c)))
+          return false;
+        console.log(
+          '    ⚠️  This is a rollback entry: a rollback has no rollback of its own. q aborts the rollback.',
+        );
+        return true;
+      };
+      // promptAction for a bar that is asked once: a refused key asks again,
+      // and so does a single-letter abort the operator did not confirm.
+      // `r` / `g` run here: the choice comes back only once a rollback ran
+      // (then the run moves on, as before). Declined, or nothing to roll
+      // back, asks again: it used to move on to the next step unrun.
+      const promptBarAction = async (
+        hints: Array<{ key: string; label: string }>,
+        commandToCopy: string | undefined,
+        step: Step,
+        i: number,
+      ): Promise<string> => {
+        for (;;) {
+          const choice = await promptAction(hints, commandToCopy);
+          if (rollbackRefused(choice)) continue;
+          if (isQuitHere(choice) && !(await abortGoesAhead(choice, walkKind)))
+            continue;
+          if (isGlobalRollback(choice) && !(await doGlobalRollback(i)))
+            continue;
+          if (isRollback(choice) && !(await doRollback(step, i))) continue;
+          return choice;
+        }
+      };
+      const abortWalk = (k: number): void => {
+        if (inRollback)
+          logger.emit({
+            type: 'rollback_step',
+            ...track.site(k).tag,
+            outcome: 'aborted',
+            actor: state.context.operator,
+          });
+        executor.cancel();
+        console.log(
+          inRollback
+            ? '\n    ⛔ Rollback aborted by operator.'
+            : '\n⛔ Execution aborted by operator.',
+        );
+      };
+      // A step / entry is done. A rollback entry also ends with its
+      // `rollback_step` (outcome + verify), the envelope reports read.
+      const emitStepComplete = (s: StepSite): void => {
+        logger.emit({ type: 'step_complete', ...s.tag });
+        if (s.context && !flatSteps[s.index]?.step.sub_steps?.length) {
+          const verified = verifyResults.get(s.key);
+          logger.emit({
+            type: 'rollback_step',
+            ...s.tag,
+            outcome: 'executed',
+            actor: state.context.operator,
+            ...(verified !== undefined ? { verified } : {}),
+          });
+        }
       };
 
       // run --from-step marks steps before the start index as skipped in the
@@ -3140,56 +3388,96 @@ class OperationRunner {
       // skips up front so they appear in the report. Resume marks prior steps
       // 'completed' instead, so this only fires for a startup jump.
       const startIndex = executor.getState().currentStepIndex;
-      for (let k = 0; k < startIndex; k++) {
+      for (let k = 0; k < startIndex && !inRollback; k++) {
         // Env-filtered steps were auto-skipped silently — exclude them from
         // the report's initial skip list to keep the log clean.
         if (steps[k].status === 'skipped' && !flatSteps[k].filteredByEnv)
           logSkip(k);
       }
 
-      // Steps whose unmet-needs gate we've already bounced off once — prevents an
-      // infinite go-back loop under piped/EOF stdin (empty answer = go back).
-      const gatedBackOnce = new Set<number>();
-
-      // Set by [b] → "re-run only": the step to come back to once the revisited
-      // step is done. The steps in between keep their status (#117).
-      let returnTo: number | undefined;
-      let revisiting = -1;
+      // Where to come back to once the step being run out of order is done:
+      // [b] → "re-run only" (#117) and a `needs` prerequisite run before the
+      // step that needs it. The steps in between keep their status. A stack
+      // (innermost last), recorded on every navigation event so `resume`
+      // comes back too (`pendingReturns`).
+      const returns: ReturnFrame[] = [...(track.returns ?? [])];
+      const returnStack = (): ReturnFrame[] => returns.map((f) => ({ ...f }));
+      // A step that needs others → the prerequisites already run for it in
+      // this detour (each is offered once, so a skipped one cannot bounce
+      // the loop back forever).
+      const prerequisitesRun = new Map<number, number[]>();
+      // A prerequisite being run → the step that needs it (report note).
+      const prerequisiteOf = new Map<number, number>();
+      // Resumed in the middle of a detour: the step waiting for its needs
+      // still says which ran first (the prerequisite's own note is in the
+      // record already).
+      for (const f of returns)
+        if (f.needs)
+          prerequisitesRun.set(f.to, [
+            ...(prerequisitesRun.get(f.to) ?? []),
+            f.revisiting,
+          ]);
 
       stepLoop: for (let i = startIndex; i < steps.length; i++) {
+        // An approval rejected here, or in a rollback walked from here,
+        // stops the run (fail closed): nothing after it runs.
+        if (stoppedByRejection) {
+          end = 'rejected';
+          break;
+        }
         // A paste armed for [y] never carries over to another step (or back
         // to this one via [b]).
         armedEnter = undefined;
-        // Wait until the loop has moved PAST the revisited step (done, skipped
-        // or rolled back), then go straight back.
-        if (returnTo !== undefined && i > revisiting) {
-          if (i < returnTo) {
-            const back = returnTo;
-            returnTo = undefined;
-            executor.returnToStep(back);
-            persistProgress();
+        // Wait until the loop has moved PAST the step run out of order (done,
+        // skipped or rolled back), then go straight back. A return already
+        // behind the loop (a [j] past it) is dropped.
+        while (
+          returns.length > 0 &&
+          i > (returns.at(-1) as ReturnFrame).revisiting
+        ) {
+          const frame = returns.pop() as ReturnFrame;
+          // Jumped past it: nothing to come back to.
+          if (i > frame.to) continue;
+          const back = frame.to;
+          if (i === back) {
+            // The step run out of order sat right before this one: the loop
+            // is back already. Recorded, so `resume` has no return pending.
             logger.emit({
               type: 'user_input',
               action: 'rerun_return',
-              step: back,
+              ...track.site(back).tag,
               actor: state.context.operator,
               notes: `back at ${ref(back)}`,
+              return_stack: returnStack(),
             });
-            console.log(
-              `\n    ↪  Back at ${ref(back)}. The steps in between keep their status.`,
-            );
-            i = back - 1;
+            console.log(`\n    ↪  Back at ${ref(back)}.`);
             continue;
           }
-          returnTo = undefined;
+          executor.returnToStep(back);
+          persistProgress();
+          logger.emit({
+            type: 'user_input',
+            action: 'rerun_return',
+            ...track.site(back).tag,
+            actor: state.context.operator,
+            notes: `back at ${ref(back)}`,
+            return_stack: returnStack(),
+          });
+          console.log(
+            `\n    ↪  Back at ${ref(back)}. The steps in between keep their status.`,
+          );
+          i = back - 1;
+          continue stepLoop;
         }
         const { step } = steps[i];
+        const site = track.site(i);
         // Heading uses the single-env manual's dotted number (`Step 10.2`)
         // plus the flat progress position, so the sidecar maps 1:1 onto the
         // `generate manual --env` output the operator has open.
         const position = describeStepPosition(
           flatSteps.map((f) => ({ ...f, name: f.step.name })),
           i,
+          noun,
         );
         const stepNum = position.heading;
         const typeLabel = step.type.toUpperCase();
@@ -3226,58 +3514,122 @@ class OperationRunner {
           continue;
         }
 
-        // Forward gating: if this step's `needs` aren't all completed (e.g. a
-        // dependency was skipped by [j] jump or --from-step), warn and offer to
-        // go back. Skipped ≠ completed. Operator agency: [y] proceeds anyway.
+        // `needs`: a prerequisite this run has not completed (skipped by [j]
+        // or --from-step, never reached, skipped by hand) is run first, then
+        // the loop comes back here. Run-once: a completed prerequisite is
+        // never run again, so a value it recorded stays the one it recorded.
+        // Skipped ≠ completed. The operator may start anyway ([y]).
+        let needsNote: { action: string; notes: string } | undefined;
         const missing = unmetNeeds(depGraph, i, stepIsCompleted);
         if (missing.length > 0) {
-          const firstUnmet = missing[0];
+          const alreadyRun = prerequisitesRun.get(i);
+          const runnable = prerequisitesToRun(
+            depGraph,
+            i,
+            stepIsCompleted,
+          ).filter((k) => !flatSteps[k].filteredByEnv);
+          const next = runnable.find((k) => !alreadyRun?.includes(k));
           const missingLabels = missing
-            .map((k) => `${steps[k].step.name} (${steps[k].status})`)
+            .map((k) => `${ref(k)} (${steps[k].status})`)
             .join(', ');
-          console.log(`\n${DIVIDER}`);
-          console.log(`${stepNum} ${typeLabel}: ${step.name}`);
-          console.log(`    ⚠️  This step needs: ${missingLabels}`);
-          const proceed = (
-            await question(
-              `    Start anyway? [y=proceed / Enter=go back to "${steps[firstUnmet].step.name}"]: `,
-            )
-          )
-            .trim()
-            .toLowerCase();
-          if (proceed === 'y' || proceed === 'yes') {
-            logger.emit({
-              type: 'user_input',
-              action: 'needs_override',
-              step: i,
-              actor: state.context.operator,
-              notes: `unmet needs: ${missingLabels}`,
-            });
-          } else if (gatedBackOnce.has(i)) {
-            // Already went back from this gate once and returned unsatisfied —
-            // proceed to avoid an infinite bounce (piped/EOF stdin).
-            logger.emit({
-              type: 'user_input',
-              action: 'needs_override',
-              step: i,
-              actor: state.context.operator,
-              notes: `unmet needs (auto-proceed after go-back): ${missingLabels}`,
-            });
-          } else {
-            gatedBackOnce.add(i);
-            logger.emit({
-              type: 'user_input',
-              action: 'back',
-              step: i,
-              actor: state.context.operator,
-              notes: `go back to unmet dependency: ${steps[firstUnmet].step.name}`,
-            });
-            executor.goToStep(firstUnmet);
+          const goToPrerequisite = (target: number): void => {
+            prerequisitesRun.set(i, [...(alreadyRun ?? []), target]);
+            prerequisiteOf.set(target, i);
+            returns.push({ to: i, revisiting: target, needs: true });
+            executor.revisitStep(target);
             persistProgress();
-            i = firstUnmet - 1;
+            logger.emit({
+              type: 'user_input',
+              action: 'needs_goto',
+              ...site.tag,
+              target,
+              actor: state.context.operator,
+              notes: `running ${ref(target)} first (needed by ${ref(i)})`,
+              return_stack: returnStack(),
+            });
+            console.log(
+              `    ⛓  Running ${ref(target)} first. ${ref(i)} comes next.`,
+            );
+          };
+          if (next !== undefined && alreadyRun) {
+            // Back from one prerequisite with another still to run: the
+            // operator already chose to run them first.
+            console.log(`\n${DIVIDER}`);
+            console.log(`${stepNum} ${typeLabel}: ${step.name}`);
+            console.log(`    ⛓  Still needs: ${missingLabels}`);
+            goToPrerequisite(next);
+            i = next - 1;
             continue;
           }
+          console.log(`\n${DIVIDER}`);
+          console.log(`${stepNum} ${typeLabel}: ${step.name}`);
+          console.log(`    ⛓  This step needs: ${missingLabels}`);
+          const unreachable = missing.filter((k) => flatSteps[k].filteredByEnv);
+          if (unreachable.length > 0)
+            console.log(
+              `    ⚠️  Not in this environment (when:): ${unreachable.map(ref).join(', ')}`,
+            );
+          const offer = next ?? runnable[0];
+          let answer = '';
+          if (rlClosed) {
+            // stdin is gone: run what can run (once each), then go on.
+            answer = next !== undefined ? '' : 'y';
+          } else {
+            for (;;) {
+              answer = (
+                await question(
+                  offer !== undefined
+                    ? `    Start anyway? [y=start without it / Enter=run ${ref(offer)} first, then come back]: `
+                    : '    Start anyway? [y=start without it / q=quit]: ',
+                )
+              )
+                .trim()
+                .toLowerCase();
+              if (
+                isQuitHere(answer) &&
+                !(await abortGoesAhead(answer, walkKind))
+              )
+                continue;
+              if (
+                offer !== undefined ||
+                answer === 'y' ||
+                answer === 'yes' ||
+                isQuitHere(answer)
+              )
+                break;
+              if (rlClosed) {
+                answer = 'y';
+                break;
+              }
+            }
+          }
+          if (isQuitHere(answer)) {
+            abortWalk(i);
+            break;
+          }
+          if (offer !== undefined && answer !== 'y' && answer !== 'yes') {
+            goToPrerequisite(offer);
+            i = offer - 1;
+            continue;
+          }
+          needsNote = {
+            action: 'needs_override',
+            notes: `⚠️ Started without its needs: ${missingLabels}`,
+          };
+        } else if (prerequisitesRun.has(i)) {
+          needsNote = {
+            action: 'needs_satisfied',
+            notes: `⛓ Its needs ran first: ${(prerequisitesRun.get(i) ?? []).map(ref).join(', ')}`,
+          };
         }
+        prerequisitesRun.delete(i);
+        const neededBy = prerequisiteOf.get(i);
+        prerequisiteOf.delete(i);
+        if (neededBy !== undefined && !needsNote)
+          needsNote = {
+            action: 'needs_prerequisite',
+            notes: `⛓ Run first: ${ref(neededBy)} needs it`,
+          };
 
         const resolvedCommand = tryResolve(step.command, step.variables);
         // A script-only step has no inline command; its runnable action is
@@ -3306,7 +3658,11 @@ class OperationRunner {
 
         // `sessions` shows where the run is by the manual's number, also
         // when it is aborted before any step completes.
-        sessionManager.setCurrentStepLabel(state.context.sessionId, labelOf(i));
+        if (!inRollback)
+          sessionManager.setCurrentStepLabel(
+            state.context.sessionId,
+            labelOf(i),
+          );
 
         // What is on the clipboard now: [e] offers what is copied after this.
         clipboardAtStepStart = lookAtClipboard();
@@ -3314,19 +3670,49 @@ class OperationRunner {
         // Emit step_start for every step so the report can reconstruct the timeline
         logger.emit({
           type: 'step_start',
-          step: i,
+          ...site.tag,
           label: labelOf(i),
           name: step.name,
           pic: step.pic,
           reviewer: step.reviewer,
+          // A rollback entry's record lists what it asked for, as the old
+          // rollback record did (command, or its instruction).
+          ...(inRollback
+            ? {
+                // The pane it is shown for (`tmux pane …:app.0`) when one
+                // is attached, as the rollback record always said.
+                session:
+                  attachedPaneTarget(step.session ?? 'default') ??
+                  step.session ??
+                  'default',
+                ...(runnableCommand
+                  ? { command: runnableCommand }
+                  : resolvedInstruction
+                    ? { command: resolvedInstruction, instruction: true }
+                    : {}),
+                ...(step.sub_steps?.length ? { section: true } : {}),
+              }
+            : {}),
         });
+        // What `needs` did on the way here, as a note on this step's record.
+        if (needsNote)
+          logger.emit({
+            type: 'user_input',
+            action: needsNote.action,
+            ...site.tag,
+            actor: state.context.operator,
+            notes: needsNote.notes,
+          });
 
         console.log(`\n${DIVIDER}`);
         console.log(`${stepNum} ${typeLabel}: ${step.name}`);
         if (position.parent) console.log(`    Section  : ${position.parent}`);
+        const returnFrame = returns.at(-1);
         console.log(
-          returnTo !== undefined && i === revisiting
-            ? `    Next     : back to ${ref(returnTo)} (re-running this step only)`
+          returnFrame && i === returnFrame.revisiting
+            ? returnFrame.needs
+              ? `    Next     : back to ${ref(returnFrame.to)} (it needs this step)`
+              : `    Next     : back to ${ref(returnFrame.to)} (re-running this step only)`
             : position.next
               ? `    Next     : ${position.next} (${position.remaining} remaining)`
               : '    Next     : — last step',
@@ -3360,7 +3746,12 @@ class OperationRunner {
         // `resume` picked this step up again after the run stopped on it:
         // say what was done on it before (a command sent from samaritan may
         // already have run), once, and record it on the step for report.md.
-        if (resumed && resumed.recap.index === i && !resumedRecapShown) {
+        if (
+          !inRollback &&
+          resumed?.recap &&
+          resumed.recap.index === i &&
+          !resumedRecapShown
+        ) {
           resumedRecapShown = true;
           console.log('');
           for (const line of recapLines(resumed.recap)) {
@@ -3369,7 +3760,7 @@ class OperationRunner {
           logger.emit({
             type: 'user_input',
             action: 'resumed_after_abort',
-            step: i,
+            ...site.tag,
             actor: state.context.operator,
             notes: recapNote(resumed.recap),
             pasted: resumed.recap.pastedAt !== undefined,
@@ -3387,7 +3778,7 @@ class OperationRunner {
           console.log('    ▶  (section — sub-steps follow)');
           await executor.executeStepManually(i, 'section header');
           persistProgress();
-          logger.emit({ type: 'step_complete', step: i });
+          emitStepComplete(site);
           continue;
         }
 
@@ -3409,30 +3800,25 @@ class OperationRunner {
 
           if (controller && step.session && resolvedCommand) {
             // tmux-backed automatic step
-            const choice = await promptAction(
+            const choice = await promptBarAction(
               [
                 { key: '↵', label: 'send' },
                 { key: 'c', label: 'copy' },
                 { key: 's', label: 'skip' },
-                { key: 'r', label: 'rollback' },
-                ...globalRollbackMenuItem,
-                { key: 'q', label: 'quit' },
+                ...rollbackMenuItems,
+                quitMenuItem,
               ],
               resolvedCommand,
+              step,
+              i,
             );
-            if (isQuit(choice)) {
-              executor.cancel();
-              console.log('\n⛔ Execution aborted by operator.');
+            if (isQuitHere(choice)) {
+              abortWalk(i);
               break;
             }
-            if (isGlobalRollback(choice)) {
-              if (await doGlobalRollback(i)) break;
-              continue;
-            }
-            if (isRollback(choice)) {
-              await doRollback(step, i);
-              continue;
-            }
+            // [g] / [r] already ran inside promptBarAction.
+            if (isGlobalRollback(choice)) break;
+            if (isRollback(choice)) continue;
             if (isSkip(choice)) {
               executor.skipStep(i);
               // Logged, or the report shows an operator skip as an unfinished step.
@@ -3440,7 +3826,12 @@ class OperationRunner {
               console.log('    ⏭  Skipped.');
               continue;
             }
-            await controller.sendCommand(step.session, resolvedCommand, i);
+            await controller.sendCommand(
+              step.session,
+              resolvedCommand,
+              i,
+              rollbackTagOf(site),
+            );
             await executor.executeStepManually(
               i,
               `sent via tmux [${step.session}]`,
@@ -3454,18 +3845,26 @@ class OperationRunner {
                 `    🔍 Checking expected output for: ${resolvedCommand ?? step.command}`,
               );
               const { state: vState, assertResult } =
-                await controller.runVerify(step, i);
+                await controller.runVerify(
+                  step,
+                  site.tag.step,
+                  rollbackTagOf(site),
+                );
               if (assertResult) {
+                verifyResults.set(site.key, assertResult.pass);
                 console.log(renderAssertOutcome(assertResult));
                 if (!assertResult.pass) {
-                  const action = await promptAssertFailureAction(i, {
-                    commandToCopy: resolvedCommand,
-                    quitKey: true,
-                  });
-                  if (action === 'rollback') {
-                    await doRollback(step, i);
-                    continue;
-                  }
+                  const askAction = () =>
+                    promptAssertFailureAction(site, {
+                      commandToCopy: resolvedCommand,
+                      quitKey: true,
+                    });
+                  let action = await askAction();
+                  // A rollback that did not run (declined, none to run)
+                  // asks again instead of moving on to the next step.
+                  while (action === 'rollback' && !(await doRollback(step, i)))
+                    action = await askAction();
+                  if (action === 'rollback') continue;
                   if (action === 'stop') {
                     console.log('    ❌ Stopping due to failed assertion.');
                     break;
@@ -3476,37 +3875,32 @@ class OperationRunner {
               logger.emit({
                 type: 'user_input',
                 action: 'verify_ok',
-                step: i,
+                ...site.tag,
                 actor: state.context.operator,
               });
             }
-            controller.completeStep(i);
+            emitStepComplete(site);
           } else {
             // prompt-only automatic step
-            const choice = await promptAction(
+            const choice = await promptBarAction(
               [
                 { key: '↵', label: 'confirm' },
                 ...(resolvedCommand ? [{ key: 'c', label: 'copy' }] : []),
                 { key: 's', label: 'skip' },
-                { key: 'r', label: 'rollback' },
-                ...globalRollbackMenuItem,
-                { key: 'q', label: 'quit' },
+                ...rollbackMenuItems,
+                quitMenuItem,
               ],
               resolvedCommand,
+              step,
+              i,
             );
-            if (isQuit(choice)) {
-              executor.cancel();
-              console.log('\n⛔ Execution aborted by operator.');
+            if (isQuitHere(choice)) {
+              abortWalk(i);
               break;
             }
-            if (isGlobalRollback(choice)) {
-              if (await doGlobalRollback(i)) break;
-              continue;
-            }
-            if (isRollback(choice)) {
-              await doRollback(step, i);
-              continue;
-            }
+            // [g] / [r] already ran inside promptBarAction.
+            if (isGlobalRollback(choice)) break;
+            if (isRollback(choice)) continue;
             if (isSkip(choice)) {
               executor.skipStep(i);
               // Logged, or the report shows an operator skip as an unfinished step.
@@ -3519,10 +3913,10 @@ class OperationRunner {
             logger.emit({
               type: 'user_input',
               action: 'confirmed',
-              step: i,
+              ...site.tag,
               actor: state.context.operator,
             });
-            logger.emit({ type: 'step_complete', step: i });
+            emitStepComplete(site);
             console.log('    ✅ Step marked complete.');
           }
         } else if (step.type === 'manual' || isSidecarAutomatic) {
@@ -3538,7 +3932,7 @@ class OperationRunner {
               console.log(renderCodeBlock(resolvedCommand));
               logger.emit({
                 type: 'command_displayed',
-                step: i,
+                ...site.tag,
                 session: sessionName,
                 command: resolvedCommand,
               });
@@ -3567,7 +3961,7 @@ class OperationRunner {
               const sessionName = step.session ?? 'default';
               logger.emit({
                 type: 'command_displayed',
-                step: i,
+                ...site.tag,
                 session: sessionName,
                 command: runnableCommand,
               });
@@ -3657,6 +4051,18 @@ class OperationRunner {
               return false;
             }
             if (blockedByUnrunPaste()) return false;
+            if (stillRunning(backend, sessionName)) {
+              console.log(
+                `    ⏳ ${backend.describeTarget(sessionName)} is not back at its prompt: the last command may still be running, and a paste would go to it.`,
+              );
+              if (!(await askDefaultNo('    Paste anyway? [y/N]: '))) {
+                console.log(
+                  '    ↩  Nothing pasted. Wait for it, or [v] to check it.',
+                );
+                return false;
+              }
+              lastRun = undefined;
+            }
             const beforePaste = backend.paneState?.(sessionName);
             // Anchor [v] to this paste: only output after it counts.
             recordPasteAnchor(backend, sessionName, beforePaste);
@@ -3665,7 +4071,8 @@ class OperationRunner {
               backend,
               sessionName,
               command: runnableCommand,
-              step: i,
+              where: site.where,
+              name: step.name,
             };
             // Recorded as a user_input breadcrumb (not command_sent): sidecar
             // never executes, so folding it into the step's command list would
@@ -3673,7 +4080,7 @@ class OperationRunner {
             logger.emit({
               type: 'user_input',
               action: 'send_to_pane',
-              step: i,
+              ...site.tag,
               session: sessionName,
               command: runnableCommand,
               actor: state.context.operator,
@@ -3682,7 +4089,7 @@ class OperationRunner {
               backend,
               sessionName,
               runnableCommand,
-              `step:${i}`,
+              site.where,
               beforePaste,
             );
             const target = backend.describeTarget(sessionName);
@@ -3706,7 +4113,7 @@ class OperationRunner {
             'prompt' | 'quiet' | 'gone' | 'key' | undefined
           > => {
             const backend = captureRef.backend;
-            const watch = pressArmedEnter(`step:${i}`, i);
+            const watch = pressArmedEnter(site);
             if (!watch || !backend) return undefined;
             return waitForCommand(backend, sessionName, watch, !!step.expect);
           };
@@ -3718,7 +4125,7 @@ class OperationRunner {
           };
           const rerunStepCommand = async (): Promise<boolean> => {
             if (!(await pasteStepCommand('rerun'))) return false;
-            if (!isArmedAt(`step:${i}`)) return false;
+            if (!isArmedAt(site.where)) return false;
             const end = await runArmedStepPaste();
             return end === 'prompt' || end === 'quiet';
           };
@@ -3726,12 +4133,12 @@ class OperationRunner {
           const verifyThenMaybeAdvance = async (): Promise<boolean> => {
             verifyPassedStep = undefined;
             await verifyStep();
-            return advanceOnPass && verifyPassedStep === i;
+            return advanceOnPass && verifyPassedStep === site.key;
           };
           const verifyStep = (): Promise<void> =>
             verifyManualOutput(
               step,
-              i,
+              site,
               captureSinceStepStart,
               resolvedExpect,
               runnableCommand,
@@ -3771,13 +4178,15 @@ class OperationRunner {
             logger.emit({
               type: 'user_input',
               action: 'done_without_run',
-              step: i,
+              ...site.tag,
               actor: state.context.operator,
             });
             return true;
           };
 
           let manualNotes = '';
+          // [r] ran this step's rollback from the bar (the run then moves on).
+          let rolledBack = false;
           // Set by the [b] back / [j] jump actions: the index to navigate to.
           // Handled right after the inner loop so step execution is bypassed.
           // navIsJump distinguishes a forward jump (skip intermediate steps)
@@ -3787,9 +4196,9 @@ class OperationRunner {
           // [b] → re-run only the picked step, then come back (#117).
           let navRerunOnly = false;
           const earlierPaste = unrunPaste(lastPaste);
-          if (earlierPaste && earlierPaste.step !== i) {
+          if (earlierPaste && earlierPaste.where !== site.where) {
             console.log(
-              `\n    ⚠️  ${earlierPaste.backend.describeTarget(earlierPaste.sessionName)} still has the paste from "${steps[earlierPaste.step]?.step.name ?? ref(earlierPaste.step)}" on its input line, not run: ${pastePreview(earlierPaste.command)}`,
+              `\n    ⚠️  ${earlierPaste.backend.describeTarget(earlierPaste.sessionName)} still has the paste from "${earlierPaste.name}" on its input line, not run: ${pastePreview(earlierPaste.command)}`,
             );
           }
           const stepConfirm = normalizeConfirm(
@@ -3807,7 +4216,8 @@ class OperationRunner {
           // without running the command twice; anything else is the normal
           // step, with the recap above it. Once per resume.
           if (
-            resumed?.recap.index === i &&
+            !inRollback &&
+            resumed?.recap?.index === i &&
             !resumedVerifyDone &&
             (resumed.recap.enterSentAt || resumed.recap.pastedAt) &&
             step.expect
@@ -3842,14 +4252,14 @@ class OperationRunner {
               verifyPassedStep = undefined;
               await verifyManualOutput(
                 step,
-                i,
+                site,
                 fromScrollback,
                 resolvedExpect,
                 runnableCommand,
                 () => captureRef.backend?.captureScreen?.(sessionName),
                 () => captureRef.backend?.promptLine?.(sessionName),
               );
-              if (verifyPassedStep === i) {
+              if (verifyPassedStep === site.key) {
                 verifiedBeforeStop = true;
                 advance = advanceOnPass;
                 console.log(
@@ -3859,7 +4269,10 @@ class OperationRunner {
             }
           }
           while (true) {
-            const evidenceForStep = stepEvidence(i);
+            // Stopped from inside this bar (a rejection in a rollback walked
+            // from a failed verify): nothing more on this step.
+            if (executor.getState().status === 'cancelled') break;
+            const evidenceForStep = stepEvidence(site);
             if (stepConfirm && !advance) {
               console.log(
                 `\n    ☑️  Confirm before done: ${stepConfirm.prompt}${stepConfirm.result === 'required' ? ' (result required)' : ''}`,
@@ -3874,16 +4287,17 @@ class OperationRunner {
             // works whether shown or not (see src/lib/step-actions.ts).
             const barContext = {
               sidecar: mode === 'sidecar',
-              armed: isArmedAt(`step:${i}`),
+              armed: isArmedAt(site.where),
               hasCommand: !!runnableCommand,
               hasExpect: !!step.expect,
               paneAttached: !!captureRef.backend?.hasTarget(sessionName),
               canRun: canRerun(),
               hasEvidence: evidenceForStep.length > 0,
-              evidenceMissing: needsEvidenceGate(i, step),
+              evidenceMissing: needsEvidenceGate(site, step),
               canGoBack: i > 0,
               canJump: i < steps.length - 1,
-              hasGlobalRollback,
+              hasGlobalRollback: hasGlobalRollback && !inRollback,
+              inRollback,
             };
             const hints = stepActionHints(barContext);
             const legend =
@@ -3895,7 +4309,7 @@ class OperationRunner {
               console.log(`\n    ${legend}`);
             }
             if (!advance) console.log(`\n${renderKeyHints(hints.primary)}`);
-            const input = advance ? '' : await readActionKey();
+            const input = advance ? '' : await readActionKey(barKeys);
             if (advance) {
               advance = false;
               console.log('    ⏩ Completing the step (run.advance_on_pass).');
@@ -3905,12 +4319,13 @@ class OperationRunner {
               console.log(renderKeyHints(hints.more));
               continue;
             }
-            if (isQuit(inputChoice)) {
-              executor.cancel();
-              console.log('\n⛔ Execution aborted by operator.');
+            if (isQuitHere(inputChoice)) {
+              if (!(await abortGoesAhead(inputChoice, walkKind))) continue;
+              abortWalk(i);
               manualNotes = '';
               break;
             }
+            if (rollbackRefused(inputChoice)) continue;
             if (
               runnableCommand &&
               (inputChoice === 'c' || inputChoice === 'copy')
@@ -3924,7 +4339,7 @@ class OperationRunner {
                 logger.emit({
                   type: 'user_input',
                   action: 'note',
-                  step: i,
+                  ...site.tag,
                   actor: state.context.operator,
                   notes: note,
                 });
@@ -3934,7 +4349,7 @@ class OperationRunner {
             }
             if (inputChoice === 'e' || inputChoice === 'evidence') {
               await captureEvidence(
-                i,
+                site,
                 step.evidence,
                 captureSinceStepStart,
                 () => captureRef.backend?.captureScreen?.(sessionName),
@@ -3945,7 +4360,7 @@ class OperationRunner {
               evidenceForStep.length &&
               (inputChoice === 'x' || inputChoice === 'remove')
             ) {
-              await removeStepEvidence(i);
+              await removeStepEvidence(site);
               continue;
             }
             if (
@@ -4037,9 +4452,9 @@ class OperationRunner {
               // [!] — paste + the same guarded Enter in one key (the command
               // is already on screen above). Its own key, not `y`: a `y`
               // meant for a y/n prompt must never start a command.
-              if (!isArmedAt(`step:${i}`)) {
+              if (!isArmedAt(site.where)) {
                 if (!(await pasteStepCommand('run'))) continue;
-                if (!isArmedAt(`step:${i}`)) continue;
+                if (!isArmedAt(site.where)) continue;
               }
               const end = await runArmedStepPaste();
               if (step.expect && (end === 'prompt' || end === 'quiet'))
@@ -4062,7 +4477,7 @@ class OperationRunner {
               // re-run only the picked step and come back here instead.
               if (navTarget < i - 1) {
                 navRerunOnly = await confirmKey(
-                  `    Re-run only ${ref(navTarget)}, then come back to ${ref(i)}? [y / n=rewind: everything from Step ${labelOf(navTarget)} to Step ${labelOf(i)} runs again]: `,
+                  `    Re-run only ${ref(navTarget)}, then come back to ${ref(i)}? [y / n=rewind: everything from ${noun} ${labelOf(navTarget)} to ${noun} ${labelOf(i)} runs again]: `,
                 );
               }
               break;
@@ -4087,12 +4502,23 @@ class OperationRunner {
               navIsJump = true;
               break;
             }
-            if (hasGlobalRollback && isGlobalRollback(inputChoice)) {
+            if (
+              hasGlobalRollback &&
+              !inRollback &&
+              isGlobalRollback(inputChoice)
+            ) {
               if (await doGlobalRollback(i)) {
                 manualNotes = '';
                 break;
               }
               continue;
+            }
+            // [r] runs here: nothing ran (declined, none to roll back) stays
+            // on the bar; it used to move on to the next step, not done.
+            if (!inRollback && isRollback(inputChoice)) {
+              if (!(await doRollback(step, i))) continue;
+              rolledBack = true;
+              break;
             }
             // A known action key that does not apply here ([v] without
             // expect, [p] without a command, …) used to fall through to
@@ -4101,6 +4527,32 @@ class OperationRunner {
             if (unavailable) {
               console.log(`    ⚠️  ${unavailable}`);
               continue;
+            }
+            // ↵ / notes / `s` while the command `[y]` started from THIS step
+            // is still in front (the operator stopped waiting): a stray key
+            // there would finish or skip a step whose command has not
+            // finished. A passed verify already saw its output.
+            const leaving = input.trim().toLowerCase();
+            if (
+              !isRollback(leaving) &&
+              leaving !== 'abort' &&
+              verifyResults.get(site.key) !== true &&
+              stillRunning(captureRef.backend, sessionName, site.where)
+            ) {
+              console.log(
+                `\n    ⏳ The command started in ${captureRef.backend?.describeTarget(sessionName)} is not back at its prompt — it may still be running.`,
+              );
+              const yes = await askDefaultNo(
+                isSkip(leaving)
+                  ? '    Skip anyway? [y/N]: '
+                  : '    Mark done anyway? [y/N]: ',
+              );
+              if (yes === false) {
+                console.log(
+                  '    ↩  Back to the step. Wait for it, or [v] to check it.',
+                );
+                continue;
+              }
             }
             // About to complete this step (any non-action input = confirm or
             // free-text notes). If it requires evidence and none is captured,
@@ -4111,7 +4563,7 @@ class OperationRunner {
               !isSkip(pending) &&
               !isRollback(pending) &&
               pending !== 'abort' &&
-              needsEvidenceGate(i, step)
+              needsEvidenceGate(site, step)
             ) {
               console.log(
                 `\n    ${evidenceGateMessage(!!captureRef.backend?.hasTarget(sessionName), wantedEvidenceTypes(step.evidence))}`,
@@ -4122,7 +4574,7 @@ class OperationRunner {
               !isSkip(pending) &&
               !isRollback(pending) &&
               pending !== 'abort' &&
-              !(await confirmDoneWithUnrunPaste(i))
+              !(await confirmDoneWithUnrunPaste(site))
             ) {
               continue;
             }
@@ -4133,7 +4585,7 @@ class OperationRunner {
               !isSkip(pending) &&
               !isRollback(pending) &&
               pending !== 'abort' &&
-              !(await askConfirm(i, stepConfirm))
+              !(await askConfirm(site, stepConfirm))
             ) {
               continue;
             }
@@ -4156,30 +4608,30 @@ class OperationRunner {
               for (let k = i; k < navTarget; k++) logSkip(k);
             } else if (navRerunOnly) {
               executor.revisitStep(navTarget);
-              revisiting = navTarget;
-              // Keep the furthest point if a re-run nests another re-run.
-              returnTo = Math.max(returnTo ?? i, i);
+              // Back here once it is done; an outer return stays below it.
+              returns.push({ to: i, revisiting: navTarget });
             } else {
               executor.goToStep(navTarget);
-              returnTo = undefined;
+              returns.length = 0;
             }
             persistProgress();
             logger.emit({
               type: 'user_input',
               action: navIsJump ? 'jump' : navRerunOnly ? 'rerun' : 'back',
-              step: i,
+              ...site.tag,
               actor: state.context.operator,
               notes: navIsJump
                 ? `jumped to ${ref(navTarget)}`
                 : navRerunOnly
-                  ? `re-running ${ref(navTarget)} only, then back to ${ref(returnTo ?? i)}`
+                  ? `re-running ${ref(navTarget)} only, then back to ${ref(i)}`
                   : `re-running from ${ref(navTarget)}`,
+              return_stack: returnStack(),
             });
             console.log(
               navIsJump
                 ? `    ⏭  Jumping to ${ref(navTarget)} — steps in between marked skipped.`
                 : navRerunOnly
-                  ? `    ↩  Re-running ${ref(navTarget)} only. ${ref(returnTo ?? i)} comes next.`
+                  ? `    ↩  Re-running ${ref(navTarget)} only. ${ref(i)} comes next.`
                   : `    ↩  Going back to ${ref(navTarget)} — re-running from there.`,
             );
             i = navTarget - 1;
@@ -4188,14 +4640,11 @@ class OperationRunner {
 
           const choice = manualNotes.trim().toLowerCase();
           if (choice === 'abort') {
-            executor.cancel();
-            console.log('\n⛔ Execution aborted by operator.');
+            abortWalk(i);
             break;
           }
-          if (isRollback(choice)) {
-            await doRollback(step, i);
-            continue;
-          }
+          // The step's rollback ran from the bar: the run moves on.
+          if (rolledBack) continue;
           if (isSkip(choice)) {
             executor.skipStep(i);
             // Logged, or the report shows an operator skip as an unfinished step.
@@ -4213,70 +4662,137 @@ class OperationRunner {
           logger.emit({
             type: 'user_input',
             action: 'confirmed',
-            step: i,
+            ...site.tag,
             actor: state.context.operator,
             notes: manualNotes.trim() || undefined,
           });
-          logger.emit({ type: 'step_complete', step: i });
+          emitStepComplete(site);
           console.log('    ✅ Step marked complete.');
         } else if (step.type === 'approval') {
           if (resolvedInstruction) console.log(`\n    ${resolvedInstruction}`);
-          // Loop the approval bar so evidence capture (and the evidence-
-          // required nudge) happen inline on the SAME bar — no sub-menu.
+          // An approval is a gate, and a gate that cannot tell never passes:
+          // only `approve` completes it. `reject` stops the run (resumable:
+          // `resume` asks again). `s` skips it only when the step says
+          // `approval.allow_skip: true`. Anything else (a bare ↵, a typo)
+          // asks again. Evidence and notes happen on this same bar.
+          const allowSkip = step.approval?.allow_skip === true;
           while (true) {
-            const choice = await promptAction([
-              { key: 'approve', label: 'approve' },
-              { key: 'reject', label: 'reject' },
-              { key: 'e', label: 'evidence' },
-              { key: 'r', label: 'rollback' },
-              ...globalRollbackMenuItem,
-              { key: 's', label: 'skip' },
-            ]);
+            if (executor.getState().status === 'cancelled') break stepLoop;
+            const choice = await promptAction(
+              [
+                { key: 'approve↵', label: 'approve' },
+                { key: 'reject↵', label: 'reject (stops the run)' },
+                { key: 'e', label: 'evidence' },
+                { key: 'n', label: 'note' },
+                ...(inRollback
+                  ? []
+                  : [
+                      { key: 'r↵', label: 'rollback' },
+                      ...(hasGlobalRollback
+                        ? [{ key: 'g↵', label: 'global rollback' }]
+                        : []),
+                    ]),
+                ...(allowSkip ? [{ key: 's', label: 'skip' }] : []),
+                quitMenuItem,
+              ],
+              undefined,
+              APPROVAL_ACTION_KEYS,
+            );
             if (choice === 'e' || choice === 'evidence') {
-              await captureEvidence(i, step.evidence, () => undefined);
+              await captureEvidence(site, step.evidence, () => undefined);
               continue;
             }
-            if (isGlobalRollback(choice)) {
+            if (choice === 'n' || choice === 'note') {
+              const note = (await readMultiline('    Note: '))?.trim();
+              if (note) {
+                logger.emit({
+                  type: 'user_input',
+                  action: 'note',
+                  ...site.tag,
+                  actor: state.context.operator,
+                  notes: note,
+                });
+                console.log('    📝 Note recorded.');
+              }
+              continue;
+            }
+            if (isQuitHere(choice) || choice === 'abort') {
+              if (!(await abortGoesAhead(choice, walkKind))) continue;
+              abortWalk(i);
+              break stepLoop;
+            }
+            if (rollbackRefused(choice)) continue;
+            // [r] / [g] roll back and come back to THIS bar: the approval
+            // is still undecided, so the run must not move past it.
+            if (hasGlobalRollback && isGlobalRollback(choice)) {
               if (await doGlobalRollback(i)) break stepLoop;
-              continue stepLoop;
+              continue;
             }
             if (isRollback(choice)) {
               await doRollback(step, i);
-              continue stepLoop;
+              continue;
             }
             if (choice === 'approve') {
-              if (needsEvidenceGate(i, step)) {
+              if (needsEvidenceGate(site, step)) {
                 console.log(
                   `\n    ${evidenceGateMessage(false, wantedEvidenceTypes(step.evidence))}`,
                 );
                 continue;
               }
-              await recordApprovalDecision(i, step, true);
+              await recordApprovalDecision(site, step, true);
               await executor.executeStepManually(i, 'approved');
               persistProgress();
-              logger.emit({ type: 'step_complete', step: i });
+              emitStepComplete(site);
               console.log('    ✅ Approved.');
               break;
             }
             if (choice === 'reject') {
-              await recordApprovalDecision(i, step, false);
+              await recordApprovalDecision(site, step, false);
+              stopForRejection(site, ref(i));
+              end = 'rejected';
+              break stepLoop;
+            }
+            if (isSkip(choice)) {
+              if (!allowSkip) {
+                console.log(
+                  '    ⚠️  This approval cannot be skipped: type approve or reject, or q to stop. (A step that may be skipped says approval.allow_skip: true.)',
+                );
+                continue;
+              }
               executor.skipStep(i);
+              // Logged, or the report shows an operator skip as an unfinished step.
+              logSkip(i);
               persistProgress();
-              console.log('    ❌ Rejected — step skipped.');
+              console.log('    ⏭  Skipped (approval.allow_skip).');
               break;
             }
-            executor.skipStep(i);
-            // Logged, or the report shows an operator skip as an unfinished step.
-            logSkip(i);
-            console.log('    ⏭  Skipped.');
-            break;
+            console.log(
+              `    ⚠️  Not a decision${choice ? ` ("${choice}")` : ''}: type approve or reject, then ↵.`,
+            );
           }
         } else {
           await executor.executeStepManually(i, 'confirmed');
           persistProgress();
-          logger.emit({ type: 'step_complete', step: i });
+          emitStepComplete(site);
         }
       }
+
+      if (stoppedByRejection) return 'rejected';
+      if (end === 'done' && executor.getState().status === 'cancelled')
+        return 'aborted';
+      return end;
+    };
+
+    try {
+      const { pickStep } = makeStepNav(flatSteps, 'Step', forwardSite);
+      await walkSteps({
+        executor,
+        flat: flatSteps,
+        site: forwardSite,
+        depGraph,
+        persist: persistProgress,
+        returns: resumed?.returns,
+      });
 
       // Finishing the last step must not close the door on rollback: offer
       // [r]/[g] on a completion screen. Shown only when something can be rolled
@@ -4322,7 +4838,8 @@ class OperationRunner {
               rollbackable,
             );
             if (picked !== undefined)
-              await doRollback(finalSteps[picked].step, picked);
+              await doRollback(finalSteps[picked].step, picked, false);
+            if (stoppedByRejection) break;
             continue;
           }
           break;

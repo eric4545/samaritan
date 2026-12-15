@@ -39,7 +39,7 @@ function teamPhrase(phrase: string): VaguePhrase {
 }
 
 /**
- * The instruction's prose lines (1-based line numbers): lines inside a
+ * A prose field's lines (1-based line numbers): lines inside a
  * ``` or ~~~ fence are literal paste content, and `inline code` is too.
  */
 export function proseLines(text: string): { line: number; text: string }[] {
@@ -85,6 +85,56 @@ function vagueHits(info: StepInfo, phrases: readonly VaguePhrase[]): RuleHit[] {
   return hits;
 }
 
+/** The prose fields `style/terminology` reads, in the order it reports them. */
+const TERMINOLOGY_FIELDS = ['name', 'instruction', 'description'] as const;
+
+/**
+ * A step's own text for `field`. A variant's `step.name` is the display name
+ * the engine gives it (`X [variants.env]`); its own `name`, if it sets one,
+ * is on the base step's `variants.<env>` entry.
+ */
+function proseField(info: StepInfo, field: string): unknown {
+  if (field === 'name' && info.onlyEnv !== undefined) {
+    const variants = (
+      info.base?.step as { variants?: Record<string, { name?: unknown }> }
+    )?.variants;
+    return variants?.[info.onlyEnv]?.name;
+  }
+  return (info.step as unknown as Record<string, unknown>)[field];
+}
+
+function terminologyHits(
+  info: StepInfo,
+  terms: readonly { pattern: RegExp; replacement: string }[],
+): RuleHit[] {
+  const hits: RuleHit[] = [];
+  for (const field of TERMINOLOGY_FIELDS) {
+    const text = proseField(info, field);
+    if (typeof text !== 'string' || text.trim() === '') continue;
+    const multiline = text.includes('\n');
+    for (const { line, text: prose } of proseLines(text)) {
+      const label = [
+        ...(field === 'name' ? [] : [field]),
+        ...(multiline ? [`line ${line}`] : []),
+      ].join(', ');
+      const where = `step "${info.stepName}"${label ? ` (${label})` : ''}`;
+      const matches = terms
+        .map((t) => ({ match: t.pattern.exec(prose), ...t }))
+        .filter((m) => m.match !== null)
+        .sort((a, b) => (a.match?.index ?? 0) - (b.match?.index ?? 0));
+      for (const { match, replacement } of matches) {
+        hits.push({
+          message: `${where}: "${match?.[0]}" → "${replacement}" (team glossary)`,
+          step: info.step,
+          field,
+          commandLine: multiline ? line : undefined,
+        });
+      }
+    }
+  }
+  return hits;
+}
+
 export const INSTRUCTION_RULES: OperationRule[] = [
   {
     kind: 'operation',
@@ -102,6 +152,25 @@ export const INSTRUCTION_RULES: OperationRule[] = [
         ...ctx.config.vague_phrases.map(teamPhrase),
       ];
       return ctx.all.flatMap((info) => vagueHits(info, phrases));
+    },
+  },
+  {
+    kind: 'operation',
+    id: 'style/terminology',
+    tier: 3,
+    defaultSeverity: 'warning',
+    inValidate: 'warning',
+    description:
+      'A term the team glossary (`lint.glossary`: wrong term → replacement) replaces, in a step `name`, `instruction` or `description`. Literal, case-insensitive, whole words; fenced blocks and inline code are skipped; `command` and `expect` are not read.',
+    check: (ctx: OperationRuleContext) => {
+      const terms = Object.entries(ctx.config.glossary).map(
+        ([term, replacement]) => ({
+          pattern: teamPhrase(term).pattern,
+          replacement,
+        }),
+      );
+      if (terms.length === 0) return [];
+      return ctx.all.flatMap((info) => terminologyHits(info, terms));
     },
   },
 ];

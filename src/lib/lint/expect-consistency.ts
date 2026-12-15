@@ -1,11 +1,17 @@
+import { describeCommand } from './classify';
 import type { NormalizedCommand } from './command-model';
+import { compareKeys, type ResourceKey } from './resource-key';
 import {
+  envsOf,
   expectChecks,
   type OperationRule,
+  outputCommand,
   type RuleHit,
   type StepInfo,
   stepAt,
 } from './rule-types';
+import { sequencesIn } from './step-dataflow';
+import type { Outcome } from './tools/registry';
 
 const LITERAL_FIELDS = [
   'contains',
@@ -69,12 +75,6 @@ const containsVsMatches: OperationRule = {
     return hits;
   },
 };
-
-/** The command whose output the step's `expect` sees (last top-level one). */
-function outputCommand(info: StepInfo): NormalizedCommand | undefined {
-  const top = info.commands.filter((c) => c.context !== 'substitution');
-  return top[top.length - 1];
-}
 
 const TEXT_FIELDS = [...LITERAL_FIELDS, ...REGEX_FIELDS, 'equals'];
 
@@ -155,8 +155,107 @@ const multilineContains: OperationRule = {
   },
 };
 
+/** Checks that pass when the text IS there (not `not_contains`, …). */
+const POSITIVE_FIELDS = TEXT_FIELDS.filter((f) => !/^not?_/.test(f));
+
+/** `token` as a whole word of `text` (`_` is part of a word). */
+function hasWord(text: string, token: string): boolean {
+  const isWord = (ch: string | undefined) =>
+    ch !== undefined && /[A-Za-z0-9_]/.test(ch);
+  for (
+    let at = text.indexOf(token);
+    at !== -1;
+    at = text.indexOf(token, at + 1)
+  ) {
+    if (!isWord(text[at - 1]) && !isWord(text[at + token.length])) return true;
+  }
+  return false;
+}
+
+interface Change {
+  info: StepInfo;
+  cmd: NormalizedCommand;
+  key: ResourceKey | undefined;
+  outcome: Outcome;
+}
+
+const verbToken: OperationRule = {
+  kind: 'operation',
+  id: 'expect/verb-token',
+  tier: 2,
+  defaultSeverity: 'warning',
+  inValidate: 'warning',
+  description:
+    "An `expect` waiting for the status of another kind of change than the one the run made: after `aws cloudformation update-stack`, a check for `CREATE_COMPLETE` never passes (the stack ends in `UPDATE_COMPLETE`). The change is the nearest earlier one (or the step's own) of the same tool on the same resource; the statuses each change leads to are tool-profile data (`outcomes`: built in for CloudFormation stacks, RDS, ElastiCache and ECS services; more with `lint.tools`). A command with no known outcome is not checked. Negative checks (`not_contains`, …) are not read.",
+  check(ctx) {
+    const envs = envsOf(ctx);
+    const hits: RuleHit[] = [];
+    for (const env of envs) {
+      for (const steps of sequencesIn(ctx, env)) {
+        const changes: Change[] = [];
+        for (const info of steps) {
+          for (const cmd of info.commands) {
+            const outcome = ctx.tools.outcomeOf(cmd);
+            if (outcome) {
+              changes.push({
+                info,
+                cmd,
+                key: ctx.tools.resourceKey(cmd),
+                outcome,
+              });
+            }
+          }
+          if (info.step.expect === undefined) continue;
+          // The latest change this step's own commands can show: the same
+          // tool, a resource that is not another one.
+          const shows = (c: Change) =>
+            info.commands.some((read) => {
+              if (!ctx.tools.sameTool(read, c.cmd)) return false;
+              const readKey = ctx.tools.resourceKey(read);
+              return (
+                !c.key ||
+                !readKey ||
+                compareKeys(c.key, readKey) !== 'different'
+              );
+            });
+          let change: Change | undefined;
+          for (let k = changes.length - 1; k >= 0 && !change; k--) {
+            if (shows(changes[k])) change = changes[k];
+          }
+          if (!change) continue;
+          for (const check of expectChecks(info.step.expect)) {
+            for (const field of POSITIVE_FIELDS) {
+              const value = check[field];
+              if (typeof value !== 'string') continue;
+              if (change.outcome.tokens.some((t) => hasWord(value, t))) {
+                continue;
+              }
+              const wrong = change.outcome.others.filter((t) =>
+                hasWord(value, t),
+              );
+              if (wrong.length === 0) continue;
+              const by =
+                change.info === info
+                  ? 'this step'
+                  : `step "${change.info.stepName}"`;
+              hits.push(
+                hit(
+                  info,
+                  `\`${field}\` looks for ${wrong.map((t) => `\`${t}\``).join(', ')}, but the change ${by} makes (\`${describeCommand(change.cmd, ctx.tools)}\`) ends in ${change.outcome.tokens.map((t) => `\`${t}\``).join(' or ')}`,
+                ),
+              );
+            }
+          }
+        }
+      }
+    }
+    return hits;
+  },
+};
+
 export const EXPECT_RULES: OperationRule[] = [
   containsVsMatches,
   jsonShape,
   multilineContains,
+  verbToken,
 ];

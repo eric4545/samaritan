@@ -45,34 +45,74 @@ one `?` per piped run (readline gotcha drops the lines after it).
   `[y]` run it — Enter for that paste, guarded (see "`[y]` run it" below).
 - `[b]` back (not on first step), `[j]` jump forward (not on last step),
   `[r]` per-step rollback, `[g]` global rollback (when `operation.rollback`
-  exists), `q`/`quit`/`Ctrl+C` abort. See "Rollback delivery" below.
+  exists), `q`/`quit`/`Ctrl+C` abort (`q` asks `[y/N]` first, see
+  "`q`/`Ctrl+C` abort" below). See "Rollback delivery" below.
 
-## Rollback delivery — operator-driven unless non-sidecar spawn-own tmux
+## One loop: `walkSteps(track)` walks steps AND rollback entries
 
-`runRollback(rbSteps, i, context, ownerVars)` first `${VAR}`-resolves the
-tree (`resolveRollbackTree`, recursive). ONLY `mode !== 'sidecar'` with a
-spawn-own `tmuxSession` sends via `controller.runRollbackSteps` (send+Enter →
-`status:'success'`). Everything else (sidecar `--attach`/`[t]`/spawn-own, and
-manual without tmux) goes through `runOperatorRollback`: per entry it emits
-`command_displayed` (+`context`), offers `↵` done · `p` paste (same
-`pasteCommand` as forward `[p]`, no multi-line prompt; `y` after it = same
-guarded Enter as forward `[y]`, `where = rollback:<ctx>:<step>:<k>`; logs
-`user_input/send_to_pane` with `context`) · `c` · `v` (`verifyOutput(...,
-context)` → the `assert_result` folds onto the rollback entry, NOT the step)
-· `s` · `a`, then emits `rollback_step {index, outcome, verified?}`; finally
-`rollback_complete {status: completed|partial|not_executed, executed, skipped,
-total}`. NEVER emit `command_sent` or `success` for something only displayed
-(the original bug: attach mode printed commands, sent nothing, logged
-`command_sent` to a nonexistent `default` session, and `success`).
-`StepController.rollback/runRollbackSteps` without tmux likewise log
-`command_displayed` + `not_executed`. `foldEvents` routes ANY `context` on
-`command_sent`/`command_displayed`/`pane_captured`/`assert_result`/
-`user_input` to the open rollback record. After the loop, if the run reached
-the end and `[r]`/`[g]` have something to undo, an **All steps done** screen
-(`COMPLETION_KEYS`) offers them — skipped when readline is closed (`rlClosed`,
-piped stdin) so scripted runs end as before. Single-key y/n via
-`confirmKey()` (`readActionKey(CONFIRM_KEYS, prompt)`). e2e: "--attach
-rollback" + "completion screen" (`e2e-rollback.yaml`).
+The step loop is `walkSteps(track: StepTrack)` (run.ts). The forward run is
+one walk (`executor`, `flatSteps`, `forwardSite`, `persistProgress`); every
+rollback (`[r]`, nearest-upstream, `[g]`, the completion screen) is another
+walk over its entries (`runRollback`): `rollbackPlan(rbSteps, ownerVars)` =
+the entries as steps (`type` default `manual`, as a step's short form; name
+default = first line; owner's variables under the entry's), flattened with
+`flattenAndMarkForEnv` (labels `1`, `1.2`; nested `when:` marks, NOT
+pre-filtered, so siblings keep their numbers), its OWN `OperationExecutor`
+(`excludeSteps(envFilteredIndices)`), `depGraphOf(flat)`, no persist. Never
+re-add a separate rollback loop or a send-only path: that duplicate is what
+dropped approval/evidence/script/when/labels (the parity bug).
+
+Inside the walker `executor`/`flatSteps`/`steps`/`depGraph`/`persistProgress`
+SHADOW the run's; `doRollback`/`doGlobalRollback`/`stepIsCompleted` outside
+it are the run's. **`StepSite`** (`track.site(k)`) is where everything done
+on a step belongs: `tag` is spread into EVERY event (`{step}` forward;
+`{step: owner, index, context}` rollback), `key` = evidence `step_id` +
+verify-pass / auto-evidence key (`rollback:<run>:<k>`), `where` = `[p]`/`[y]`
+pin (`PendingPaste.where`). Helpers take a site, never a bare index:
+`captureEvidence`, `stepEvidence`, `needsEvidenceGate`, `removeStepEvidence`,
+`captureVerifiedEvidence`, `verifyManualOutput`, `promptAssertFailureAction`,
+`askConfirm`, `confirmDoneWithUnrunPaste`, `recordApprovalDecision`,
+`pressArmedEnter`; the controller's `verifyOutput`/`runVerify`/
+`sendCommand`/`completeStep` take `rollbackTagOf(site)`. A new emit in the
+loop MUST spread `site.tag`, or a rollback entry's event folds into the
+forward step.
+
+In a rollback walk (`inRollback`): heading `[↩ Rollback 1.2 · 3/5]`
+(`describeStepPosition(..., noun)`, `stepRef(..., noun)`); no `r`/`g`
+(`rollbackRefused`, `stepActionHints({inRollback})`, `unavailableKeyMessage`);
+`q`/`a`/`abort` = `abortWalk` (rollback only, `rollback_step` outcome
+`aborted`); resume recap / scrollback verify / `setCurrentStepLabel` are
+forward only. `step_start` of an entry carries `command`/`instruction`/
+`session`/`section`. `emitStepComplete(site)` and `logSkip` also emit the
+envelope's `rollback_step {index, outcome, verified?}` (not for sections);
+`runRollback` emits `rollback_start` / `rollback_complete {status,
+executed, skipped, total, aborted?, rejected?}` (sections not counted).
+`foldEvents` routes every `ROLLBACK_ENTRY_EVENTS` event with `context` to
+`foldRollbackEntry`: `step_start` opens the entry (a re-run by index
+replaces it), the rest find it by `index` (old logs: the latest entry, and
+`command_displayed`/`command_sent` without `index` push one, as before).
+`renderRollbackEntry` renders an entry with a `label` (approval, verify,
+confirm, notes, evidence, sent output); old records render as before.
+`interruptedStepRecap` ignores `context` events (an entry's `step` is the
+owner's). NEVER emit `command_sent` or `success` for something only
+displayed. Nothing is sent without a key: a `type: automatic` entry in a
+non-sidecar spawned-tmux run gets the `↵ send` bar, like a step.
+
+## Approval steps fail closed
+
+The approval bar (`APPROVAL_ACTION_KEYS` = `e n s q`: `r`/`g` need Enter so
+`reject` can be typed on a TTY) accepts `approve` (evidence gate first),
+`reject` → `stopForRejection(site, ref)`: `run_stopped {reason:
+'approval_rejected', ...site.tag}` (+ `rollback_step` outcome `rejected` in
+a rollback), the RUN's executor `cancel()` + `persistProgress()` (so the
+session is paused and `resume` re-asks; the step stays `pending`), walk ends
+`'rejected'`; every walk checks `stoppedByRejection` at the loop top and the
+manual bar on `cancelled`. `s` only with `approval.allow_skip: true` (else
+refused); `r`/`g` roll back and STAY on the bar (the old `continue stepLoop`
+moved past the gate); anything else (↵, typo) asks again. The report: the
+`run_stopped` event → `Stopped at Step N: … — approval rejected[ in its
+rollback]`, outcome `⛔ rejected — run stopped`. Tests:
+`tests/cli/approval-gate.test.ts`.
 
 ## `readActionKey` — burst discard + double-Enter debounce (#116)
 
@@ -171,7 +211,7 @@ verify PASS (`verifyThenMaybeAdvance`, `verifyPassedStep`) the bar loop sets
 completion gate (evidence, un-run paste, `confirm:`) still runs. e2e: "[!]
 pastes and runs in one key" (`e2e-advance.yaml`).
 
-**Operator `s` skip is logged.** The four `⏭  Skipped.` sites call
+**Operator `s` skip is logged.** The `⏭  Skipped.` sites call
 `logSkip(i)`; without the `step_skip` event the report showed an operator
 skip as an unfinished step and no `Steps skipped` line.
 
@@ -303,19 +343,53 @@ and `Next : … (N remaining)` (env-filtered steps excluded). The executor
 excludes them from its counts too (`excludeSteps`; `skipStep`/`jumpToStep`/
 `goToStep`/`revisitStep`/`resumeFromIndex` never count an excluded step), see
 `feature-surface.md`. Top-level detection for
-the `needs` dep graph is still `/^\d+$/` on the label.
+the forward `needs` dep graph is still `/^\d+$/` on the label; a rollback walk
+uses `depGraphOf(flat, 'rollback')`: every entry keeps its needs and a ref
+resolves among its siblings (same parent label), as validate scopes it.
+
+## `needs` — walk the prerequisite first, then come back
+
+At the top of each step (after the env-filter and `--pic` skips, before
+`step_start`): `unmetNeeds(depGraph, i, stepIsCompleted)` (skipped ≠
+completed). Unmet → `prerequisitesToRun(graph, i, done)` (`step-deps.ts`,
+pure: listed order via `graph.needsListed`, each one's unmet needs first,
+DFS; a satisfied one is not re-run nor looked behind — run-once by run
+state, never re-run on satisfaction) minus env-filtered ones. First time:
+`⛓ This step needs: …` + `Start anyway? [y=start without it / Enter=run
+<ref> first, then come back]`. Enter → `goToPrerequisite(t)`:
+`prerequisitesRun[i] += t`, `prerequisiteOf[t] = i`, push `{to: i,
+revisiting: t, needs: true}`, `revisitStep(t)`, `needs_goto {target,
+return_stack}`. Back on `i` with another still to run → no question (`⛓
+Still needs`). Every one already offered and still unmet (skipped again) →
+asked again; a need `when:` leaves out → only `y` / `q`; closed stdin →
+run what can run once, then `y`. After `step_start` ONE note event, folded
+into the step's (or rollback entry's) notes: `needs_prerequisite` (`⛓ Run
+first: Step 3 … needs it`), `needs_satisfied` (`⛓ Its needs ran first: …`),
+`needs_override` (`⚠️ Started without its needs: …`). Resume seeds
+`prerequisitesRun` from `needs` frames. Tests:
+`tests/cli/needs-prerequisite.test.ts` (fixtures `needs-prerequisite*.yaml`,
+rollback via `examples/needs-prerequisite.yaml`), `tests/cli/run.test.ts`
+"needs forward-gating".
 
 ## `[b]` back / `[j]` jump / `--from-step`
 
 **Re-run only (#117):** `[b]` with steps in between asks `Re-run only …? [y /
 n=rewind]` (`confirmKey`). `y` → `navRerunOnly` → `executor.revisitStep(t)`
-(resets ONLY `t`), sets `revisiting = t` + `returnTo = max(returnTo ?? i, i)`.
-At the loop top, once `i > revisiting` and `i < returnTo`,
-`executor.returnToStep(returnTo)` (index only, no status change) + `rerun_return`
-event + `i = returnTo - 1; continue`. Header `Next :` says `back to step N`. A
-plain rewind clears `returnTo`. Not persisted: abort mid-re-run resumes after
-the re-run step. Why not `[b]` + `[j]`: `jumpToStep` marks the rewound
-(`pending`) steps `skipped` even though they ran. Tests: `run command: [b]
+(resets ONLY `t`) and pushes `{to: i, revisiting: t}` on the walk's return
+stack `returns: ReturnFrame[]` (innermost last; shared with the `needs`
+detour above). At the loop top, while the top frame's `revisiting < i`: pop
+it; `i < to` → `executor.returnToStep(to)` (index only, no status change) +
+`rerun_return` event + `i = to - 1; continue stepLoop`; `i === to` (the step
+run out of order sat right before) → `↪ Back at` + `rerun_return`, no nav;
+`i > to` ([j] past it) → dropped. Header `Next :` says `back to step N`. A
+plain rewind empties the stack. **Persisted through events:** `needs_goto`,
+`rerun`, `rerun_return`, `back`, `jump` carry `return_stack`;
+`pendingReturns(events, startIndex)` (`resume-state.ts`) takes the last one
+(frames with `revisiting >= startIndex` only) and `resume` passes it to
+`resumeFromIndex(start, recorded, {recordedUpTo, pending})` (steps up to the
+return target keep their recorded status, the revisited ones start over) and
+to the walk (`StepTrack.returns`). Why not `[b]` + `[j]`: `jumpToStep` marks
+the rewound (`pending`) steps `skipped` even though they ran. Tests: `run command: [b]
 re-run one earlier step` (`rerun-step.yaml`), executor `revisitStep`.
 
 `executor.goToStep(index)` (rewind) resets the target + every later step to
@@ -471,6 +545,46 @@ e2e: "[e] multi-line paste"; CLI: `tests/cli/evidence.test.ts`,
 `tests/cli/report-html.test.ts`.
 
 ## `q`/`Ctrl+C` abort — both SAVE (paused/resumable)
+
+**A single-letter abort asks first.** `q` (and `a` in a rollback walk) at
+every bar that aborts (forward/rollback step bar, both non-sidecar
+`automatic` bars via `promptBarAction`, the approval bar, the `needs`
+`Start anyway?` prompt, the failed-verify `quitKey` prompt) goes through
+`abortGoesAhead(choice, walkKind)` → `confirmAbort`: `Abort this
+run|rollback? [y/N]` read with `readActionKey(ABORT_KEY_ANSWERS)` (every
+printable key answers on press). Only `y`/`yes` aborts (`abortConfirmed`,
+`src/lib/abort-confirm.ts`, pure); `n`/Enter/any other key prints `↩  Not
+aborted …` and the bar asks again, nothing emitted. Typed words `quit` /
+`abort` (Enter on a TTY) act at once (`abortNeedsConfirm`). Closed stdin
+(`rlClosed`, or `close` while asking) aborts: nothing can answer and the
+bar would spin on EOF, so piped `'q\n'` tests still abort. Why: `[y]`'s wait
+ends on ANY key and the NEXT key lands on the bar; a `q` meant as "stop
+waiting" ended the run (operator feedback on a sidecar run). e2e drivers
+use `TmuxDriver.quit()` (q, wait for THIS question, y), never a bare
+`d.key('q')`. Tests: `tests/cli/stray-key.test.ts`,
+`tests/lib/abort-confirm.test.ts`, e2e "q after \"stop waiting\" only asks".
+
+**Same class: a stray key after the wait.** `askDefaultNo(prompt)` (every
+printable key answers; `undefined` = stdin closed) backs all of these.
+`lastRun` (loop-level `{backend, sessionName, watch, where}`, set by
+`pressArmedEnter`) + `stillRunning(backend, session, where?)`
+(`paneLooksBusy(watch, paneState)`, forgets `lastRun` once not busy):
+`pasteStepCommand` asks `Paste anyway?` (closed stdin = no paste): a stray
+`!` pasted the next command INTO a waiting `read` and pressed Enter (seen in
+real tmux: `got=<command text>`). The step bar asks `Mark done anyway?` /
+`Skip anyway?` before ↵ / notes / `s` while THIS step's run is busy, unless
+`verifyResults` has a pass (closed stdin = go ahead). `doRollback(step, i,
+ask = true)` previews and asks `Run this step's rollback?` and returns
+whether a walk RAN; every caller stays on its bar when it did not:
+`promptBarAction(hints, copy, step, i)` runs `r`/`g` itself (the automatic
+bars used to `continue` the STEP loop: a declined `g`, a declined nearest,
+or `r` with no rollback moved on with the step unrun and unlogged), the step
+bar runs `r` inside its loop (`rolledBack`), the automatic failed-assert
+prompt re-asks. The completion picker passes `ask = false` (a picked
+number is deliberate). Failed-verify `o` needs a reason (empty → `No reason
+given`, ask again). Tests: `tests/cli/stray-key.test.ts`, e2e "a stray key
+while the command still runs" (`e2e-busy-pane.yaml`), "o then a bare
+Enter" (`e2e-override.yaml`).
 
 `q`/`quit` aborts (was: recorded a note + completed). `runInteractiveStepLoop`
 installs one `onAbortSignal` handler on `process.on('SIGINT')` + `rl.on('SIGINT')`;
@@ -661,6 +775,9 @@ either location). `resumeSession` order matters: parse → `prepareFlatOperation
   env-filtered → `skipped`; no record → `completed` (resume `--from-step`,
   older logs). It used to mark EVERY earlier step completed: a skipped step
   then satisfied `needs` (seen in a real repro).
+  A pending return stack (`pendingReturns`: stopped while a `needs`
+  prerequisite or a `[b]` re-run-only step was up) restores the statuses up
+  to its target and comes back there; see "`[b]` back" above.
 - **Step list:** `session_start.steps` = `recordedStepsOf(flatSteps)`
   (`{label, name}`, names resolved). `runbookMismatches(events, now, i)`
   compares, by resolved name, every index with a fold record plus the resume

@@ -1,14 +1,19 @@
 import assert from 'node:assert';
-import { existsSync, unlinkSync } from 'node:fs';
+import { existsSync, readFileSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import type { EventLogger } from '../../src/lib/event-logger';
 import { createEventLogger } from '../../src/lib/event-logger';
-import { findNearestRollbackSource } from '../../src/lib/rollback';
+import {
+  filterRollbackByEnv,
+  findNearestRollbackSource,
+  rollbackAppliesToEnv,
+  scopeStepRollbacksToEnv,
+} from '../../src/lib/rollback';
 import { buildStepDepGraph } from '../../src/lib/step-deps';
 import { StepController, type StepControllerOptions } from '../../src/lib/tui';
-import type { Step } from '../../src/models/operation';
+import type { RollbackStep, Step } from '../../src/models/operation';
 
 function makeLogger(id: string): EventLogger {
   return createEventLogger(id, join(tmpdir(), 'op.yaml'));
@@ -19,200 +24,71 @@ function cleanLogger(logger: EventLogger): void {
   if (existsSync(logger.path)) unlinkSync(logger.path);
 }
 
-describe('Rollback support (issue #9)', () => {
-  it('StepController has rollback method', () => {
-    assert.strictEqual(typeof StepController.prototype.rollback, 'function');
+function readLog(logger: EventLogger): Array<Record<string, any>> {
+  return readFileSync(logger.path, 'utf-8')
+    .trim()
+    .split('\n')
+    .filter(Boolean)
+    .map((l) => JSON.parse(l));
+}
+
+describe('StepController and rollback', () => {
+  const opts = (logger: EventLogger): StepControllerOptions => ({
+    logger,
+    tmux: undefined,
+    sessionState: null as any,
+    autoSend: false,
+    autoExec: false,
   });
 
-  it('rollback emits rollback_start and rollback_complete events', async () => {
-    const logger = makeLogger('rb-test-1');
-    const { readFileSync } = await import('node:fs');
-
-    const opts: StepControllerOptions = {
-      logger,
-      tmux: null as any,
-      sessionState: null as any,
-      autoSend: false,
-      autoExec: false,
-    };
-
-    const step = {
-      name: 'Deploy App',
-      session: 'execution',
-      rollback: [
-        {
-          command: 'kubectl rollout undo deployment/web',
-          session: 'execution',
-        },
-      ],
-    } as any;
-
-    const ctrl = new StepController(opts);
-    await ctrl.rollback(step, 0, 'user_input');
-
-    const content = readFileSync(logger.path, 'utf-8');
-    const events = content
-      .trim()
-      .split('\n')
-      .filter(Boolean)
-      .map((l) => JSON.parse(l));
-
-    const starts = events.filter((e) => e.type === 'rollback_start');
-    const completes = events.filter((e) => e.type === 'rollback_complete');
-
-    assert.strictEqual(starts.length, 1, 'should have one rollback_start');
-    assert.strictEqual(
-      completes.length,
-      1,
-      'should have one rollback_complete',
-    );
-    assert.strictEqual(starts[0].step, 0);
-    assert.strictEqual(starts[0].triggered_by, 'user_input');
-
-    cleanLogger(logger);
+  // Rollback entries are walked by the run's step loop; the controller has
+  // no path that sends rollback commands by itself (they went out with
+  // Enter and were recorded `success`, with no gate).
+  it('has no send-only rollback path', () => {
+    const proto = StepController.prototype as unknown as Record<
+      string,
+      unknown
+    >;
+    assert.strictEqual(proto.rollback, undefined);
+    assert.strictEqual(proto.runRollbackSteps, undefined);
   });
 
-  it('without tmux, rollback records commands as displayed and NOT as a success', async () => {
-    const logger = makeLogger('rb-test-2');
-    const { readFileSync } = await import('node:fs');
-
-    const opts: StepControllerOptions = {
-      logger,
-      tmux: null as any,
-      sessionState: null as any,
-      autoSend: false,
-      autoExec: false,
-    };
-
-    const step = {
-      name: 'Build',
-      session: 'execution',
-      rollback: [
-        { command: 'docker rmi myapp:latest', session: 'execution' },
-        { command: 'git checkout HEAD~1', session: 'execution' },
-      ],
-    } as any;
-
-    const ctrl = new StepController(opts);
-    await ctrl.rollback(step, 1, 'user_input');
-
-    const content = readFileSync(logger.path, 'utf-8');
-    const events = content
-      .trim()
-      .split('\n')
-      .filter(Boolean)
-      .map((l) => JSON.parse(l));
-
-    // Nothing could deliver the commands: they are displayed, never "sent",
-    // and the rollback is never reported as a success.
-    assert.strictEqual(
-      events.filter((e) => e.type === 'command_sent').length,
-      0,
-      'no command_sent without a tmux backend',
-    );
-    const shown = events.filter(
-      (e) => e.type === 'command_displayed' && e.context === 'rollback',
-    );
-    assert.strictEqual(shown.length, 2);
-    assert.strictEqual(shown[0].command, 'docker rmi myapp:latest');
-    assert.strictEqual(shown[1].command, 'git checkout HEAD~1');
-    const done = events.find((e) => e.type === 'rollback_complete');
-    assert.strictEqual(done.status, 'not_executed');
-
-    cleanLogger(logger);
-  });
-
-  it('rollback on step with no rollback logs message but still emits start/complete', async () => {
-    const logger = makeLogger('rb-test-3');
-    const { readFileSync } = await import('node:fs');
-
-    const opts: StepControllerOptions = {
-      logger,
-      tmux: null as any,
-      sessionState: null as any,
-      autoSend: false,
-      autoExec: false,
-    };
-
-    const step = { name: 'No Rollback Step', session: 'execution' } as any;
-    const ctrl = new StepController(opts);
-    await ctrl.rollback(step, 2, 'user_input');
-
-    const content = readFileSync(logger.path, 'utf-8');
-    const events = content
-      .trim()
-      .split('\n')
-      .filter(Boolean)
-      .map((l) => JSON.parse(l));
-    const starts = events.filter((e) => e.type === 'rollback_start');
-    assert.strictEqual(starts.length, 1);
-
-    cleanLogger(logger);
-  });
-
-  it('runRollbackSteps without tmux reports not_executed, never success', async () => {
-    const logger = makeLogger('rb-test-4');
-    const { readFileSync } = await import('node:fs');
-    const ctrl = new StepController({
-      logger,
-      tmux: undefined,
-      sessionState: null as any,
-      autoSend: false,
-      autoExec: false,
-    });
-    await ctrl.runRollbackSteps(
-      [{ command: 'echo undo', sub_steps: [{ command: 'echo nested' }] }],
-      0,
-      'alice',
-      'global',
-    );
-    const events = readFileSync(logger.path, 'utf-8')
-      .trim()
-      .split('\n')
-      .map((l) => JSON.parse(l));
-    assert.deepStrictEqual(
-      events
-        .filter((e) => e.type === 'command_displayed')
-        .map((e) => [e.command, e.context]),
-      [
-        ['echo undo', 'global'],
-        ['echo nested', 'global'],
-      ],
-    );
-    assert.strictEqual(
-      events.find((e) => e.type === 'rollback_complete').status,
-      'not_executed',
-    );
-    cleanLogger(logger);
-  });
-
-  it('runRollbackSteps with tmux sends each command and reports success', async () => {
-    const logger = makeLogger('rb-test-5');
-    const { readFileSync } = await import('node:fs');
-    const sent: string[] = [];
-    const tmux = {
-      send: (_s: string, cmd: string) => sent.push(cmd),
-      waitForPrompt: async () => 'done',
-      readOutput: () => 'ok',
-    } as any;
-    const ctrl = new StepController({
-      logger,
-      tmux,
-      sessionState: null as any,
-      autoSend: false,
-      autoExec: false,
-    });
-    await ctrl.runRollbackSteps([{ command: 'echo undo' }], 0, 'alice');
-    assert.deepStrictEqual(sent, ['echo undo']);
-    const events = readFileSync(logger.path, 'utf-8')
-      .trim()
-      .split('\n')
-      .map((l) => JSON.parse(l));
-    assert.strictEqual(
-      events.find((e) => e.type === 'rollback_complete').status,
-      'success',
-    );
-    cleanLogger(logger);
+  it("tags a rollback entry's verify, send and completion with index + context", async () => {
+    const logger = makeLogger('rb-tag-1');
+    try {
+      const ctrl = new StepController(opts(logger));
+      const tag = { index: 2, context: 'rollback' };
+      ctrl.verifyOutput(
+        { name: 'Undo', expect: { contains: 'ok' } } as Step,
+        0,
+        'ok\n',
+        undefined,
+        undefined,
+        tag,
+      );
+      await ctrl.sendCommand('default', 'echo undo', 0, tag);
+      ctrl.completeStep(0, tag);
+      // A forward step's events carry neither.
+      ctrl.completeStep(1);
+      const events = readLog(logger);
+      const tagged = events.filter((e) => e.context === 'rollback');
+      assert.deepStrictEqual(
+        tagged.map((e) => [e.type, e.step, e.index]),
+        [
+          ['assert_result', 0, 2],
+          ['command_sent', undefined, 2],
+          ['step_complete', 0, 2],
+        ],
+      );
+      const forward = events.find(
+        (e) => e.type === 'step_complete' && e.step === 1,
+      );
+      assert.ok(forward);
+      assert.strictEqual(forward.context, undefined);
+      assert.strictEqual(forward.index, undefined);
+    } finally {
+      cleanLogger(logger);
+    }
   });
 
   it('StepController has waitForCompletion method', () => {
@@ -221,6 +97,59 @@ describe('Rollback support (issue #9)', () => {
       'function',
       'StepController must have waitForCompletion method',
     );
+  });
+});
+
+describe('rollback `when:` at every level', () => {
+  const rollback: RollbackStep[] = [
+    {
+      name: 'Restore',
+      sub_steps: [
+        { name: 'Drain', command: 'echo drain', when: ['production'] },
+        { name: 'Warm', command: 'echo warm' },
+      ],
+    },
+    { name: 'Page owner', instruction: 'page', when: ['production'] },
+    {
+      name: 'Prod-only group',
+      sub_steps: [{ command: 'echo x', when: ['production'] }],
+    },
+  ];
+
+  it('filterRollbackByEnv drops nested entries for other environments', () => {
+    const staging = filterRollbackByEnv(rollback, 'staging');
+    assert.deepStrictEqual(
+      staging.map((rb) => [rb.name, rb.sub_steps?.map((s) => s.name)]),
+      // The group whose only sub-step is production-only goes too.
+      [['Restore', ['Warm']]],
+    );
+    const production = filterRollbackByEnv(rollback, 'production');
+    assert.strictEqual(production.length, 3);
+    // Nothing filtered: the same objects (provenance survives).
+    assert.strictEqual(production[0], rollback[0]);
+  });
+
+  it("rollbackAppliesToEnv reads only the entry's own when", () => {
+    assert.strictEqual(rollbackAppliesToEnv(rollback[0], 'staging'), true);
+    assert.strictEqual(rollbackAppliesToEnv(rollback[1], 'staging'), false);
+    assert.strictEqual(rollbackAppliesToEnv(rollback[1], 'production'), true);
+  });
+
+  it('scopeStepRollbacksToEnv narrows step and sub-step rollbacks', () => {
+    const steps = [
+      {
+        name: 'Deploy',
+        type: 'manual',
+        rollback,
+        sub_steps: [{ name: 'Child', type: 'manual', rollback: [rollback[1]] }],
+      },
+    ] as Step[];
+    const [scoped] = scopeStepRollbacksToEnv(steps, 'staging');
+    assert.deepStrictEqual(
+      scoped.rollback?.map((rb) => rb.name),
+      ['Restore'],
+    );
+    assert.deepStrictEqual(scoped.sub_steps?.[0].rollback, []);
   });
 });
 

@@ -673,10 +673,11 @@ describe('run command: sidecar verify UX (--attach + tmux)', () => {
     process.platform === 'linux' &&
     spawnSync('tmux', ['-V'], { encoding: 'utf8' }).status === 0;
 
-  // Pre-populate a detached tmux pane with output, then attach samaritan to
-  // it and press [v] to verify. The pane echoes its output shortly after
-  // creation so it's present in the pipe-pane capture by the time samaritan
-  // reaches the [v] prompt (~3s in).
+  // A detached tmux pane prints `paneOutput`; samaritan attaches to it and
+  // [v] verifies. The pane REPEATS the line every 0.2s: [v] judges only what
+  // the pipe captured since the step started, and a single echo at a fixed
+  // time raced the CLI start-up. On a busy runner the echo landed before the
+  // attach, [v] saw "Nothing captured" and FAILed with no `missing:` line.
   function withTmuxPane(
     paneOutput: string,
     run: (target: string) => { stdout: string; stderr: string },
@@ -692,7 +693,7 @@ describe('run command: sidecar verify UX (--attach + tmux)', () => {
       '200',
       '-y',
       '50',
-      `sleep 1.5 && echo '${paneOutput}' && sleep 30`,
+      `while :; do echo '${paneOutput}'; sleep 0.2; done`,
     ]);
     try {
       return run(target);
@@ -1439,13 +1440,18 @@ describe('run command: TTY raw-mode action prompt', () => {
     },
     () => {
       const fixture = fixturePath('manualStepActions');
-      // Hold stdin open, send a single raw `q` keypress after the prompt renders.
+      // Hold stdin open, send a raw `q` keypress after the prompt renders,
+      // then `y` at the abort confirmation (a lone `q` only asks).
       const result = feedKeys(
-        `sleep 3; printf 'q'; sleep 3`,
+        `sleep 3; printf 'q'; sleep 1; printf 'y'; sleep 3`,
         ['run', fixture, '--env', 'default'],
         true,
       );
       const combined = (result.stdout ?? '') + (result.stderr ?? '');
+      assert.ok(
+        combined.includes('Abort this run? [y/N]'),
+        `q must ask before aborting; output was:\n${combined.slice(-2000)}`,
+      );
       assert.ok(
         combined.includes('aborted by operator'),
         `process must stay alive at the raw-mode prompt and abort on q; output was:\n${combined.slice(-2000)}`,
@@ -1840,9 +1846,9 @@ describe("run command: one step number everywhere (the manual's)", () => {
 });
 
 describe('run command: needs forward-gating', () => {
-  it('warns and lets the operator proceed when a dependency is skipped', () => {
+  it('names the unmet dependency and lets the operator start anyway', () => {
     // --from-step 2 skips Build (id: build); Deploy needs build → gate fires.
-    // Single prompt: 'y' proceeds, then EOF ends the run.
+    // Single prompt: 'y' starts Deploy without it, then EOF ends the run.
     const fixture = fixturePath('needsGate');
     const result = runCli(
       ['run', fixture, '--env', 'staging', '--from-step', '2'],
@@ -1850,14 +1856,16 @@ describe('run command: needs forward-gating', () => {
     );
     const combined = result.stdout + result.stderr;
     assert.ok(
-      combined.includes('This step needs: Build (skipped)'),
+      combined.includes('This step needs: Step 1: Build (skipped)'),
       `must warn that Build is unmet; output:\n${combined.slice(-800)}`,
     );
     assert.ok(
-      combined.includes('Start anyway?'),
-      'must offer to proceed or go back',
+      combined.includes(
+        'Start anyway? [y=start without it / Enter=run Step 1: Build first, then come back]',
+      ),
+      'must offer to run the prerequisite first',
     );
-    // After proceeding, the Deploy step banner is shown.
+    // After starting anyway, the Deploy step banner is shown.
     assert.match(combined, /\[Step 2 · 2\/2\] MANUAL: Deploy/);
   });
 
@@ -1881,11 +1889,12 @@ describe('run command: needs forward-gating', () => {
       ['run', fixture, '--env', 'staging', '--from-step', '2'],
       { input: '', timeout: 15_000 },
     );
-    // Terminates (status not null via timeout kill) and shows the go-back offer.
+    // Terminates on its own and offers to run the unmet dependency first.
     const combined = result.stdout + result.stderr;
+    assert.ok(result.status !== null, 'terminated on its own');
     assert.ok(
-      combined.includes('go back to "Build"'),
-      'must offer to go back to the unmet dependency',
+      combined.includes('Enter=run Step 1: Build first'),
+      combined.slice(-800),
     );
   });
 });

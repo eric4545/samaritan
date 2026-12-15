@@ -2,14 +2,44 @@ import { readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import Ajv from 'ajv';
 import yaml from 'js-yaml';
-import { compilePattern } from './command-model';
-import type { ToolProfile, Verb } from './tools/types';
+import { patternError } from './command-model';
+import type {
+  ActionPair,
+  ResourceRule,
+  SettingSpec,
+  ToolProfile,
+  Verb,
+} from './tools/types';
 
 export type RuleSetting = 'off' | 'warning' | 'error';
+
+/** A severity as written: ours, or ESLint's spellings (`warn`, `0`/`1`/`2`). */
+type RawSeverity = RuleSetting | 'warn' | 0 | 1 | 2;
+
+/**
+ * A `lint.rules` entry, as in ESLint: a severity, or `[severity, ...options]`.
+ * Options are the rule's own: a rule without an options schema takes none.
+ */
+type RawRuleEntry = RawSeverity | [RawSeverity, ...unknown[]];
+
+/** What a rule's options look like (ESLint's `meta.schema`). */
+export interface RuleOptionsSpec {
+  /** JSON Schema for the options array (everything after the severity). */
+  schema: object;
+  /** What the options mean, for the generated rule reference (Markdown). */
+  description: string;
+  /** Checks a schema cannot express (a pattern that must parse): a message. */
+  check?(options: readonly unknown[]): string | undefined;
+}
+
+/** Where a command sits, for entries that pick commands (`loop: outside`). */
+export type LoopSelector = (typeof LOOP_SELECTOR.enum)[number];
 
 export interface BannedPattern {
   pattern: string;
   message?: string;
+  /** Only commands inside (or outside) a `while`/`until`/`for` loop. */
+  loop?: LoopSelector;
 }
 
 export interface RequiredFlags {
@@ -21,6 +51,11 @@ export interface RequiredFlags {
 /** The `lint:` section of `samaritan.config.yaml`, with presets applied. */
 export interface LintConfig {
   rules: Record<string, RuleSetting>;
+  /**
+   * Options per rule id, from `rules: { id: [severity, ...options] }`. A
+   * later layer that sets only a severity keeps the options (as ESLint does).
+   */
+  ruleOptions: Record<string, unknown[]>;
   banned: BannedPattern[];
   required: RequiredFlags[];
   protected_branches: string[];
@@ -34,6 +69,8 @@ export interface LintConfig {
   aws_create_allowlist: string[];
   /** Team phrases `instruction/vague-decision` flags, besides its built-in ones. */
   vague_phrases: string[];
+  /** Team terminology for `style/terminology`: wrong term → replacement. */
+  glossary: Record<string, string>;
   /** Team tool profiles (`lint.tools`), merged over the built-in ones. */
   tools: ToolProfile[];
   /** File the config came from; undefined for built-in defaults. */
@@ -44,6 +81,8 @@ export interface LintConfig {
 export interface LintRegistry {
   ids: ReadonlySet<string>;
   presets: Record<string, Record<string, RuleSetting>>;
+  /** Rules that take options, and their schema. */
+  options?: Readonly<Record<string, RuleOptionsSpec>>;
 }
 
 export const CONFIG_FILE_NAME = 'samaritan.config.yaml';
@@ -54,6 +93,7 @@ export class LintConfigError extends Error {}
 export function defaultLintConfig(): LintConfig {
   return {
     rules: {},
+    ruleOptions: {},
     banned: [],
     required: [],
     protected_branches: [...DEFAULT_PROTECTED_BRANCHES],
@@ -62,13 +102,24 @@ export function defaultLintConfig(): LintConfig {
     aws_sessions: [],
     aws_create_allowlist: [],
     vague_phrases: [],
+    glossary: {},
     tools: [],
   };
 }
 
-const STRING_LIST = {
+/** `loop: inside | outside` on an entry that picks commands. */
+export const LOOP_SELECTOR = { enum: ['inside', 'outside'] } as const;
+
+/** A list of non-empty strings (also used by rule option schemas). */
+export const STRING_LIST = {
   type: 'array',
   items: { type: 'string', minLength: 1 },
+} as const;
+
+/** Literal phrases matched as words: one with no word in it matches every line. */
+const PHRASE_LIST = {
+  type: 'array',
+  items: { type: 'string', pattern: '\\S' },
 } as const;
 
 const OPTION_LIST = {
@@ -89,12 +140,82 @@ const VERB = {
         matches: { type: 'string' },
         any_operand: STRING_LIST,
         redirect: { type: 'boolean' },
+        background: { type: 'boolean' },
+        without_option: { type: 'string', pattern: '^-' },
       },
     },
   ],
 } as const;
 
 const VERB_LIST = { type: 'array', items: VERB } as const;
+
+const INDEX = { type: 'integer', minimum: 0 } as const;
+
+/** A `lint.tools[].resources` entry: how an invocation names its resource. */
+const RESOURCE = {
+  type: 'object',
+  additionalProperties: false,
+  properties: {
+    verb: VERB,
+    kind: { type: 'string', minLength: 1 },
+    kind_at: INDEX,
+    kind_prefix: { type: 'string' },
+    name_at: INDEX,
+    name_rest: { type: 'boolean' },
+    name_options: OPTION_LIST,
+    name_options_match: { type: 'string' },
+    name_matches: { type: 'string' },
+    name_pattern: { type: 'string' },
+    from_assignment: { type: 'boolean' },
+    default_name: { type: 'string', minLength: 1 },
+  },
+} as const;
+
+/** A `lint.tools[].pairs` entry: set-up / undo. */
+const PAIR = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['family', 'open'],
+  properties: {
+    family: { enum: ['cleanup', 'hold'] },
+    open: VERB,
+    close: VERB,
+    close_binaries: STRING_LIST,
+    keep: { type: 'boolean' },
+  },
+} as const;
+
+/** A `lint.tools[].settings` entry: a value a later step may put back. */
+const SETTING = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['verb'],
+  properties: {
+    verb: VERB,
+    options: OPTION_LIST,
+    operand_pattern: { type: 'string' },
+  },
+} as const;
+
+/** A `lint.tools[].outcomes` entry: the status an invocation leads to. */
+const OUTCOME = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['verb', 'tokens'],
+  properties: {
+    family: { type: 'string', minLength: 1 },
+    verb: VERB,
+    tokens: { ...STRING_LIST, minItems: 1 },
+  },
+} as const;
+
+/** A `lint.tools[].known_options` entry: an invocation's complete options. */
+const KNOWN_OPTIONS = {
+  type: 'object',
+  additionalProperties: false,
+  required: ['verb', 'options'],
+  properties: { verb: VERB, options: OPTION_LIST },
+} as const;
 
 /** A `lint.tools` entry: a tool profile in YAML (snake_case). */
 const TOOL = {
@@ -115,17 +236,40 @@ const TOOL = {
     resource_options: OPTION_LIST,
     resource_operand: { type: 'integer', minimum: 0 },
     output_options: OPTION_LIST,
+    reads: VERB_LIST,
+    read_back_exempt: VERB_LIST,
+    inert: VERB_LIST,
+    resources: { type: 'array', items: RESOURCE },
+    scope_options: { type: 'array', items: { ...OPTION_LIST, minItems: 1 } },
+    kind_aliases: {
+      type: 'object',
+      additionalProperties: { type: 'string', minLength: 1 },
+    },
+    secret_reads: VERB_LIST,
+    hides_input: VERB_LIST,
+    shows_content: VERB_LIST,
+    outcomes: { type: 'array', items: OUTCOME },
+    known_options: { type: 'array', items: KNOWN_OPTIONS },
+    global_options: OPTION_LIST,
+    pairs: { type: 'array', items: PAIR },
+    settings: { type: 'array', items: SETTING },
   },
 } as const;
+
+const SEVERITIES = ['off', 'warn', 'warning', 'error', 0, 1, 2];
 
 const LINT_SCHEMA = {
   type: 'object',
   additionalProperties: false,
   properties: {
     extends: STRING_LIST,
+    // `id: severity` or ESLint's `id: [severity, ...options]`; the severity
+    // and the options are checked per rule in `normalizeRules`.
     rules: {
       type: 'object',
-      additionalProperties: { enum: ['off', 'warning', 'error'] },
+      additionalProperties: {
+        oneOf: [{ enum: SEVERITIES }, { type: 'array', minItems: 1 }],
+      },
     },
     banned: {
       type: 'array',
@@ -136,6 +280,7 @@ const LINT_SCHEMA = {
         properties: {
           pattern: { type: 'string', minLength: 1 },
           message: { type: 'string' },
+          loop: LOOP_SELECTOR,
         },
       },
     },
@@ -161,12 +306,19 @@ const LINT_SCHEMA = {
     known_binaries: STRING_LIST,
     aws_sessions: STRING_LIST,
     aws_create_allowlist: STRING_LIST,
-    vague_phrases: STRING_LIST,
+    vague_phrases: PHRASE_LIST,
+    // A key with no word in it would match every line.
+    glossary: {
+      type: 'object',
+      propertyNames: { pattern: '\\S' },
+      additionalProperties: { type: 'string', minLength: 1 },
+    },
     tools: { type: 'array', items: TOOL },
   },
 } as const;
 
-const validateLintSection = new Ajv({ allErrors: true }).compile(LINT_SCHEMA);
+const ajv = new Ajv({ allErrors: true });
+const validateLintSection = ajv.compile(LINT_SCHEMA);
 
 /** `lint.tools` entries as written in YAML. */
 interface RawVerb {
@@ -175,6 +327,34 @@ interface RawVerb {
   matches?: string;
   any_operand?: string[];
   redirect?: boolean;
+  background?: boolean;
+  without_option?: string;
+}
+interface RawResource {
+  verb?: string | RawVerb;
+  kind?: string;
+  kind_at?: number;
+  kind_prefix?: string;
+  name_at?: number;
+  name_rest?: boolean;
+  name_options?: string[];
+  name_options_match?: string;
+  name_matches?: string;
+  name_pattern?: string;
+  from_assignment?: boolean;
+  default_name?: string;
+}
+interface RawPair {
+  family: 'cleanup' | 'hold';
+  open: string | RawVerb;
+  close?: string | RawVerb;
+  close_binaries?: string[];
+  keep?: boolean;
+}
+interface RawSetting {
+  verb: string | RawVerb;
+  options?: string[];
+  operand_pattern?: string;
 }
 interface RawTool {
   binaries: string[];
@@ -190,30 +370,192 @@ interface RawTool {
   resource_options?: string[];
   resource_operand?: number;
   output_options?: string[];
+  reads?: (string | RawVerb)[];
+  read_back_exempt?: (string | RawVerb)[];
+  inert?: (string | RawVerb)[];
+  resources?: RawResource[];
+  scope_options?: string[][];
+  kind_aliases?: Record<string, string>;
+  secret_reads?: (string | RawVerb)[];
+  hides_input?: (string | RawVerb)[];
+  shows_content?: (string | RawVerb)[];
+  outcomes?: { family?: string; verb: string | RawVerb; tokens: string[] }[];
+  known_options?: { verb: string | RawVerb; options: string[] }[];
+  global_options?: string[];
+  pairs?: RawPair[];
+  settings?: RawSetting[];
 }
 
-type LintSection = Partial<Omit<LintConfig, 'source' | 'tools'>> & {
+type LintSection = Partial<
+  Omit<LintConfig, 'source' | 'tools' | 'ruleOptions'>
+> & {
   extends?: string[];
   tools?: RawTool[];
+  ruleOptions?: Record<string, unknown[]>;
 };
+
+const SEVERITY_OF: Record<string, RuleSetting> = {
+  off: 'off',
+  warn: 'warning',
+  warning: 'warning',
+  error: 'error',
+  '0': 'off',
+  '1': 'warning',
+  '2': 'error',
+};
+
+/** Each rule's options schema, compiled once. */
+const optionValidators = new WeakMap<
+  RuleOptionsSpec,
+  ReturnType<typeof ajv.compile>
+>();
+
+/** ajv errors as `lint.rules.<id>…: message`. */
+function describeAjvErrors(
+  errors: { instancePath: string; message?: string; params: object }[],
+  prefix: string[],
+): string[] {
+  return errors.map((e) => {
+    // JSON pointer → dotted path; `~1` is an escaped `/` (rule ids have one).
+    const where = [...prefix, ...e.instancePath.split('/').slice(1)]
+      .map((part) => part.replace(/~1/g, '/').replace(/~0/g, '~'))
+      .join('.');
+    const extra =
+      'additionalProperty' in e.params
+        ? ` '${e.params.additionalProperty}'`
+        : 'allowedValues' in e.params
+          ? ` (${(e.params.allowedValues as unknown[]).join(', ')})`
+          : '';
+    return `${where}: ${e.message}${extra}`;
+  });
+}
+
+/**
+ * `rules` entries → severities and options. Options are validated against
+ * the rule's own schema; a rule without one takes no options.
+ */
+function normalizeRules(
+  raw: Record<string, RawRuleEntry>,
+  label: string,
+  registry: LintRegistry,
+): {
+  rules: Record<string, RuleSetting>;
+  ruleOptions: Record<string, unknown[]>;
+} {
+  const rules: Record<string, RuleSetting> = {};
+  const ruleOptions: Record<string, unknown[]> = {};
+  for (const [id, entry] of Object.entries(raw)) {
+    const [severity, ...options] = Array.isArray(entry) ? entry : [entry];
+    const setting = SEVERITY_OF[String(severity)];
+    if (setting === undefined) {
+      throw new LintConfigError(
+        `${label}: lint.rules.${id}: severity must be off, warn, warning, error, 0, 1 or 2 (got ${JSON.stringify(severity)})`,
+      );
+    }
+    rules[id] = setting;
+    if (!Array.isArray(entry)) continue;
+    const spec = registry.options?.[id];
+    if (!spec) {
+      if (options.length > 0) {
+        throw new LintConfigError(
+          `${label}: lint.rules.${id}: this rule takes no options`,
+        );
+      }
+      continue;
+    }
+    let validate = optionValidators.get(spec);
+    if (!validate) {
+      validate = ajv.compile(spec.schema);
+      optionValidators.set(spec, validate);
+    }
+    if (!validate(options)) {
+      const problems = describeAjvErrors(validate.errors ?? [], [
+        'lint',
+        'rules',
+        id,
+        'options',
+      ]);
+      throw new LintConfigError(`${label}: ${problems.join('; ')}`);
+    }
+    const problem = spec.check?.(options);
+    if (problem) {
+      throw new LintConfigError(`${label}: lint.rules.${id}: ${problem}`);
+    }
+    ruleOptions[id] = options;
+  }
+  return { rules, ruleOptions };
+}
+
+function checkRegex(
+  key: string,
+  value: string | undefined,
+  label: string,
+): void {
+  if (value === undefined) return;
+  try {
+    new RegExp(value);
+  } catch {
+    throw new LintConfigError(
+      `${label}: lint.tools: \`${key}: ${value}\` is not a valid regex`,
+    );
+  }
+}
 
 function toVerb(raw: string | RawVerb, label: string): Verb {
   if (typeof raw === 'string') return raw;
-  if (raw.matches !== undefined) {
-    try {
-      new RegExp(raw.matches);
-    } catch {
-      throw new LintConfigError(
-        `${label}: lint.tools: \`matches: ${raw.matches}\` is not a valid regex`,
-      );
-    }
-  }
+  checkRegex('matches', raw.matches, label);
   return {
     verb: raw.verb,
     option: raw.option,
     matches: raw.matches,
     anyOperand: raw.any_operand,
     redirect: raw.redirect,
+    background: raw.background,
+    withoutOption: raw.without_option,
+  };
+}
+
+function toResource(raw: RawResource, label: string): ResourceRule {
+  checkRegex('name_options_match', raw.name_options_match, label);
+  checkRegex('name_matches', raw.name_matches, label);
+  checkRegex('name_pattern', raw.name_pattern, label);
+  return {
+    verb: raw.verb === undefined ? undefined : toVerb(raw.verb, label),
+    kind: raw.kind,
+    kindAt: raw.kind_at,
+    kindPrefix: raw.kind_prefix,
+    nameAt: raw.name_at,
+    nameRest: raw.name_rest,
+    nameOptions: raw.name_options,
+    nameOptionsMatch: raw.name_options_match,
+    nameMatches: raw.name_matches,
+    namePattern: raw.name_pattern,
+    fromAssignment: raw.from_assignment,
+    defaultName: raw.default_name,
+  };
+}
+
+function toPair(raw: RawPair, label: string): ActionPair {
+  if (raw.close === undefined && !raw.keep) {
+    throw new LintConfigError(
+      `${label}: lint.tools: a \`pairs\` entry needs \`close\` (or \`keep: true\` for one left in place on purpose)`,
+    );
+  }
+  return {
+    family: raw.family,
+    open: toVerb(raw.open, label),
+    close: raw.close === undefined ? undefined : toVerb(raw.close, label),
+    closeBinaries: raw.close_binaries,
+    keep: raw.keep,
+  };
+}
+
+function toSetting(raw: RawSetting, label: string): SettingSpec {
+  checkRegex('operand_pattern', raw.operand_pattern, label);
+  return {
+    verb: toVerb(raw.verb, label),
+    options: raw.options,
+    operandPattern: raw.operand_pattern,
   };
 }
 
@@ -221,15 +563,19 @@ function toVerb(raw: string | RawVerb, label: string): Verb {
 export function toolProfile(raw: RawTool, label = 'lint'): ToolProfile {
   const verbs = (list?: (string | RawVerb)[]) =>
     list?.map((v) => toVerb(v, label));
+  const valued = [
+    ...(raw.value_options ?? []),
+    ...(raw.resource_options ?? []),
+    ...(raw.resources ?? []).flatMap((r) => r.name_options ?? []),
+    ...(raw.scope_options ?? []).flat(),
+    ...(raw.settings ?? []).flatMap((s) => s.options ?? []),
+  ];
   return {
     id: raw.binaries.join(','),
     binaries: raw.binaries,
     spec: {
-      // A resource option names something, so it takes a value.
-      valueOptions:
-        raw.value_options || raw.resource_options
-          ? [...(raw.value_options ?? []), ...(raw.resource_options ?? [])]
-          : undefined,
+      // An option that names a resource or a scope takes a value.
+      valueOptions: valued.length > 0 ? valued : undefined,
       booleanOptions: raw.boolean_options,
       longTakesValue: raw.long_options_take_value,
       combineShort: raw.combine_short,
@@ -245,6 +591,27 @@ export function toolProfile(raw: RawTool, label = 'lint'): ToolProfile {
         ? { index: raw.resource_operand }
         : undefined,
     output: raw.output_options ? { options: raw.output_options } : undefined,
+    reads: verbs(raw.reads),
+    readBackExempt: verbs(raw.read_back_exempt),
+    inert: verbs(raw.inert),
+    resources: raw.resources?.map((r) => toResource(r, label)),
+    scopeOptions: raw.scope_options,
+    kindAliases: raw.kind_aliases,
+    secretReads: verbs(raw.secret_reads),
+    hidesInput: verbs(raw.hides_input),
+    showsContent: verbs(raw.shows_content),
+    outcomes: raw.outcomes?.map((o) => ({
+      family: o.family,
+      verb: toVerb(o.verb, label),
+      tokens: o.tokens,
+    })),
+    knownOptions: raw.known_options?.map((k) => ({
+      verb: toVerb(k.verb, label),
+      options: k.options,
+    })),
+    globalOptions: raw.global_options,
+    pairs: raw.pairs?.map((p) => toPair(p, label)),
+    settings: raw.settings?.map((p) => toSetting(p, label)),
   };
 }
 
@@ -310,38 +677,46 @@ function checkSection(
   registry: LintRegistry,
 ): LintSection {
   if (!validateLintSection(section)) {
-    const problems = (validateLintSection.errors ?? []).map((e) => {
-      // JSON pointer → dotted path; `~1` is an escaped `/` (rule ids have one).
-      const where = ['lint', ...e.instancePath.split('/').slice(1)]
-        .map((part) => part.replace(/~1/g, '/').replace(/~0/g, '~'))
-        .join('.');
-      const extra =
-        'additionalProperty' in e.params
-          ? ` '${e.params.additionalProperty}'`
-          : '';
-      return `${where}: ${e.message}${extra}`;
-    });
+    const problems = describeAjvErrors(validateLintSection.errors ?? [], [
+      'lint',
+    ]);
     throw new LintConfigError(`${label}: ${problems.join('; ')}`);
   }
-  const lint = section as LintSection;
-  for (const id of Object.keys(lint.rules ?? {})) {
+  const raw = section as Omit<LintSection, 'rules'> & {
+    rules?: Record<string, RawRuleEntry>;
+  };
+  for (const id of Object.keys(raw.rules ?? {})) {
     if (!registry.ids.has(id)) {
       throw new LintConfigError(`${label}: lint.rules: unknown rule '${id}'`);
     }
   }
-  for (const entry of [...(lint.banned ?? []), ...(lint.required ?? [])]) {
-    try {
-      compilePattern(entry.pattern);
-    } catch (error) {
-      throw new LintConfigError(`${label}: ${(error as Error).message}`);
-    }
-  }
-  return lint;
+  const badPattern = patternError(
+    [...(raw.banned ?? []), ...(raw.required ?? [])].map((e) => e.pattern),
+  );
+  if (badPattern) throw new LintConfigError(`${label}: ${badPattern}`);
+  if (raw.rules === undefined) return raw as LintSection;
+  return { ...raw, ...normalizeRules(raw.rules, label, registry) };
+}
+
+/** A glossary key as matched: case and runs of whitespace do not count. */
+const glossaryTerm = (key: string) =>
+  key.trim().split(/\s+/).join(' ').toLowerCase();
+
+/** `layer`'s glossary over `base`'s: a later key replaces the same term. */
+function mergeGlossary(
+  base: Record<string, string>,
+  layer: Record<string, string> = {},
+): Record<string, string> {
+  const terms = new Set(Object.keys(layer).map(glossaryTerm));
+  const kept = Object.entries(base).filter(
+    ([key]) => !terms.has(glossaryTerm(key)),
+  );
+  return { ...Object.fromEntries(kept), ...layer };
 }
 
 /**
- * Apply `layer` over `base`: rules merge, lists of patterns, vague phrases
- * and tools add up, other lists replace.
+ * Apply `layer` over `base`: rules merge, lists of patterns, vague phrases,
+ * the glossary and tools add up, other lists replace.
  */
 function merge(
   base: LintConfig,
@@ -351,9 +726,11 @@ function merge(
   const next: LintConfig = {
     ...base,
     rules: { ...base.rules, ...(layer.rules ?? {}) },
+    ruleOptions: { ...base.ruleOptions, ...(layer.ruleOptions ?? {}) },
     banned: [...base.banned, ...(layer.banned ?? [])],
     required: [...base.required, ...(layer.required ?? [])],
     vague_phrases: [...base.vague_phrases, ...(layer.vague_phrases ?? [])],
+    glossary: mergeGlossary(base.glossary, layer.glossary),
     tools: [
       ...base.tools,
       ...(layer.tools ?? []).map((t) => toolProfile(t, label)),
