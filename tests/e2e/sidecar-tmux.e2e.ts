@@ -91,6 +91,9 @@ function findFile(dir: string, name: string): string | undefined {
 // The resume hint an abort prints (`samaritan resume <session-id>`).
 const RESUME_HINT = /samaritan resume ([0-9a-f-]{36})/;
 
+const sleep = (ms: number): Promise<void> =>
+  new Promise((r) => setTimeout(r, ms));
+
 describe('sidecar e2e (real tmux)', () => {
   it(
     'golden path: attach → [v] verify PASS → auto-evidence → complete → report',
@@ -412,7 +415,8 @@ describe('sidecar e2e (real tmux)', () => {
         });
         await d.waitFor('Adopted windows: work', { timeoutMs: 10_000 });
         await d.waitFor('Added windows: aux', { timeoutMs: 10_000 });
-        await d.waitFor(`Attach with: tmux attach -t ${opSession}`);
+        // Inside tmux the hint is switch-client / a nested attach in a split.
+        await d.waitFor(`tmux switch-client -t ${opSession}`);
         await d.waitFor('built v1 E2E_NAMED_OK', { timeoutMs: 15_000 });
         // Step 1 has no `session:` — default_session routes it to `work`.
         await d.waitFor('Session  : work');
