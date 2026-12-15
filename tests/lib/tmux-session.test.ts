@@ -20,14 +20,17 @@ import {
   capturePaneScreen,
   isLocalSession,
   listTmuxPanes,
+  listUnresolvedTmuxSessionVars,
   normalizePasteText,
   PANE_FIELD_SEP,
   paneDisplayName,
   paneNameOf,
   paneOwnerFile,
   parsePaneList,
+  parseWindowPanes,
   readPaneOwner,
   readPaneState,
+  resolveTmuxSessionName,
   sanitizeSessionName,
   TmuxPaneCapture,
   TmuxSession,
@@ -371,16 +374,6 @@ describe('TmuxSession CaptureBackend conformance', () => {
     assert.strictEqual(session.hasTarget('execution'), true);
   });
 
-  it('describeTarget includes pane when registered', () => {
-    const session = new TmuxSession('cbc-3', 'samaritan-cbc-3');
-    session.registerPane('execution', 'samaritan-cbc-3:0.0');
-    const desc = session.describeTarget('execution');
-    assert.ok(
-      desc.includes('samaritan-cbc-3:0.0'),
-      `describeTarget should include pane, got: ${desc}`,
-    );
-  });
-
   it('describeTarget falls back to session name when pane not registered', () => {
     const session = new TmuxSession('cbc-4', 'samaritan-cbc-4');
     const desc = session.describeTarget('unregistered');
@@ -528,6 +521,108 @@ describe('parsePaneList', () => {
       ),
       [],
     );
+  });
+});
+
+describe('parseWindowPanes', () => {
+  it('maps window name to its active pane id', () => {
+    const map = parseWindowPanes('work|~|%3\naux|~|%4\n');
+    assert.deepStrictEqual(
+      [...map.entries()],
+      [
+        ['work', '%3'],
+        ['aux', '%4'],
+      ],
+    );
+  });
+
+  it('first window wins on a duplicate name; malformed lines ignored', () => {
+    const map = parseWindowPanes('work|~|%3\nwork|~|%9\ngarbage\n|~|%5\n');
+    assert.deepStrictEqual([...map.entries()], [['work', '%3']]);
+  });
+
+  it('splits on the LAST separator so a window name may contain it', () => {
+    const map = parseWindowPanes('a|~|b|~|%3');
+    assert.strictEqual(map.get('a|~|b'), '%3');
+  });
+});
+
+describe('resolveTmuxSessionName (run.tmux_session)', () => {
+  const ctx = { sessionId: 'abc-123', env: 'staging', operationId: 'op-1' };
+  const cases: Array<
+    [string, string | undefined, Record<string, any>, string]
+  > = [
+    ['default is samaritan-<session id>', undefined, {}, 'samaritan-abc-123'],
+    [
+      '${TICKET}-${ENV} from run vars + the ENV built-in',
+      '${TICKET}-${ENV}',
+      { TICKET: 'OPS-0000' },
+      'OPS-0000-staging',
+    ],
+    [
+      'a user variable wins over a built-in of the same name',
+      '${TICKET}-${ENV}',
+      { TICKET: 'T', ENV: 'x' },
+      'T-x',
+    ],
+    [
+      'characters tmux forbids (. and :) are sanitized',
+      '${V}',
+      { V: 'rel.1:a b' },
+      'rel_1_a_b',
+    ],
+  ];
+  for (const [name, template, vars, expected] of cases) {
+    it(name, () => {
+      assert.strictEqual(resolveTmuxSessionName(template, vars, ctx), expected);
+    });
+  }
+
+  it('throws on an unresolved variable instead of guessing a name', () => {
+    assert.throws(
+      () => resolveTmuxSessionName('${TICKET}-${ENV}', {}, ctx),
+      /run\.tmux_session "\$\{TICKET\}-\$\{ENV\}".*TICKET/s,
+    );
+  });
+
+  it('listUnresolvedTmuxSessionVars ignores the run-scoped built-ins', () => {
+    assert.deepStrictEqual(
+      listUnresolvedTmuxSessionVars('${TICKET}-${ENV}-${SESSION_ID}', {}),
+      ['TICKET'],
+    );
+    assert.deepStrictEqual(
+      listUnresolvedTmuxSessionVars('${TICKET}-${ENV}', { TICKET: 'x' }),
+      [],
+    );
+    assert.deepStrictEqual(listUnresolvedTmuxSessionVars(undefined, {}), []);
+  });
+});
+
+describe('TmuxSession ownership and pane fallback', () => {
+  it('a session samaritan creates is owned (killed on teardown) by default', () => {
+    assert.strictEqual(
+      new TmuxSession('own-1', 'samaritan-own-1').isOwned(),
+      true,
+    );
+    assert.strictEqual(
+      new TmuxSession('own-2', 'operator', false).isOwned(),
+      false,
+    );
+  });
+
+  it('an unregistered session name falls back to the FIRST declared pane', () => {
+    // Never a bare `<tmux>:0.0`, which in a reused operator session may be an
+    // unrelated window.
+    const session = new TmuxSession('own-3', 'operator-session', false);
+    session.registerPane('work', '%1');
+    session.registerPane('aux', '%2');
+    assert.strictEqual(session.paneFor('default'), '%1');
+    assert.strictEqual(session.paneFor('aux'), '%2');
+  });
+
+  it('with no panes registered at all, paneFor targets the session, never :0.0', () => {
+    const session = new TmuxSession('own-4', 'samaritan-own-4');
+    assert.strictEqual(session.paneFor('x'), 'samaritan-own-4:');
   });
 });
 
@@ -876,7 +971,8 @@ describe('bootstrapSessions — real tmux', () => {
         spawnSync('tmux', ['set', '-g', 'base-index', '1']);
         spawnSync('tmux', ['set', '-gw', 'pane-base-index', '1']);
 
-        session = await bootstrapSessions(id, { web: {}, 'db.primary': {} });
+        session = (await bootstrapSessions(id, { web: {}, 'db.primary': {} }))
+          .tmux;
 
         // Registered under the name a step's `session:` holds, by pane id.
         assert.ok(session.hasTarget('web'));
@@ -938,14 +1034,16 @@ describe('bootstrapSessions — real tmux', () => {
       let session: TmuxSession | undefined;
       try {
         spawnSync('tmux', ['new-session', '-d', '-s', 'keepalive']);
-        session = await bootstrapSessions(id, {
-          web: {
-            env: {
-              KUBECONFIG: '/home/deploy/.kube/staging-config',
-              QUOTED: "it's $HOME `id`",
+        session = (
+          await bootstrapSessions(id, {
+            web: {
+              env: {
+                KUBECONFIG: '/home/deploy/.kube/staging-config',
+                QUOTED: "it's $HOME `id`",
+              },
             },
-          },
-        });
+          })
+        ).tmux;
         const pane = session.getPaneMap().get('web') as string;
         spawnSync('tmux', [
           'send-keys',

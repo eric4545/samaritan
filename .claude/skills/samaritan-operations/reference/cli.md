@@ -320,6 +320,14 @@ directory or example ships with this repo today.
 - `--dry-run` — runs and sends nothing. Prints each step's command with variables resolved (`[dry-run] Would execute: …`), its session and any unresolved `${NAME}`, then the `validate --env <env>` findings (lint included) and what it did / did not check. Exit 1 only on a `validate` error; exit 0 does not mean the commands or `expect` values are right. A dry run is not saved (`sessions`/`resume` never see it).
 - Spawned `sessions:` (no `--attach`): one tmux session `samaritan-<id>`, one window per entry named after it; a step's `session:` (or, for a sub-step without one, its nearest ancestor's) picks the pane for `[p]`/`[y]`/`[v]`. Each session's `env` is exported in its pane after the `ssh` connect (` export NAME='value'`, literal, single-quoted; an invalid name stops the bootstrap); with `--attach` it is not set and samaritan says which names it skipped. Panes are addressed by tmux pane id (works with `base-index 1`). The view hint is `tmux attach -t …` outside tmux and, inside tmux, `tmux split-window -h "TMUX= tmux attach -t …"` or `tmux switch-client -t …` (`attachHintLines`)
 - `--attach <tmux-target>` — attach to an existing tmux pane instead of spawning. It wins over `sessions:`: named sessions are not spawned and every step (whatever its `session:`) captures from / pastes into this one pane; `[t]` switches the pane mid-run; `resume` re-attaches it the same way. One samaritan run per pane: tmux allows one `pipe-pane`, so a second run on the same pane takes it over (warned); the first run detects that at its next step/`[v]`, re-attaches, and verifies from the pane scrollback (from the `[p]` paste line when there was one).
+- `--var KEY=VALUE` (repeatable) — override a variable; also feeds
+  `run.tmux_session`.
+- `sessions:` bootstrap uses the tmux session named by `run.tmux_session`
+  (default `samaritan-<id>`). It **reuses** an existing session with that name:
+  windows named after `sessions:` keys are adopted as-is (nothing typed into
+  them), missing ones added, and it never kills a session it didn't create
+  (`@samaritan_owner` tag). `run.default_session` routes steps with no
+  `session:` (own or inherited) to that pane at run time only.
 - `--from-step <step>` — start at that step: its number in the manual (`2.7`; also the multi-env manual's `2g`), its `id`, or its name (several matches: error lists them), NOT the flat position (`--from-step 2` is Step 2 even when it is the 32nd step); earlier steps are recorded as **skipped**
   (distinct from `resume --from-step`: there, steps it jumps over that have no
   record count as completed; steps the run recorded keep their status).
