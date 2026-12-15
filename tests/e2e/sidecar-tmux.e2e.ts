@@ -645,6 +645,31 @@ describe('sidecar e2e (real tmux)', () => {
   );
 
   it(
+    'a run.tmux_session variable nothing defines is asked too, and names the spawned session',
+    { skip, timeout: 120_000 },
+    async () => {
+      const ws = workspace('e2e-runtime-tmux-name.yaml');
+      const ticket = `OPS-${process.pid}-${Date.now()}`;
+      const d = TmuxDriver.create();
+      try {
+        d.type(launch(ws.dir, `run ${ws.op} --env staging`));
+        await d.waitFor('TICKET = ', { timeoutMs: 40_000 });
+        d.type(ticket);
+        await d.waitFor('Bootstrapping tmux sessions', { timeoutMs: 20_000 });
+        await d.waitFor(`-t ${ticket}-staging`, { timeoutMs: 20_000 });
+        await d.waitFor('echo "E2E_RUNTIME_TMUX_OK"', { timeoutMs: 20_000 });
+        assert.ok(TmuxDriver.listSessions().includes(`${ticket}-staging`));
+        d.type('abort');
+        await d.waitFor(RESUME_HINT, { timeoutMs: 15_000 });
+      } finally {
+        d.kill();
+        tmux(['kill-session', '-t', `=${ticket}-staging`]);
+        ws.cleanup();
+      }
+    },
+  );
+
+  it(
     'abort → resume: a paused session resumes at the same step under real tmux',
     { skip, timeout: 120_000 },
     async () => {

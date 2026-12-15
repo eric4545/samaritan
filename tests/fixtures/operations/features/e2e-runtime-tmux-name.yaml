@@ -1,0 +1,15 @@
+name: e2e-runtime-tmux-name
+version: 1.0.0
+description: run.tmux_session reads a variable only the run supplies.
+sessions:
+  work: {}
+run:
+  tmux_session: ${TICKET}-${ENV}
+  default_session: work
+environments:
+  - name: staging
+    description: staging
+steps:
+  - name: Echo
+    type: manual
+    command: echo "E2E_RUNTIME_TMUX_OK"

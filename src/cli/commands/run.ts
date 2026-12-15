@@ -1313,6 +1313,17 @@ class OperationRunner {
       { ...getBuiltinVariables({ startTime: new Date() }), ...vars },
       { recurse: false },
     );
+    // The tmux session name too, when this run will spawn `sessions:`.
+    if (
+      Object.keys(operation.sessions ?? {}).length > 0 &&
+      !sidecarAttachTarget(mode, options.attach)
+    ) {
+      for (const name of listUnresolvedTmuxSessionVars(
+        operation.run?.tmux_session,
+        vars,
+      ))
+        if (!missing.includes(name)) missing.push(name);
+    }
     if (missing.length === 0) return;
     console.log(
       '📝 This run uses variable(s) that nothing defines (variables:, --var). Enter a value, or leave it empty to keep it unresolved:',

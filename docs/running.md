@@ -405,7 +405,8 @@ the run asks before its first step:
 
 Only names this environment's steps use are asked: a step's own
 `variables:` (and, for a rollback entry, its step's) count as defined, and a
-step `when:` leaves out is not read. The answers come before the `if:` check,
+step `when:` leaves out is not read. A `${VAR}` in `run.tmux_session` is
+asked too when the run spawns `sessions:`. The answers come before the `if:` check,
 so an `if:` may read an answered variable. Example:
 `examples/report-with-runtime-date.yaml`.
 
