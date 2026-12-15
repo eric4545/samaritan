@@ -212,8 +212,12 @@ describe('aggregate_step_rollbacks: when: filtering respected in rollback plan',
     const operation = await parseFixture('rollbackWhenAggregate');
     const md = generateSingleEnvManual(operation, 'pro');
 
-    // The dev-only step itself must not appear.
-    assert.ok(!md.includes('Dev-only setup'), 'dev-only step body absent');
+    // The dev-only step keeps its number as a one-line entry, without its body.
+    assert.ok(
+      md.includes('## Step 1: Dev-only setup (not in pro)'),
+      'dev-only step shown as not in pro',
+    );
+    assert.ok(!md.includes('Run only in dev'), 'dev-only step body absent');
     // Its rollback must not appear in the plan either.
     assert.ok(
       !md.includes('Rollback for "Dev-only setup"'),

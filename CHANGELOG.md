@@ -7,6 +7,41 @@ All notable changes to this project are documented here. This project follows
 
 ### Added
 
+- **`expect.lines_match`: checks a manual reader can read.** A regex check
+  printed as raw regex in the manual (or, for `matches`, mangled: `\d{12}`
+  read as `12`), so checks were deleted for readability; a `contains` could
+  pass on the echoed command line. Each `lines_match` template is plain text
+  with placeholders from a fixed catalog (`<word>`, `<timestamp>`, `<ipv4>`,
+  `<hostname>`, `<port>`, `<aws-sg-id-list>`, …) and must match one whole
+  output line. The manual prints the template as written; the run compiles it
+  to one anchored pattern, so the echoed command cannot satisfy it, and a
+  failed check shows the pattern under the template on the `[v]` screen and
+  in `report.md`. An unknown placeholder (`<timestmp>`) or a stray `<` stops
+  `validate`, `lint`, `generate manual` and `run` when the file is parsed. No
+  wildcard placeholder, by design. Example: `examples/expect-lines-match.yaml`.
+- **`expect/token-from-command` sees `${VAR}`.** `contains: web-server` with
+  `--filters Values=${APP}` (APP=web-server) passed on the echoed filter and
+  was not reported, because the check compared the command before
+  substitution. It now also compares the command resolved for each
+  environment the step runs in, and names them.
+- **`run` and `generate` say which field failed to parse.** They printed only
+  "Operation validation failed"; they now list each error under it, and
+  `lint`'s `cannot parse:` line names the first one.
+
+- **A manual explains the step numbers it skips.** A staging manual whose
+  first step is production-only started at "Step 2" with nothing saying why.
+  Every manual (`--env` or not; Markdown, HTML, Confluence, ADF) now lists
+  every step number in order and shows a step `when:` leaves out as one line:
+  `## Step 1: Warm web-server cache (not in staging)` with "Not in staging:
+  runs only in production", or a `⏭` row with `—` cells in a table. Its
+  command, instructions, checks, evidence, sub-steps and rollback are never
+  shown there. Numbers do not change: they stay the ones the run, `--from-step`,
+  the pickers and `report.md` use. Example: `examples/when-scoped-steps.yaml`.
+- **`flow/when-undeclared`.** A `when:` naming an environment the operation
+  does not declare (`prod` for `production`) is a lint error and a `validate`
+  warning. A step whose `when:` names only such environments ran nowhere and
+  silently vanished from every manual.
+
 - **Step `if:` is evaluated, and `ask_if:` asks a person first.** `if:`
   was accepted by the schema and printed as "Condition" in every manual, but
   never evaluated: a conditional step always ran. It is now a small
@@ -527,6 +562,16 @@ All notable changes to this project are documented here. This project follows
 
 ### Fixed
 
+- **Manual step numbers match the run in every format.** The multi-environment
+  Markdown table numbered steps by counting the rows it printed, so a step
+  scoped to an undeclared environment shifted every later number (the run's
+  "Step 4" was the manual's "Step 3"); it also numbered by phase order. The
+  HTML manual with `--env` renumbered from 1 after dropping left-out steps.
+  Both now print the authored number, like the `--env` Markdown, Confluence
+  and ADF manuals.
+- **ADF `--env` no longer prints another environment's rollback.** Its
+  Rollback Procedures section listed the rollback of a step `when:` leaves out
+  of that environment (a production-only command in the staging manual).
 - **A resumed run's report shows how it ended.** Every `run`/`resume`
   segment ends with its own `session_end`, and `report.md` read the first:
   a run aborted, resumed and finished read `Status: 🛑 cancelled` whenever

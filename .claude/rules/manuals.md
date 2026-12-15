@@ -164,3 +164,30 @@ layout for `--env`, so their name cells would otherwise leave env-specific
 
 After changing a generator, run `npm run test:snapshots:update`, review the
 diffs carefully, and commit generator changes + updated snapshots together.
+
+## `when:` never renumbers: left-out steps are one-line entries
+
+Step numbers are AUTHORED in every renderer (single-env `renderStep`,
+multi-env `generateManualContent` via a `stepNumbers` map, Confluence and ADF
+`stepEntries`), because the run, `--from-step`, the pickers and `report.md`
+use the same number. A step or sub-step whose `when:` names none of the
+manual's environments is NOT filtered out of the step list: each renderer
+checks `isStepInScope` (`src/lib/step-scope.ts`) and prints
+`renderOutOfScope` / `outOfScopeTableRow` / `confluenceOutOfScopeRow` /
+`adfOutOfScopeRow` (name + `outOfScopeNote`, `—` cells) and nothing else of
+it: no command, instructions, expect, evidence, sub-steps or rollback.
+Sections that list what the environments DO (Rollback Procedures, the
+Rollback Plan) still use the filtered list (`filterScopedSteps` /
+`filterStepsForEnvironments`). Before: the multi-env table renumbered after
+dropping a step scoped to an undeclared env, the HTML `--env` manual
+renumbered from 1, and ADF `--env` printed a left-out step's rollback.
+Tests: `tests/manuals/when-scope-gaps.test.ts`.
+
+## `renderExpectParts(expect, format)` — pass the target format
+
+`lines_match` templates hold `<placeholder>`s: raw in Markdown they are HTML
+tags (swallowed), and `-text-` is strikethrough in Confluence wiki. Markdown
+call sites pass `'markdown'` (lists) or `'markdown-table'` (table cells: `|`
+escaped), Confluence `'confluence'` (`{{…}}`, wiki characters escaped), ADF
+and the run loop keep the `'plain'` default. Only `lines_match` uses the
+format; the compiled pattern never appears in a manual.

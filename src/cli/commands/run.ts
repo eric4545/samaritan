@@ -193,7 +193,10 @@ import type {
   RollbackStep,
   Step,
 } from '../../models/operation';
-import { parseOperationForGroup } from '../../operations/parser';
+import {
+  describeParseError,
+  parseOperationForGroup,
+} from '../../operations/parser';
 import { OperationValidator } from './validate';
 
 /** What an operator-driven rollback achieved (recorded on `rollback_complete`). */
@@ -5442,7 +5445,7 @@ const runCommand = new Command('run')
         await runner.runOperation(operation, options);
       }
     } catch (error: any) {
-      console.error(`❌ Execution failed: ${error.message}`);
+      console.error(`❌ Execution failed: ${describeParseError(error)}`);
       process.exit(1);
     }
   });

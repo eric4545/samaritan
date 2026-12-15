@@ -352,11 +352,16 @@ steps:
               /^#{1,2} (\d+(?:\.\d+)*)\. /gm,
             ),
           ].map((m) => m[1]);
+          // The --env manual also lists a step `when:` leaves out, as a
+          // one-line `(not in <env>)` entry; the minimal manual leaves it
+          // out. The steps both print carry the same numbers.
           const single = [
             ...generateSingleEnvManual(op, env.name).matchAll(
-              /^#+ Step (\d+(?:\.\d+)*): /gm,
+              /^#+ Step (\d+(?:\.\d+)*): .*$/gm,
             ),
-          ].map((m) => m[1]);
+          ]
+            .filter((m) => !m[0].endsWith(`(not in ${env.name})`))
+            .map((m) => m[1]);
           assert.deepStrictEqual(minimal, single, `${file} [${env.name}]`);
           checked++;
         }

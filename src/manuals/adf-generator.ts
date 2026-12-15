@@ -46,6 +46,11 @@ import {
   substituteExpectVars,
   substituteVariables,
 } from '../lib/step-resolution';
+import {
+  filterScopedSteps,
+  isStepInScope,
+  outOfScopeNote,
+} from '../lib/step-scope';
 import { formatTimelineForDisplay } from '../lib/timeline-format';
 import type {
   Environment,
@@ -366,14 +371,12 @@ export function generateADF(
   // Steps grouped by phase, preserving original indices for consistent step numbers
   if (operation.steps && operation.steps.length > 0) {
     // Build step entries with original 1-based numbers, filtering by active environments
-    const stepEntries = operation.steps
-      .map((step, i) => ({ step, stepNumber: i + 1 }))
-      .filter(
-        ({ step }) =>
-          !step.when ||
-          step.when.length === 0 ||
-          step.when.some((e) => environmentNames.includes(e)),
-      );
+    // Every authored step keeps its number; one `when:` leaves out renders
+    // as a one-line row (adfOutOfScopeRow) so the gap explains itself.
+    const stepEntries = operation.steps.map((step, i) => ({
+      step,
+      stepNumber: i + 1,
+    }));
 
     // Block-aware grouping: `uses:` blocks stay contiguous so a reused block's
     // preflight checks render next to the block, not hoisted to the top.
@@ -432,7 +435,12 @@ export function generateADF(
 
   // Rollback procedures. Skipped in aggregate mode — the per-step content is
   // centralized in the Rollback Plan below (jump-link targets).
-  const stepsWithRollback = operation.steps.filter(
+  // Rollback sections cover only the steps this manual's environments run.
+  const scopedSteps = filterScopedSteps(
+    operation.steps ?? [],
+    environmentNames,
+  );
+  const stepsWithRollback = scopedSteps.filter(
     (step) => step.rollback && step.rollback.length > 0,
   );
   if (!aggregateRollbacks && stepsWithRollback.length > 0) {
@@ -505,7 +513,7 @@ export function generateADF(
   // Operation-level (global) rollback plan
   const globalRollbackSteps = buildEffectiveRollback(
     operation.rollback,
-    operation.steps,
+    scopedSteps,
     rollbackLinks,
   );
   if (operation.rollback && globalRollbackSteps.length > 0) {
@@ -718,6 +726,26 @@ function createEnvironmentsTable(environments: Environment[]): any {
 }
 
 /**
+ * Row for a step `when:` leaves out of every column: its authored number and
+ * name, why it is not here, `—` per environment. No command, instructions,
+ * checks, evidence or sub-steps.
+ */
+function adfOutOfScopeRow(
+  step: Step,
+  label: string,
+  envNames: string[],
+  displayName: string,
+): any {
+  return tableRow([
+    tableCell()(
+      paragraph(text(`⏭ ${label}: ${displayName}`)),
+      paragraph(em(text(outOfScopeNote(step, envNames)))),
+    ),
+    ...envNames.map(() => tableCell()(paragraph(text('—')))),
+  ]);
+}
+
+/**
  * Create steps table for a phase
  */
 function createStepsTable(
@@ -738,7 +766,24 @@ function createStepsTable(
   const headerRow = tableRow(headerCells);
   const dataRows: any[] = [];
 
+  const envNames = environments.map((env) => env.name);
   steps.forEach(({ step, stepNumber }) => {
+    if (!isStepInScope(step, envNames)) {
+      dataRows.push(
+        adfOutOfScopeRow(
+          step,
+          `Step ${stepNumber}`,
+          envNames,
+          resolveDisplayText(
+            step.name,
+            resolveVariables,
+            commonVariables,
+            step.variables,
+          ),
+        ),
+      );
+      return;
+    }
     // Build step description cell
     const stepCellContent = [];
 
@@ -1052,6 +1097,7 @@ function addSubStepRows(
   commonVariables?: Record<string, any>,
   linkRollbacks?: RollbackAnchors,
 ): void {
+  const envNames = environments.map((env) => env.name);
   // First loop: render all sub-step rows
   subSteps.forEach((subStep, subIndex) => {
     // Determine numbering based on depth
@@ -1065,6 +1111,24 @@ function addSubStepRows(
     } else {
       // Even depth: use numbers
       subStepId = `${stepPrefix}${subIndex + 1}`;
+    }
+
+    // A sub-step `when:` leaves out of every column: number + name + why.
+    if (!isStepInScope(subStep, envNames)) {
+      dataRows.push(
+        adfOutOfScopeRow(
+          subStep,
+          `Step ${subStepId}`,
+          envNames,
+          resolveDisplayText(
+            subStep.name,
+            resolveVariables,
+            commonVariables,
+            subStep.variables,
+          ),
+        ),
+      );
+      return;
     }
 
     const subStepCellContent = [];
@@ -1349,6 +1413,7 @@ function addSubStepRows(
 
   // Second loop: render all rollback rows (every entry, not just [0])
   subSteps.forEach((subStep, subIndex) => {
+    if (!isStepInScope(subStep, envNames)) return;
     const rollbacks = (subStep.rollback ?? []).filter(hasRollbackContent);
     if (rollbacks.length === 0) return;
 

@@ -100,6 +100,9 @@ const SAMPLES: Record<string, Sample> = {
     [{ name: 'S', type: 'manual', command: 'x', session: 'db' }],
     { sessions: { app: {} } },
   ),
+  'flow/when-undeclared': steps([
+    { name: 'S', type: 'manual', command: 'x', when: ['dev'] },
+  ]),
   'flow/read-back': steps([
     {
       name: 'A',
@@ -410,6 +413,7 @@ describe('rule conformance: every registered rule has a sample that fires', () =
       'flow/unproduced-capture',
       'flow/capture-group-oob',
       'flow/session-undeclared',
+      'flow/when-undeclared',
       'aws/max-results',
       'aws/cli-create-managed',
     ]) {

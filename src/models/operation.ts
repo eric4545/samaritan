@@ -43,6 +43,12 @@ export interface ExpectConfig {
   all_lines_match?: string;
   any_line_matches?: string;
   no_line_matches?: string;
+  /**
+   * Line templates (plain text + named placeholders such as `<word>`,
+   * `<timestamp>`): each must match one whole output line. See
+   * `src/lib/line-templates.ts`.
+   */
+  lines_match?: string[];
   line_count?: number;
   line_count_gte?: number;
   numeric_gte?: number;
