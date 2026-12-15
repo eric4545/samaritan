@@ -40,6 +40,25 @@ execution feature** — most execution features are roadmap items, not shipped.
    declares a supported `runs.using:`. A `Node 20 is deprecated` warning comes from an
    **action's own** runtime, not from `node-version` — bump the action. Verify dates
    and runtimes, never recall them: see `.claude/rules/github-actions.md`.
+9. **Mock data only — never copy real operational data.** Pasted terminal output,
+   run reports, `events.jsonl` and incident notes are for understanding the bug,
+   never content. Every file, comment, test, fixture, example, doc, CHANGELOG entry,
+   commit message, branch name, PR and GitHub comment uses fictional names
+   (`web-server`, `staging`, `OPS-0000`, `example.com`, `123456789012`). No real
+   product, environment, ticket key, account, region, host, bucket, person or
+   date from the pasted material. Keep the failure's shape, not its values. Grep the
+   staged diff + commit message for the pasted material's distinctive tokens
+   before every commit. See `.claude/rules/mock-data.md`.
+
+10. **Full picture, not just the manual.** A change to the operation YAML, the
+   schema, the parser's output or a selecting CLI flag is walked through EVERY
+   consumer before it is called done: validate, manuals (multi-env + `--env`,
+   Markdown + ADF), the run loop in **sidecar** mode, the session + `resume`,
+   `sessions`, `events.jsonl`, `report.md` and `report merge`. Fill in the
+   surface matrix from `.claude/rules/feature-surface.md` in the PR, and prove
+   the run rows with a real tmux sidecar run whose `report.md` you read, not
+   with a parse or a `q`-piped banner check. `report.md` is built only from
+   events: what it must show has to be emitted.
 
 ---
 
@@ -56,24 +75,46 @@ src/
 ├── lib/           # Utilities (run loop, git-metadata, session, executor)
 └── schemas/       # JSON schemas for validation
 tests/             # fixtures/, manuals/ (snapshots), unit + integration
+formal/            # Lean 4 proofs + golden vectors (npm run formal:build)
 ```
 
 Deeper, path-scoped guidance loads automatically from `.claude/rules/` when you
-open the matching source (manuals, parser/schema, run loop, tests, CI workflows).
+open the matching source (manuals, parser/schema, run loop, tests, CI workflows,
+mock data — `mock-data.md` and `feature-surface.md` apply to every file).
 
 ---
 
 ## ⚠️ Implementation Status
 
 **Implemented:** YAML parsing (env matrix, templates, `foreach`/matrix,
-`uses`/`with`), Markdown + Confluence ADF generation, JSON-Schema validation
-(`--lint` shellcheck, `expect` regex-lint), Git metadata, evidence models +
+`uses`/`with`, `groups` + `--group` parse-time projection, recorded on the
+session, `session_start` and `report.md`; `report merge` refuses mixed groups), Markdown + Confluence ADF generation, evidence report as Markdown or one self-contained HTML file (`report`/`report merge --format html`, `run --report-format html`: images embedded as `data:` URIs, `src/lib/report-html.ts`), JSON-Schema validation
+(`--lint` shellcheck, `expect` regex-lint), step conditions (`if:`
+expression + `ask_if:` operator question, decided before the command is shown,
+fail-closed, recorded in events/report; `src/lib/condition.ts`), Git metadata, evidence models +
 embedding (`evidence.results`), `schema` export, interactive `run` (sidecar /
 manual / automatic / hybrid), session persistence + `resume`/`sessions`,
-`run --mock`, auto-capture on verify, retryable verification (`expect.retry`),
+`run --mock`, sidecar `[p]` paste + guarded `[y]` Enter (operator key per
+command, pane-state checked — `src/lib/pane-enter-guard.ts`), auto-capture on verify, retryable verification (`expect.retry`),
 multi-operator `--pic` focus + `report merge`, rollback (step + operation-level,
-full parity), postmortem / incident-report (RCA) documents.
-CLI: `validate`, `generate manual|docs|postmortem|schedule`, `postmortem`,
+full parity), postmortem / incident-report (RCA) documents, procedure lint
+(`samaritan lint`: rule registry `src/lib/lint/rules.ts` over command /
+flow / expect families, own shell lexer `src/lib/lint/shell-lexer.ts`,
+`lint:` config + `extends` presets + ESLint-style rule entries
+(`id: [severity, ...options]`, per-rule options schema; team rules as data
+via `step/restricted`, `matches:` per environment) + ESLint-style
+`overrides` (`files` / `environments` globs; findings tagged `[env]`) +
+`tools` (team tool profiles; built-ins
+in `src/lib/lint/tools/`) in `samaritan.config.yaml`, `line:col`
+from per-step provenance `src/operations/step-source.ts`, suppression
+comments; new rules feed `validate` as warnings only), `run --mock
+--fail-on-skipped` (CI gate), Lean 4 proofs of the core algorithms
+(`formal/`: `needs` walk, cycle check + stable sort, rollback order, resume
+return stack, `report merge`, executor counters, `[y]` guard, `[p]` paste
+text, manual step numbers, rollback link anchors (`rollbackAnchors`:
+GitHub `headingSlug`, one table per manual); `tests/formal/vectors.test.ts` checks the TypeScript against the proved
+models, see `.claude/rules/formal.md`).
+CLI: `validate`, `lint`, `generate manual|docs|postmortem|schedule`, `postmortem`,
 `report`, `schema`, `diff`, `init`, `operation`, `run`, `resume`, `sessions`, `qrh`.
 Confluence/ADF are **formats** (`generate manual -f confluence|adf`), not a
 subcommand — there is no `generate confluence`. Scaffolding is `samaritan
@@ -118,6 +159,10 @@ npx @biomejs/biome check .        # lint
 - **Single quotes, no semicolons** (Biome v2.2.4 enforces). Compile target
   ES2022, module resolution Node16.
 - **Functional patterns**, explicit types, avoid deep nesting (extract functions).
+- **Never `process.exit()` right after printing output a tool may pipe** —
+  Node writes to pipes asynchronously and the exit drops what the pipe has not
+  taken (`lint --format json | jq` got 64 KiB). Use `return
+  exitAfterFlush(code)` (`src/lib/exit-after-flush.ts`).
 - Naming: interfaces/types `PascalCase`, functions `camelCase`, constants
   `SCREAMING_SNAKE_CASE`, files `kebab-case.ts`.
 - Two justified `biome.json` exceptions: `noExplicitAny` (YAML parsing) and
@@ -163,11 +208,12 @@ Per-area testing traps (readline multi-prompt gotcha, e2e notes) load from
 - **Skill `samaritan-operations`** (`.claude/skills/`) — how to author/validate/
   generate/run operations; `reference/{cli,operation-yaml,postmortem-yaml}.md`.
 - **`.claude/rules/`** — path-scoped code-editing traps (manuals, parser/schema,
-  run loop, tests, GitHub Actions runtimes), loaded on demand.
+  run loop, tests, GitHub Actions runtimes, mock data only), loaded on demand,
+  plus the always-on `feature-surface.md` consumer matrix (rule 10).
 - **Source of truth:** `src/schemas/operation.schema.json`; `examples/*.yaml` are
   validated, copy-ready samples.
 
-**`needs`-aware rollback + forward gating (run loop)** — `buildEffectiveRollback` now feeds `sortStepsByDependencies(stepsToAggregate)` into `buildGlobalRollback`, so the aggregated global rollback is ordered by **reverse-topological order** when `needs` are present (a no-op for valid docs, whose deps only point backward — hence no snapshot churn). In `src/cli/commands/run.ts`: (1) **`[r]` nearest-upstream fallback** — when the current step has no rollback of its own, `findNearestRollbackSource` (`src/lib/rollback.ts`) finds the nearest earlier COMPLETED step WITH a rollback (needs-chain BFS first, else document-order scan) and offers to run it. (2) **forward gating** — at the top of each loop iteration, `unmetNeeds(depGraph, i, stepIsCompleted)` (skipped ≠ completed) warns and prompts `Start anyway? [y / Enter=go back]`; `y` logs a `user_input`/`action: 'needs_override'` event, Enter rewinds via `executor.goToStep(firstUnmet)`. A `gatedBackOnce` set prevents an infinite go-back bounce under piped/EOF stdin. The run-loop dep graph is built over the flat step list with **sub-step `needs` cleared** (v1 top-level-only, matching validate). **A dependents-aware per-step `[r]` cascade was deliberately NOT shipped**: `[b]`/`goToStep` resets later steps to `pending`, so navigating back to an earlier step leaves its dependents un-completed — the cascade could never trigger. Dependency-aware unwinding is served by `[g]` global rollback's reverse-topo ordering instead. Fixture `needs-gate.yaml`; example `examples/deployment-with-needs.yaml`; tests in `tests/cli/run.test.ts` (single-prompt gate tests) + `tests/lib/global-rollback.test.ts` + `tests/lib/rollback.test.ts`.
+**`needs` — prerequisites (run loop + validate)** — a step's unmet `needs` (not completed in this run; skipped ≠ completed) are walked FIRST, then the loop comes back: `prerequisitesToRun` (`src/lib/step-deps.ts`, listed order, each one's own unmet needs first, run-once — a completed need is never re-run) + the walk's return stack `returns: ReturnFrame[]` (shared with `[b]` re-run only), persisted as `return_stack` on navigation events so `resume` starts on the prerequisite and still comes back (`pendingReturns` in `src/lib/resume-state.ts`, `resumeFromIndex(…, {recordedUpTo, pending})`). One question per detour (`Start anyway? [y=start without it / Enter=run … first, then come back]`); notes `needs_prerequisite` / `needs_satisfied` / `needs_override` fold into the report. `validate` (`operationNeedsIssues`, mirrored as `deps/*` lint rules): unknown / self / forward ref, cycle, `env-excluded` (a dependency `when:` leaves out of an env, per env) and `rollback-forward-ref` are ERRORS. A rollback list is its own scope (run: `depGraphOf(flat, 'rollback')`, sibling-scoped); a `uses:` step resolves fragment-local first (`usesScope`). `buildEffectiveRollback` still orders the global rollback reverse-topologically; `[r]` on a step without a rollback offers the nearest upstream one (`findNearestRollbackSource`). A dependents-aware per-step `[r]` cascade was deliberately NOT shipped. Example `examples/needs-prerequisite.yaml`; tests `tests/cli/needs-prerequisite.test.ts`, `tests/lib/step-deps.test.ts`, `tests/operations/needs-fragment.test.ts`.
 
 ---
 

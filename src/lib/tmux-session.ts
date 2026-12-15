@@ -7,14 +7,16 @@ import {
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
-import { homedir, tmpdir } from 'node:os';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import type { SessionConfig } from '../models/operation';
 import type {
   CaptureBackend,
   CaptureCheck,
+  CaptureHistory,
   PaneOwner,
 } from './capture-backend';
+import type { PaneState } from './pane-enter-guard';
 import { listUnresolvedVars, resolveVars } from './variable-resolver';
 
 export function isLocalSession(config: SessionConfig | undefined): boolean {
@@ -34,11 +36,6 @@ export function isLocalSession(config: SessionConfig | undefined): boolean {
  */
 export function normalizePasteText(command: string): string {
   return command.replace(/\r\n?/g, '\n').replace(/\n+$/, '');
-}
-
-/** True when the (normalized) command spans more than one line. */
-export function isMultiLinePaste(command: string): boolean {
-  return normalizePasteText(command).includes('\n');
 }
 
 /**
@@ -160,6 +157,77 @@ export function capturePaneCursorLine(target: string): string | undefined {
   }
 }
 
+// `|`-separated (tmux renders a tab as `_`); the free-text program name goes
+// LAST so a `|` inside it can't shift the numeric fields.
+const PANE_STATE_FORMAT = [
+  '#{pane_id}',
+  '#{pane_dead}',
+  '#{pane_in_mode}',
+  '#{pane_synchronized}',
+  '#{pane_input_off}',
+  '#{cursor_x}',
+  '#{cursor_y}',
+  '#{history_size}',
+  '#{pane_current_command}',
+].join('|');
+
+/**
+ * Read the pane state the `[y]` Enter guard checks (`pane-enter-guard.ts`):
+ * one `display-message` for the flags + cursor, then the row under that
+ * cursor. Undefined when tmux or the pane is gone.
+ */
+export function readPaneState(target: string): PaneState | undefined {
+  try {
+    const r = spawnSync('tmux', [
+      'display-message',
+      '-p',
+      '-t',
+      target,
+      PANE_STATE_FORMAT,
+    ]);
+    if (r.status !== 0) return undefined;
+    const raw = (r.stdout?.toString('utf-8') ?? '').replace(/\n$/, '');
+    const f = raw.split('|');
+    if (f.length < 9 || !f[0].startsWith('%')) return undefined;
+    const [x, y, hist] = [f[5], f[6], f[7]].map((n) => Number.parseInt(n, 10));
+    if (![x, y, hist].every(Number.isInteger)) return undefined;
+    const line = spawnSync('tmux', [
+      'capture-pane',
+      '-p',
+      '-t',
+      f[0],
+      '-S',
+      String(y),
+      '-E',
+      String(y),
+    ]);
+    if (line.status !== 0) return undefined;
+    return {
+      paneId: f[0],
+      dead: f[1] === '1',
+      inMode: f[2] === '1',
+      synchronized: f[3] === '1',
+      inputOff: f[4] === '1',
+      currentCommand: f.slice(8).join('|'),
+      cursorX: x,
+      cursorY: y,
+      historySize: hist,
+      cursorLine: line.stdout?.toString('utf-8').replace(/\n+$/, '') ?? '',
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+/** Press Enter in exactly this pane (by stable `%id`). True when tmux took it. */
+export function sendEnterTo(paneId: string): boolean {
+  try {
+    return spawnSync('tmux', ['send-keys', '-t', paneId, 'Enter']).status === 0;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Validate that a tmux target string (e.g. "mysession:0.0" or "%12") refers to
  * an existing pane. Returns true when the target resolves, false otherwise.
@@ -183,8 +251,15 @@ export function validateTmuxTarget(target: string): boolean {
 export interface TmuxPaneInfo {
   /** Unique pane id, e.g. "%3" — stable even when windows are reordered */
   id: string;
-  /** Addressable target, e.g. "mysession:0.1" */
+  /** Positional target, e.g. "mysession:0.1" — shifts when panes close */
   target: string;
+  /**
+   * The name the picker shows: `session:windowName.pane` when the window was
+   * named on purpose (`rename-window`, `new-window -n`), else the positional
+   * target — an auto-renamed window's name follows its running program, so
+   * it would change under the operator's eyes.
+   */
+  name: string;
   /** Command currently running in the pane, e.g. "zsh" */
   currentCommand: string;
   title: string;
@@ -192,73 +267,131 @@ export interface TmuxPaneInfo {
   isSelf: boolean;
 }
 
-/**
- * Field separator for tmux `-F` formats. tmux (3.4+) rewrites control
- * characters — including TAB — in format output to `_`, so a `\t`-separated
- * row arrives as ONE field. A printable multi-char token survives every
- * version and is vanishingly unlikely inside a pane title.
- */
-const TMUX_FIELD_SEP = '<|>';
+/** The pane fields `paneDisplayName` builds a name from. */
+export interface PaneNameParts {
+  session: string;
+  windowIndex: string;
+  windowName: string;
+  /** tmux's `automatic-rename` window option: "1" = name follows the program. */
+  autoRename: string;
+  paneIndex: string;
+}
 
 /**
- * Parse `list-panes -a -F <id SEP target SEP command SEP title>` output.
- * Pure (no tmux) so it can be unit tested. The title is the free-text field,
- * so it is LAST and re-joined — a title that happens to contain the separator
- * stays intact.
+ * Field separator for `list-panes -F`. NOT a TAB: tmux 3.4 renders control
+ * characters in format output as `_` (in `list-panes` as in
+ * `display-message`), so a TAB-split row never parsed and the picker always
+ * fell back to "type a target". ASCII, so a non-UTF-8 locale keeps it.
  */
-export function parseTmuxPaneList(
-  stdout: string,
-  selfPane?: string,
-): TmuxPaneInfo[] {
-  return (
-    stdout
-      .split('\n')
-      .filter((line) => line.trim() !== '')
-      .map((line) => {
-        const [id, target, currentCommand = '', ...titleParts] =
-          line.split(TMUX_FIELD_SEP);
-        const title = titleParts.join(TMUX_FIELD_SEP);
-        return { id, target, currentCommand, title, isSelf: id === selfPane };
-      })
-      // Drop malformed rows (e.g. a partial line from `list-panes` racing a
-      // concurrent server teardown) so every returned pane has id + target.
-      .filter(
-        (pane): pane is TmuxPaneInfo =>
-          Boolean(pane.id) && Boolean(pane.target),
-      )
-  );
+export const PANE_FIELD_SEP = '|~|';
+
+/** The `#{...}` fields `parsePaneNameParts` reads. */
+const PANE_NAME_FORMAT = [
+  '#{session_name}',
+  '#{window_index}',
+  '#{window_name}',
+  '#{automatic-rename}',
+  '#{pane_index}',
+].join(PANE_FIELD_SEP);
+
+/**
+ * `session:windowName.pane` for an explicitly named window, else the
+ * positional `session:index.pane`. A name tmux could not resolve back to one
+ * window (empty, or holding the `:`/`.` target separators) also falls back.
+ */
+export function paneDisplayName(p: PaneNameParts): string {
+  const positional = `${p.session}:${p.windowIndex}.${p.paneIndex}`;
+  const named =
+    p.autoRename === '0' &&
+    p.windowName.trim() !== '' &&
+    !/[:.]/.test(p.windowName);
+  return named ? `${p.session}:${p.windowName}.${p.paneIndex}` : positional;
 }
+
+function parsePaneNameParts(fields: string[]): PaneNameParts {
+  const [
+    session = '',
+    windowIndex = '',
+    windowName = '',
+    autoRename = '',
+    paneIndex = '',
+  ] = fields;
+  return { session, windowIndex, windowName, autoRename, paneIndex };
+}
+
+/**
+ * Parse `list-panes -a -F LIST_PANES_FORMAT` output (`PANE_FIELD_SEP`-
+ * separated; the pane title comes last, so a separator inside it stays in
+ * the title). Malformed rows
+ * (e.g. a partial line from `list-panes` racing a server teardown) are
+ * dropped so every pane has an id and a target.
+ */
+export function parsePaneList(
+  stdout: string,
+  selfPane: string | undefined,
+): TmuxPaneInfo[] {
+  return stdout
+    .split('\n')
+    .filter((line) => line.trim() !== '')
+    .map((line) => {
+      const [id = '', currentCommand = '', ...rest] =
+        line.split(PANE_FIELD_SEP);
+      const parts = parsePaneNameParts(rest.slice(0, 5));
+      const title = rest.slice(5).join(PANE_FIELD_SEP);
+      const target =
+        parts.session && parts.windowIndex && parts.paneIndex
+          ? `${parts.session}:${parts.windowIndex}.${parts.paneIndex}`
+          : '';
+      return {
+        id,
+        target,
+        name: target ? paneDisplayName(parts) : '',
+        currentCommand,
+        title,
+        isSelf: id === selfPane,
+      };
+    })
+    .filter((pane) => Boolean(pane.id) && Boolean(pane.target));
+}
+
+const LIST_PANES_FORMAT = [
+  '#{pane_id}',
+  '#{pane_current_command}',
+  PANE_NAME_FORMAT,
+  '#{pane_title}',
+].join(PANE_FIELD_SEP);
 
 /**
  * List all panes across all tmux sessions so the operator can pick one by
  * number instead of typing a target. Returns [] when tmux is unavailable or
- * no server is running — never throws.
+ * no server is running — never throws. Call it again right before using a
+ * pick: the list is a snapshot.
  */
 export function listTmuxPanes(): TmuxPaneInfo[] {
   try {
     const result = spawnSync(
       'tmux',
-      [
-        'list-panes',
-        '-a',
-        '-F',
-        [
-          '#{pane_id}',
-          '#{session_name}:#{window_index}.#{pane_index}',
-          '#{pane_current_command}',
-          '#{pane_title}',
-        ].join(TMUX_FIELD_SEP),
-      ],
+      ['list-panes', '-a', '-F', LIST_PANES_FORMAT],
       { stdio: 'pipe' },
     );
     if (result.status !== 0) return [];
-    return parseTmuxPaneList(
+    return parsePaneList(
       result.stdout?.toString() ?? '',
       process.env.TMUX_PANE,
     );
   } catch {
     return [];
   }
+}
+
+/**
+ * The live picker name of one pane (`paneDisplayName`), undefined when gone.
+ * One `list-panes` row parser for both, so the picker and messages agree.
+ */
+export function paneNameOf(target: string): string | undefined {
+  const id = paneFormat(target, '#{pane_id}');
+  if (!id) return undefined;
+  return listTmuxPanes().find((p) => p.id === id)?.name;
 }
 
 export class TmuxSession implements CaptureBackend {
@@ -290,16 +423,16 @@ export class TmuxSession implements CaptureBackend {
    * be an unrelated window (and does not exist under `base-index 1`).
    */
   paneFor(sessionName: string): string {
+    // Never a positional `:0.0`: with `base-index 1` it does not exist.
     const pane =
       this.paneMap.get(sessionName) ?? this.paneMap.values().next().value;
-    return pane ?? `${this.tmuxName}:0.0`;
+    return pane ?? `${this.tmuxName}:`;
   }
 
   getPipeFilePath(sessionName: string): string {
     // Sanitize both parts: the path is embedded in a shell command via pipe-pane
-    return join(
-      tmpdir(),
-      `samaritan-${sanitizeSessionName(this.sessionId)}-${sanitizeSessionName(sessionName)}.pipe`,
+    return capturePipeFile(
+      `${sanitizeSessionName(this.sessionId)}-${sanitizeSessionName(sessionName)}`,
     );
   }
 
@@ -319,14 +452,23 @@ export class TmuxSession implements CaptureBackend {
 
   /** Capture the pane's rendered screen as clean text (no escape sequences). */
   captureScreen(sessionName: string): string | undefined {
-    const pane = this.paneFor(sessionName);
-    return capturePaneScreen(pane);
+    return capturePaneScreen(this.paneFor(sessionName));
   }
 
   /** The pane's current cursor line (the prompt once a command finished). */
   promptLine(sessionName: string): string | undefined {
     const pane = this.paneFor(sessionName);
     return capturePaneCursorLine(pane);
+  }
+
+  /** Pane state for the `[y]` Enter guard. */
+  paneState(sessionName: string): PaneState | undefined {
+    return readPaneState(this.paneFor(sessionName));
+  }
+
+  /** Press Enter in the given pane id (the guard has already checked it). */
+  sendEnter(_sessionName: string, paneId: string): boolean {
+    return sendEnterTo(paneId);
   }
 
   hasTarget(sessionName: string): boolean {
@@ -350,11 +492,11 @@ export class TmuxSession implements CaptureBackend {
     }
   }
 
+  /** The pane's live name (`samaritan-<id>:web.0`), not its bare id. */
   describeTarget(sessionName: string): string {
     const pane = this.paneMap.get(sessionName);
-    // Show the window by name too: bootstrap registers stable pane ids (%N).
     return pane
-      ? `tmux pane ${this.tmuxName}:${sessionName} (${pane})`
+      ? `tmux pane ${paneNameOf(pane) ?? pane}`
       : `tmux session ${this.tmuxName}`;
   }
 
@@ -428,16 +570,26 @@ export class TmuxSession implements CaptureBackend {
 
 /** Read a tmux format string for a pane; undefined when tmux/the pane is gone. */
 function paneFormat(target: string, format: string): string | undefined {
+  // An empty `-t` means tmux's CURRENT pane, never "no pane".
+  if (!target.trim()) return undefined;
   try {
+    // While any tmux server runs, `display-message -t <unknown target>` exits
+    // 0 with every field empty. Ask for the pane id too and treat an empty id
+    // as "no such pane"; otherwise the empty result became the target of the
+    // next call (`-t ''` = current pane), so a missing pane resolved to some
+    // other session's pane, and ensureCapture re-attached our pipe there.
     const r = spawnSync('tmux', [
       'display-message',
       '-p',
       '-t',
       target,
-      format,
+      `#{pane_id}${PANE_FIELD_SEP}${format}`,
     ]);
     if (r.status !== 0) return undefined;
-    return r.stdout?.toString('utf-8').trim();
+    const out = r.stdout?.toString('utf-8').trim() ?? '';
+    const sep = out.indexOf(PANE_FIELD_SEP);
+    if (sep <= 0) return undefined;
+    return out.slice(sep + PANE_FIELD_SEP.length).trim();
   } catch {
     return undefined;
   }
@@ -451,6 +603,29 @@ function isProcessAlive(pid: number): boolean {
   } catch (err: any) {
     return err?.code === 'EPERM';
   }
+}
+
+/**
+ * The file a `pipe-pane` capture appends pane output to. Like the owner
+ * markers below it lives in a private per-user directory
+ * (`~/.samaritan/pipes`, mode 0700), never the shared temp dir: `cat >>`
+ * creates it with the default umask (usually world-readable), and the pane
+ * output can hold secrets; a predictable name there also invites a planted
+ * symlink that would redirect the append. `name` must already be sanitized.
+ */
+export function capturePipeFile(name: string): string {
+  const dir = join(homedir(), '.samaritan', 'pipes');
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  return join(dir, `samaritan-${name}.pipe`);
+}
+
+/**
+ * Quote `path` for the `sh -c` command tmux runs for `pipe-pane`: single
+ * quotes, with any embedded `'` closed, escaped and reopened, so a home or
+ * temp dir containing spaces or quotes stays one word.
+ */
+function shellQuotePath(path: string): string {
+  return `'${path.replace(/'/g, `'\\''`)}'`;
 }
 
 /**
@@ -508,10 +683,14 @@ export class TmuxPaneCapture implements CaptureBackend {
   constructor(captureId: string, target: string) {
     this.target = target;
     this.captureId = captureId;
-    this.pipeFile = join(
-      tmpdir(),
-      `samaritan-${sanitizeSessionName(captureId)}-attached.pipe`,
+    this.pipeFile = capturePipeFile(
+      `${sanitizeSessionName(captureId)}-attached`,
     );
+  }
+
+  /** The file this capture's `pipe-pane` appends the pane output to. */
+  getPipeFilePath(): string {
+    return this.pipeFile;
   }
 
   /**
@@ -533,9 +712,8 @@ export class TmuxPaneCapture implements CaptureBackend {
     spawnSync('tmux', [
       'pipe-pane',
       '-t',
-      this.target,
-      // Quoted: tmpdir() may contain spaces (e.g. macOS /var/folders/...)
-      `cat >> '${this.pipeFile}'`,
+      this.pane(),
+      `cat >> ${shellQuotePath(this.pipeFile)}`,
     ]);
     if (key) {
       const owner: PaneOwner = {
@@ -561,7 +739,7 @@ export class TmuxPaneCapture implements CaptureBackend {
    * NOT in our pipe file. `unavailable` when tmux or the pane is gone.
    */
   ensureCapture(_sessionName: string): CaptureCheck {
-    const pipe = paneFormat(this.target, '#{pane_pipe}');
+    const pipe = paneFormat(this.pane(), '#{pane_pipe}');
     if (pipe === undefined) return { status: 'unavailable' };
     const key = this.ownerKey();
     const owner = key ? readPaneOwner(key) : undefined;
@@ -584,9 +762,19 @@ export class TmuxPaneCapture implements CaptureBackend {
     return this.paneId;
   }
 
+  /**
+   * What every tmux call addresses: the pane id once resolved. The
+   * positional target only names the pane at construction time — after an
+   * earlier pane in the window closes, `work:0.1` is a DIFFERENT pane (it was
+   * samaritan's own in a real-tmux repro, so [p] pasted into samaritan).
+   */
+  private pane(): string {
+    return this.resolvePaneId() ?? this.target;
+  }
+
   /** The owner-marker key for this pane (`paneKeyOf`), resolved once. */
   private ownerKey(): string | undefined {
-    this.paneKey ??= paneKeyOf(this.target);
+    this.paneKey ??= paneKeyOf(this.pane());
     return this.paneKey;
   }
 
@@ -620,28 +808,47 @@ export class TmuxPaneCapture implements CaptureBackend {
     }
   }
 
+  /** The pane's live name (`paneNameOf`), so it stays right after renumbering. */
   describeTarget(_sessionName: string): string {
-    return `tmux pane ${this.target}`;
+    return `tmux pane ${paneNameOf(this.pane()) ?? this.target}`;
   }
 
   /** Paste a command into the attached pane without executing it (no Enter). */
   pasteCommand(_sessionName: string, command: string): void {
-    pasteBufferTo(this.target, command);
+    pasteBufferTo(this.pane(), command);
   }
 
   /** Capture the attached pane's rendered screen as clean text. */
   captureScreen(_sessionName: string): string | undefined {
-    return capturePaneScreen(this.target);
+    return capturePaneScreen(this.pane());
   }
 
   /** The attached pane's cursor line (the prompt once a command finished). */
   promptLine(_sessionName: string): string | undefined {
-    return capturePaneCursorLine(this.target);
+    return capturePaneCursorLine(this.pane());
   }
 
-  /** Scrollback + screen of the attached pane as clean text (no escapes). */
-  captureHistory(_sessionName: string): string | undefined {
-    return capturePaneScreen(this.target, PANE_HISTORY_LINES);
+  /** Pane state for the `[y]` Enter guard. */
+  paneState(_sessionName: string): PaneState | undefined {
+    return readPaneState(this.pane());
+  }
+
+  /** Press Enter in the given pane id (the guard has already checked it). */
+  sendEnter(_sessionName: string, paneId: string): boolean {
+    return sendEnterTo(paneId);
+  }
+
+  /** Scrollback + screen of the attached pane, plus its first row's absolute line. */
+  captureHistory(_sessionName: string): CaptureHistory | undefined {
+    const text = capturePaneScreen(this.pane(), PANE_HISTORY_LINES);
+    if (text === undefined) return undefined;
+    let baseLine = 0;
+    const size = paneFormat(this.pane(), '#{history_size}');
+    if (size !== undefined) {
+      const hs = Number.parseInt(size, 10);
+      if (Number.isInteger(hs)) baseLine = Math.max(0, hs - PANE_HISTORY_LINES);
+    }
+    return { text, baseLine };
   }
 
   /**
@@ -653,7 +860,7 @@ export class TmuxPaneCapture implements CaptureBackend {
     if (this.ownsPane()) {
       // Close the pipe by running pipe-pane without a command argument
       try {
-        spawnSync('tmux', ['pipe-pane', '-t', this.target]);
+        spawnSync('tmux', ['pipe-pane', '-t', this.pane()]);
       } catch {
         // best effort
       }
@@ -681,13 +888,28 @@ export function sanitizeSessionName(name: string): string {
 }
 
 /**
+ * What a freshly opened pane ends with once its shell (or the ssh login) is
+ * ready: `$`, `#` (root), `%` (zsh), `>` or `❯`. Only for the bootstrap wait,
+ * where the pane holds nothing but a banner and a prompt; `$` alone made every
+ * other shell wait out the full timeout, per session.
+ */
+export const BOOTSTRAP_PROMPT_PATTERN = '[$#%>❯]\\s*$';
+
+/** Create a tmux object detached and return the id of its first pane (`%3`). */
+function createPane(args: string[]): string | undefined {
+  const r = spawnSync('tmux', [...args, '-P', '-F', '#{pane_id}']);
+  const id = r.status === 0 ? r.stdout?.toString('utf-8').trim() : '';
+  return id?.startsWith('%') ? id : undefined;
+}
+
+/**
  * Default tmux session name: unique per run so concurrent runs never collide.
  */
 const DEFAULT_TMUX_SESSION_TEMPLATE = 'samaritan-${SESSION_ID}';
 
 export interface TmuxSessionNameContext {
   sessionId: string;
-  /** Target environment name, e.g. `sbx` — exposed as `${ENV}`. */
+  /** Target environment name, e.g. `staging` — exposed as `${ENV}`. */
   env: string;
   operationId: string;
 }
@@ -777,10 +999,10 @@ function tmuxSessionOwner(tmuxName: string): string {
 export function parseWindowPanes(stdout: string): Map<string, string> {
   const windows = new Map<string, string>();
   for (const line of stdout.split('\n')) {
-    const at = line.lastIndexOf(TMUX_FIELD_SEP);
+    const at = line.lastIndexOf(PANE_FIELD_SEP);
     if (at <= 0) continue;
     const name = line.slice(0, at);
-    const pane = line.slice(at + TMUX_FIELD_SEP.length).trim();
+    const pane = line.slice(at + PANE_FIELD_SEP.length).trim();
     if (pane && !windows.has(name)) windows.set(name, pane);
   }
   return windows;
@@ -794,7 +1016,7 @@ function listWindowPanes(tmuxName: string): Map<string, string> {
       '-t',
       `=${tmuxName}`,
       '-F',
-      `#{window_name}${TMUX_FIELD_SEP}#{pane_id}`,
+      `#{window_name}${PANE_FIELD_SEP}#{pane_id}`,
     ],
     { stdio: 'pipe' },
   );
@@ -833,12 +1055,30 @@ export interface BootstrapResult {
  *   abort) → REUSE it: a window already named after a key is adopted as-is
  *   (samaritan never types into it — no `ssh`, it's already connected); a
  *   missing one is added. Teardown kills it only when this run created it.
+ *
+ * Each window is NAMED after its entry and every pane is addressed by the id
+ * tmux returns for it, never by position (`<name>:0.0` is not there under a
+ * `base-index 1` tmux.conf). Panes are registered under the name as written
+ * in the YAML, which is what a step's `session:` holds.
  */
 export async function bootstrapSessions(
   sessionId: string,
   sessions: Record<string, SessionConfig>,
-  tmuxName: string,
+  {
+    tmuxName = `samaritan-${sessionId}`,
+    promptPattern,
+  }: { tmuxName?: string; promptPattern?: string } = {},
 ): Promise<BootstrapResult> {
+  // A bad `env` name fails before any pane is opened.
+  for (const [name, config] of Object.entries(sessions)) {
+    for (const key of Object.keys(config?.env ?? {})) {
+      if (!SHELL_VAR_NAME.test(key)) {
+        throw new Error(
+          `env name "${key}" in session "${name}" is not a shell variable name`,
+        );
+      }
+    }
+  }
   const reused = tmuxHasSession(tmuxName);
   const owned = !reused || tmuxSessionOwner(tmuxName) === sessionId;
   const tmuxSession = new TmuxSession(sessionId, tmuxName, owned);
@@ -846,18 +1086,21 @@ export async function bootstrapSessions(
   const adopted: string[] = [];
   const created: string[] = [];
 
-  for (const [key, config] of Object.entries(sessions)) {
-    const name = sanitizeSessionName(key);
-    let paneTarget = existing.get(name);
-    if (paneTarget === undefined) {
+  for (const [name, config] of Object.entries(sessions)) {
+    const windowName = sanitizeSessionName(name);
+    let paneId = existing.get(windowName);
+    const isNew = paneId === undefined;
+    if (isNew) {
       const first = !reused && created.length === 0;
-      // -P -F prints the new pane's id (%N): stable however windows move.
-      paneTarget = tmuxOrThrow([
-        ...(first
-          ? ['new-session', '-d', '-s', tmuxName]
-          : ['new-window', '-d', '-t', `=${tmuxName}:`]),
-        ...['-n', name, '-P', '-F', '#{pane_id}'],
-      ]);
+      paneId = createPane(
+        first
+          ? ['new-session', '-d', '-s', tmuxName, '-n', windowName]
+          : ['new-window', '-d', '-t', `=${tmuxName}:`, '-n', windowName],
+      );
+      if (!paneId) {
+        tmuxSession.teardown();
+        throw new Error(`tmux could not open a pane for session "${name}"`);
+      }
       if (first) {
         spawnSync('tmux', [
           'set-option',
@@ -868,39 +1111,101 @@ export async function bootstrapSessions(
         ]);
       }
       created.push(name);
-      // SSH connect if host defined. Adopted windows are the operator's —
-      // already connected — so samaritan never types into them.
-      if (config.host) {
-        const userAtHost = config.user
-          ? `${config.user}@${config.host}`
-          : config.host;
-        spawnSync('tmux', [
-          'send-keys',
-          '-t',
-          paneTarget,
-          `ssh ${userAtHost}`,
-          'Enter',
-        ]);
-      }
     } else {
       adopted.push(name);
     }
+    const pane = paneId as string;
 
-    // Start pipe-pane capture; pipeFile uses sanitized name so no shell
-    // injection. No `-o`: replace any stale pipe (e.g. left by an aborted run)
-    // so capture deterministically lands in THIS run's file.
+    // Start pipe-pane capture; the pipe file name is sanitized, so no shell
+    // injection. No `-o`: replace any stale pipe (left by an aborted run in a
+    // reused session) so capture lands in THIS run's file.
     const pipeFile = tmuxSession.getPipeFilePath(name);
-    spawnSync('tmux', ['pipe-pane', '-t', paneTarget, `cat >> '${pipeFile}'`]);
-    tmuxSession.registerPane(name, paneTarget);
+    spawnSync('tmux', [
+      'pipe-pane',
+      '-t',
+      pane,
+      `cat >> ${shellQuotePath(pipeFile)}`,
+    ]);
+    tmuxSession.registerPane(name, pane);
+
+    // An adopted window is the operator's, already connected and set up:
+    // samaritan never types into it (no `ssh`, no `env`).
+    if (!isNew) continue;
+
+    // SSH connect if host defined
+    if (config.host) {
+      const userAtHost = config.user
+        ? `${config.user}@${config.host}`
+        : config.host;
+      spawnSync('tmux', [
+        'send-keys',
+        '-t',
+        pane,
+        `ssh ${userAtHost}`,
+        'Enter',
+      ]);
+    }
+
+    // Wait for prompt after connecting
+    await tmuxSession.waitForPrompt(
+      name,
+      10_000,
+      promptPattern ?? BOOTSTRAP_PROMPT_PATTERN,
+    );
+
+    // The session's `env`, set in the pane's shell (after `ssh`, so on the
+    // host the steps run on).
+    const env = Object.entries(config.env ?? {});
+    if (env.length > 0) {
+      for (const [key, value] of env) {
+        spawnSync('tmux', [
+          'send-keys',
+          '-t',
+          pane,
+          '-l',
+          envExportLine(key, String(value)),
+        ]);
+        spawnSync('tmux', ['send-keys', '-t', pane, 'Enter']);
+      }
+      await tmuxSession.waitForPrompt(
+        name,
+        10_000,
+        promptPattern ?? BOOTSTRAP_PROMPT_PATTERN,
+      );
+    }
   }
 
-  // Wait for every NEW window's prompt at once: startup costs the slowest
-  // connect, not the sum of them.
-  await Promise.all(
-    created.map((name) => tmuxSession.waitForPrompt(name, 10_000, '\\$\\s*$')),
-  );
-
   return { tmux: tmuxSession, reused, adopted, created };
+}
+
+const SHELL_VAR_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
+
+/**
+ * ` export NAME='value'`: the value single-quoted, so it is set literally
+ * (no `$` expansion, no command substitution); a `'` inside is closed,
+ * escaped and reopened. The leading space keeps the line out of shell
+ * history where `HISTCONTROL` ignores space-prefixed lines.
+ */
+export function envExportLine(name: string, value: string): string {
+  return ` export ${name}='${value.replace(/'/g, `'\\''`)}'`;
+}
+
+/**
+ * How to look at the panes of a spawned session. `tmux attach` refuses to run
+ * inside tmux ("sessions should be nested with care"), which is where a
+ * sidecar operator usually is: there the working commands are
+ * `switch-client` (this client moves to the session) and a nested attach in a
+ * split, which keeps samaritan visible beside it.
+ */
+export function attachHintLines(
+  tmuxName: string,
+  insideTmux: boolean,
+): string[] {
+  if (!insideTmux) return [`Attach with: tmux attach -t ${tmuxName}`];
+  return [
+    `Beside this pane: tmux split-window -h "TMUX= tmux attach -t ${tmuxName}"`,
+    `Or switch to it:  tmux switch-client -t ${tmuxName}   (prefix + L comes back)`,
+  ];
 }
 
 function sleep(ms: number): Promise<void> {

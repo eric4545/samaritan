@@ -157,7 +157,85 @@ steps:
       writeOp('common_variables:\n  USER: deployer'),
     ]);
     assert.strictEqual(result.status, 0, result.stderr);
-    assert.doesNotMatch(result.stdout, /expect-lint:/);
+    // (The self-match lint still fires: `$USER` is in `echo $USER` too.)
+    assert.doesNotMatch(result.stdout, /is compared literally/);
+  });
+});
+
+describe('validate expect-lint (self-match, bare number)', () => {
+  function writeOp(steps: string): string {
+    const dir = mkdtempSync(join(tmpdir(), 'samaritan-expect-match-'));
+    const file = join(dir, 'op.yaml');
+    writeFileSync(
+      file,
+      `name: Expect Match Test
+version: 1.0.0
+environments:
+  - name: default
+steps:
+${steps}`,
+    );
+    return file;
+  }
+
+  it('warns when expect.contains also appears in the command', () => {
+    const result = runCli([
+      'validate',
+      writeOp(`  - name: Build
+    type: manual
+    command: npm run build && ls -la dist/main.js
+    expect:
+      contains: dist/main.js
+`),
+    ]);
+    assert.strictEqual(result.status, 0, result.stderr);
+    assert.match(
+      result.stdout,
+      /expect-lint: step "Build" \(expect\.contains\): "dist\/main\.js" also appears in the step's command/,
+    );
+  });
+
+  it('warns on a bare number in contains', () => {
+    const result = runCli([
+      'validate',
+      writeOp(`  - name: Count
+    type: manual
+    command: kubectl get deploy web -o jsonpath='{.status.readyReplicas}'
+    expect:
+      contains: '2'
+`),
+    ]);
+    assert.strictEqual(result.status, 0, result.stderr);
+    assert.match(
+      result.stdout,
+      /expect-lint: step "Count" \(expect\.contains\): 2 is a substring check/,
+    );
+  });
+});
+
+describe('validate --strict evidence recommendation', () => {
+  it('counts evidence.required on sub-steps', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'samaritan-strict-evidence-'));
+    const file = join(dir, 'op.yaml');
+    writeFileSync(
+      file,
+      `name: Strict Evidence
+version: 1.0.0
+environments:
+  - name: default
+steps:
+  - name: Deploy group
+    type: manual
+    sub_steps:
+      - name: Deploy app
+        type: manual
+        command: ./deploy.sh
+        evidence:
+          required: true
+`,
+    );
+    const result = runCli(['validate', file, '--strict']);
+    assert.doesNotMatch(result.stdout, /No steps require evidence collection/);
   });
 });
 
@@ -209,6 +287,87 @@ steps:
       'built-in use must not trigger an undefined-variable warning',
     );
   });
+
+  it('does not warn "not defined" for a name a step captures', () => {
+    const file = writeOp(`name: Capture Use
+version: 1.0.0
+environments:
+  - name: staging
+    description: Staging
+    variables: {}
+steps:
+  - name: Read replicas
+    type: manual
+    command: kubectl get deployment web-server -o jsonpath='{.spec.replicas}'
+    capture:
+      OLD_REPLICAS:
+        line: last
+  - name: Restore replicas
+    type: manual
+    command: kubectl scale deployment web-server --replicas=\${OLD_REPLICAS}
+  - name: Nested
+    type: manual
+    sub_steps:
+      - name: Read image
+        type: manual
+        command: kubectl get deployment web-server -o name
+        capture:
+          OLD_IMAGE:
+            line: last
+  - name: Use image
+    type: manual
+    command: echo \${OLD_IMAGE}
+`);
+    const result = runCli(['validate', file]);
+    assert.strictEqual(result.status, 0, result.stderr);
+    assert.doesNotMatch(result.stdout, /OLD_REPLICAS.*not defined/);
+    assert.doesNotMatch(result.stdout, /OLD_IMAGE.*not defined/);
+  });
+
+  it('still warns for a name nothing defines or captures', () => {
+    const file = writeOp(`name: Missing Use
+version: 1.0.0
+environments:
+  - name: staging
+    description: Staging
+    variables: {}
+steps:
+  - name: Use it
+    type: manual
+    command: echo \${NOT_CAPTURED}
+    capture:
+      OTHER:
+        line: last
+`);
+    const result = runCli(['validate', file]);
+    assert.match(
+      result.stdout,
+      /Variable 'NOT_CAPTURED' used in steps but not defined in environment 'staging'/,
+    );
+  });
+});
+
+describe('validate step ID uniqueness', () => {
+  it('errors once per repeated ID, naming every step that carries it', () => {
+    const result = runCli([
+      'validate',
+      'tests/fixtures/operations/invalid/duplicate-step-id.yaml',
+    ]);
+    assert.strictEqual(result.status, 1);
+    const lines = result.stdout
+      .split('\n')
+      .filter((l) => l.includes('Duplicate step ID'));
+    assert.deepStrictEqual(
+      lines.map((l) => l.trim()),
+      ['Duplicate step ID: deploy (steps 1, 3)'],
+    );
+  });
+
+  it('does not flag unique IDs', () => {
+    const result = runCli(['validate', 'examples/deployment-with-needs.yaml']);
+    assert.strictEqual(result.status, 0, result.stdout);
+    assert.ok(!result.stdout.includes('Duplicate step ID'));
+  });
 });
 
 describe('validate step dependencies (needs)', () => {
@@ -230,7 +389,7 @@ describe('validate step dependencies (needs)', () => {
     assert.match(result.stdout, /depends on a later step/);
   });
 
-  it('warns (but passes) on an unknown dependency by default', () => {
+  it('fails on an unknown dependency (it can never be met)', () => {
     const dir = mkdtempSync(join(tmpdir(), 'samaritan-needs-'));
     const file = join(dir, 'op.yaml');
     writeFileSync(
@@ -248,7 +407,7 @@ steps:
 `,
     );
     const result = runCli(['validate', file]);
-    assert.strictEqual(result.status, 0, result.stderr);
+    assert.strictEqual(result.status, 1, result.stderr);
     assert.match(result.stdout, /dependency 'ghost' not found/);
   });
 
@@ -272,6 +431,46 @@ steps:
     const result = runCli(['validate', file, '--strict']);
     assert.strictEqual(result.status, 1);
     assert.match(result.stdout, /dependency 'ghost' not found/);
+  });
+
+  it('fails on a dependency `when:` leaves out, per env, and on a rollback entry needing a forward step', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'samaritan-needs-scope-'));
+    const file = join(dir, 'op.yaml');
+    writeFileSync(
+      file,
+      `name: Needs Scope
+version: 1.0.0
+environments:
+  - name: staging
+    description: Staging
+  - name: production
+    description: Production
+steps:
+  - name: prod-only-derive
+    type: manual
+    when: [production]
+    command: echo derive
+  - name: uses-it
+    type: manual
+    needs: [prod-only-derive]
+    command: echo use
+    rollback:
+      - name: undo
+        needs: [prod-only-derive]
+        command: echo undo
+`,
+    );
+    const result = runCli(['validate', file]);
+    assert.strictEqual(result.status, 1);
+    assert.match(
+      result.stdout,
+      /\[staging\] Step 2 \(uses-it\): needs 'prod-only-derive', which does not run in staging \(when: \[production\]\)/,
+    );
+    assert.ok(!result.stdout.includes('[production] Step 2'), result.stdout);
+    assert.match(
+      result.stdout,
+      /Step 2 \(uses-it\) rollback, entry 1 \(undo\): needs 'prod-only-derive', a step of the forward flow/,
+    );
   });
 
   it('accepts a valid backward chain including a foreach dependency', () => {

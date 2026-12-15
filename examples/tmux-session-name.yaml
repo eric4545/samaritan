@@ -2,8 +2,8 @@
 #
 # By default samaritan spawns a throwaway tmux session `samaritan-<run id>`.
 # `run.tmux_session` names it instead — here `${TICKET}-${ENV}`, so a run of
-# this operation against `sbx` uses the tmux session `GCSGPSOPS-17034-sbx`.
-# Putting the environment in the name keeps an SBX command from ever being
+# this operation against `staging` uses the tmux session `OPS-0000-staging`.
+# Putting the environment in the name keeps an staging command from ever being
 # pasted into a DEV pane when both are open.
 #
 # Built-ins available in the name (your own variables of the same name win):
@@ -18,16 +18,16 @@
 #   - and the session is never killed when the run ends.
 # So you can prepare the panes yourself first:
 #
-#   tmux new-session -d -s GCSGPSOPS-17034-sbx -n remote   # ssh in yourself
-#   tmux new-window  -t GCSGPSOPS-17034-sbx: -n local
+#   tmux new-session -d -s OPS-0000-staging -n remote   # ssh in yourself
+#   tmux new-window  -t OPS-0000-staging: -n local
 #
 # `run.default_session` routes every step (and rollback step) that has no
 # `session:` of its own to that pane, so [p] send-to-pane and [v] verify work
 # for it too. It is applied at run time only — manuals are unchanged.
 #
 # Usage:
-#   samaritan run examples/tmux-session-name.yaml -e sbx
-#   samaritan run examples/tmux-session-name.yaml -e sbx --var TICKET=OPS-1
+#   samaritan run examples/tmux-session-name.yaml -e staging
+#   samaritan run examples/tmux-session-name.yaml -e staging --var TICKET=OPS-1
 #   samaritan resume <session-id>                       # re-adopts the session
 #   samaritan resume <session-id> --attach my-pane:0.0  # or use one pane
 
@@ -39,7 +39,7 @@ description: |
   without a session: to a default pane.
 
 common_variables:
-  TICKET: GCSGPSOPS-17034
+  TICKET: OPS-0000
 
 sessions:
   remote: {} # the operator SSHes into this pane themselves
@@ -50,10 +50,10 @@ run:
   default_session: remote
 
 environments:
-  - name: sbx
+  - name: staging
     description: Sandbox
     variables:
-      NAMESPACE: sbx
+      NAMESPACE: staging
   - name: dev
     description: Development
     variables:

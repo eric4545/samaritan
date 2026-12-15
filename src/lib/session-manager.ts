@@ -35,12 +35,14 @@ export class SessionManager {
     mode: ExecutionMode = 'automatic',
     variables?: Record<string, any>,
     operationFile?: string,
+    group?: string,
   ): OperationSession {
     const session: OperationSession = {
       id: randomUUID(),
       operation_id: operationId,
       operation_file: operationFile,
       environment,
+      group,
       status: 'running',
       current_step_index: 0,
       started_at: new Date(),
@@ -293,6 +295,14 @@ export class SessionManager {
       session.updated_at = new Date();
       this.sessions.set(sessionId, session);
     }
+  }
+
+  /** Record the manual's number of the current step, shown by `sessions`. */
+  setCurrentStepLabel(sessionId: string, label: string | undefined): void {
+    const session = this.sessions.get(sessionId);
+    if (!session || session.current_step_label === label) return;
+    session.current_step_label = label;
+    saveSession(session);
   }
 
   /**

@@ -1,0 +1,33 @@
+# style/terminology (samaritan lint) with `lint.glossary: { revert: rollback }`.
+# Step 1 has one finding each in its name, instruction (line 2) and
+# description. Every other step must stay silent: the agreed term, inline
+# code, a fenced paste block, an inflection, the command and expect, and a
+# suppressed field.
+name: lint-terminology
+version: 1.0.0
+description: Team terminology in step prose, and where it is ignored
+environments:
+  - name: staging
+    description: Staging
+steps:
+  - name: Revert traffic to the old pool
+    type: manual
+    description: Switch the load balancer back if the canary fails; revert takes one minute.
+    instruction: |
+      Watch the error rate on the dashboard.
+      If 5xx exceeds 1%, revert the web-server change.
+  - name: Run the rollback
+    type: manual
+    instruction: |
+      Run `revert.sh` as written:
+      ```
+      git revert HEAD
+      ```
+      The change was reverted last time without trouble.
+    command: git revert --no-edit HEAD
+    expect:
+      contains: revert
+  - name: Suppressed by a comment above the instruction
+    type: manual
+    # samaritan-lint-disable-next-line style/terminology -- quoting the vendor UI
+    instruction: Press the Revert button.

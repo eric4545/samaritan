@@ -63,6 +63,8 @@ export interface RunConfig {
   tmux_session?: string;
   /** `sessions:` key used by steps (and rollback steps) with no `session:`. */
   default_session?: string;
+  /** Sidecar: a verify PASS completes the step (other gates still ask). */
+  advance_on_pass?: boolean;
 }
 
 // ─── Supporting Types and Enums ───────────────────────────────────────────────
@@ -73,7 +75,9 @@ export type EvidenceType =
   | 'photo'
   | 'video'
   | 'log'
-  | 'command_output';
+  | 'command_output'
+  | 'link'
+  | 'text';
 export type SessionStatus =
   | 'running'
   | 'paused'
@@ -95,7 +99,12 @@ export interface RetryConfig {
 }
 
 export interface ApprovalConfig {
-  required: boolean;
+  required?: boolean;
+  /**
+   * `type: approval` only: `s` may skip the approval. Default false — an
+   * approval is approved or rejected (reject stops the run).
+   */
+  allow_skip?: boolean;
   approvers?: string[];
   jira?: {
     project: string;
@@ -166,7 +175,28 @@ export interface StepContent {
   pic?: string;
   reviewer?: string;
   expect?: ExpectConfig | ExpectConfig[] | string;
+  /**
+   * A gate satisfied outside the attached pane (dashboard, browser, another
+   * operator). The run asks it before the step can be marked done and records
+   * who confirmed, when, and the result they typed. See src/lib/confirm.ts.
+   */
+  confirm?: ConfirmSpec;
+  /**
+   * A condition only a person can check (a dashboard, another team). The run
+   * asks it BEFORE the step's command is shown: `y` runs the step, `n` or
+   * Enter skips it, and the answer is recorded (`condition_answered`). The
+   * machine counterpart is `if:` (src/lib/condition.ts).
+   */
+  ask_if?: string;
 }
+
+export interface ConfirmConfig {
+  prompt: string;
+  /** `required`: a typed/pasted result is needed to confirm. Default optional. */
+  result?: 'optional' | 'required';
+}
+
+export type ConfirmSpec = string | ConfirmConfig;
 
 // A rollback step IS a step — it reuses Step's field definitions instead of
 // re-declaring them. Every inherited field is optional (rollback steps don't
@@ -245,16 +275,33 @@ export interface Step extends StepContent {
   section_heading?: boolean; // If true, render as a new markdown heading instead of table row
   timeline?: string | TimelineConfig; // Expected date/time or duration for this step
   when?: string[]; // Conditional rendering: only show for these environments
+  groups?: string[]; // Only part of these operation groups (omit = every group)
   variants?: Record<string, Partial<Omit<Step, 'variants' | 'when'>>>; // Environment-specific overrides
   // Internal: set by the parser when this step was expanded from a `uses:` block.
   // All steps from the same outermost `uses:` share one id, keeping the block
   // contiguous during phase grouping. Not authored in YAML.
   usesGroup?: { id: string; name?: string };
+  // Internal: set by the parser on every step (or rollback entry) expanded
+  // from a `uses:` block: one id per enclosing `uses:` expansion, outermost
+  // first. A `needs` on such a step resolves inside its own expansion first,
+  // so one fragment used twice keeps its own prerequisite each time. Not
+  // authored in YAML.
+  usesScope?: string[];
   // Internal: set by the parser on each step expanded from a `foreach`/`matrix`,
   // recording the ORIGINAL (pre-suffix) authored name/id. A `needs` reference to
   // that authored name/id therefore matches ALL expanded instances. Not authored
   // in YAML.
   foreachSource?: { name?: string; id?: string };
+}
+
+/**
+ * A named flavour of one operation (a second axis next to environments): its
+ * own variables, plus the steps that list it in `groups:`.
+ */
+export interface OperationGroup {
+  name: string;
+  description?: string;
+  variables?: Record<string, any>;
 }
 
 export interface Environment {
@@ -294,6 +341,8 @@ export interface Operation {
   sessions?: Record<string, SessionConfig>;
   run?: RunConfig; // Flexible overview/metadata section with custom fields
   environments: Environment[];
+  groups?: OperationGroup[]; // Declared groups (see OperationGroup)
+  group?: string; // The group this parse was projected onto (`--group`)
   variables: VariableMatrix;
   common_variables?: Record<string, any>; // Common variables shared across all environments
   env_file?: string; // Path to .env file for loading variables

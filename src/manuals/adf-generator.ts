@@ -20,8 +20,16 @@ import {
   tableRow,
   text,
 } from '@atlaskit/adf-utils/builders';
-import { stepRollbackAnchor, stepRollbackHeadingText } from '../lib/anchor';
+import {
+  type RollbackAnchors,
+  type RollbackLink,
+  rollbackAnchors,
+  rollbackLinkFor,
+} from '../lib/anchor';
 import { renderExpectParts } from '../lib/assertions';
+import { conditionManualTexts } from '../lib/condition';
+import { confirmLine } from '../lib/confirm';
+import { evidenceLinkUrl } from '../lib/evidence-input';
 import type { GenerationMetadata } from '../lib/git-metadata';
 import {
   buildEffectiveRollback,
@@ -29,7 +37,8 @@ import {
 } from '../lib/global-rollback';
 import { indexToLetters } from '../lib/letter-sequence';
 import { groupByPhase } from '../lib/phase-grouping';
-import { hasRollbackContent } from '../lib/rollback';
+import { hasRollbackContent, rollbackAppliesToEnv } from '../lib/rollback';
+import { withInheritedSessions } from '../lib/session-inheritance';
 import {
   mergeStepVariant,
   resolveDisplayText,
@@ -85,11 +94,11 @@ function rollbackAnchorNode(name: string): any {
  * A one-cell jump-link paragraph replacing an inline rollback in aggregate mode:
  * points at the step's folded entry in the bottom Rollback Plan.
  */
-function rollbackJumpParagraph(anchorId: string, label: string): any {
+function rollbackJumpParagraph({ anchor, heading }: RollbackLink): any {
   return paragraph(
     text('↩ '),
     strong(text('Rollback: ')),
-    link({ href: `#${anchorId}` })(text(`${label} ↓`)),
+    link({ href: `#${anchor}` })(text(`${heading} ↓`)),
   );
 }
 
@@ -102,7 +111,7 @@ function rollbackJumpParagraph(anchorId: string, label: string): any {
  * skipped during recursion.
  */
 function buildRollbackCellNodes(
-  rb: RollbackStep,
+  authored: RollbackStep,
   env: Environment,
   resolveVariables: boolean | undefined,
   operationDir: string | undefined,
@@ -110,6 +119,12 @@ function buildRollbackCellNodes(
   includeSubsteps: boolean,
   bare = false,
 ): any[] {
+  // `when:` at every level: an entry for other environments has nothing in
+  // this environment's cell (a nested one is skipped by the recursion below,
+  // keeping its siblings' numbers).
+  const rb = authored;
+  if (!rollbackAppliesToEnv(rb, env.name))
+    return bare ? [] : [paragraph(text('-'))];
   const cellContent: any[] = [];
   const substituteVars = rb.options?.substitute_vars ?? true;
   const showCommandSeparately = rb.options?.show_command_separately ?? false;
@@ -170,6 +185,22 @@ function buildRollbackCellNodes(
       }
     }
   }
+
+  const rbConditions = conditionManualTexts(rb, (t) =>
+    resolveVariables && substituteVars
+      ? substituteVariables(t, env.variables || {}, stepVariables)
+      : t,
+  );
+  if (rbConditions.condition)
+    cellContent.push(paragraph(text(`🔀 ${rbConditions.condition}`)));
+  if (rbConditions.ask)
+    cellContent.push(paragraph(text(`❓ ${rbConditions.ask}`)));
+  const rbConfirm = confirmLine(rb.confirm, (t) =>
+    resolveVariables && substituteVars
+      ? substituteVariables(t, env.variables || {}, stepVariables)
+      : t,
+  );
+  if (rbConfirm) cellContent.push(paragraph(text(`- [ ] ☑️ ${rbConfirm}`)));
 
   if (rb.pic || rb.reviewer) {
     cellContent.push(paragraph(strong(text('Sign-off:'))));
@@ -235,12 +266,14 @@ function buildRollbackCellNodes(
  * Convert Operation to Atlassian Document Format (ADF)
  */
 export function generateADF(
-  operation: Operation,
+  authored: Operation,
   metadata?: GenerationMetadata,
   targetEnvironment?: string,
   resolveVariables?: boolean,
   operationDir?: string,
 ): object {
+  // A sub-step with no `session:` shows its nearest ancestor's.
+  const operation = withInheritedSessions(authored);
   // Filter environments if specified
   let environments = operation.environments;
   if (targetEnvironment) {
@@ -259,8 +292,12 @@ export function generateADF(
   // When aggregate_step_rollbacks is on, per-step rollbacks are centralized in
   // the Rollback Plan (jump-link targets); the duplicate Rollback Procedures
   // section is dropped and inline sub-step rollbacks collapse to jump-links.
+  // One anchor table for the inline links AND the Rollback Plan anchors.
+  const rollbackLinks = rollbackAnchors(operation.steps);
   const aggregateRollbacks =
-    operation.rollback?.aggregate_step_rollbacks === true;
+    operation.rollback?.aggregate_step_rollbacks === true
+      ? rollbackLinks
+      : undefined;
 
   // Build ADF content nodes
   const content = [];
@@ -410,7 +447,13 @@ export function generateADF(
       const rollbacks = (step.rollback ?? []).filter(hasRollbackContent);
       if (rollbacks.length === 0) return;
 
-      content.push(heading({ level: 3 })(text(`Rollback for: ${step.name}`)));
+      content.push(
+        heading({ level: 3 })(
+          text(
+            `Rollback for: ${resolveDisplayText(step.name, resolveVariables, operation.common_variables, step.variables)}`,
+          ),
+        ),
+      );
 
       rollbacks.forEach((rb, rbIndex) => {
         if (rollbacks.length > 1) {
@@ -463,6 +506,7 @@ export function generateADF(
   const globalRollbackSteps = buildEffectiveRollback(
     operation.rollback,
     operation.steps,
+    rollbackLinks,
   );
   if (operation.rollback && globalRollbackSteps.length > 0) {
     content.push(heading({ level: 2 })(text('🔄 Rollback Plan')));
@@ -499,7 +543,9 @@ export function generateADF(
       rb: EffectiveRollbackStep,
       label: string,
     ): void => {
-      const namedLabel = rb.name ? `${label}: ${rb.name}` : label;
+      const namedLabel = rb.name
+        ? `${label}: ${resolveDisplayText(rb.name, resolveVariables, operation.common_variables, rb.variables)}`
+        : label;
       // Prepend the Confluence anchor macro once per source step so the inline
       // jump-links resolve to this folded entry.
       const labelNodes: any[] = [paragraph(text(namedLabel))];
@@ -681,7 +727,7 @@ function createStepsTable(
   currentPhase?: string,
   operationDir?: string,
   commonVariables?: Record<string, any>,
-  linkRollbacks = false,
+  linkRollbacks?: RollbackAnchors,
 ): any {
   // Build header row
   const headerCells = [tableHeader()(paragraph(text('Step')))];
@@ -785,6 +831,12 @@ function createStepsTable(
       stepCellContent.push(paragraph(text(`👥 Reviewer: ${step.reviewer}`)));
     }
 
+    // Out-of-band gate the operator confirms (shared cell: common + step vars)
+    const confirmText = confirmLine(step.confirm, (t) =>
+      resolveDisplayText(t, resolveVariables, commonVariables, step.variables),
+    );
+    if (confirmText) stepCellContent.push(paragraph(text(`☑️ ${confirmText}`)));
+
     // Timeline
     if (step.timeline) {
       stepCellContent.push(
@@ -808,6 +860,8 @@ function createStepsTable(
     if (step.if) {
       stepCellContent.push(paragraph(text(`🔀 Condition: ${step.if}`)));
     }
+    const { ask: stepAsk } = conditionManualTexts(step);
+    if (stepAsk) stepCellContent.push(paragraph(text(`❓ ${stepAsk}`)));
 
     // Evidence requirements (metadata only, no env-specific results here)
     const evidenceInfo = formatEvidenceInfo(step.evidence);
@@ -996,7 +1050,7 @@ function addSubStepRows(
   dataRows: any[],
   operationDir?: string,
   commonVariables?: Record<string, any>,
-  linkRollbacks = false,
+  linkRollbacks?: RollbackAnchors,
 ): void {
   // First loop: render all sub-step rows
   subSteps.forEach((subStep, subIndex) => {
@@ -1084,6 +1138,18 @@ function addSubStepRows(
       );
     }
 
+    const subConfirmText = confirmLine(subStep.confirm, (t) =>
+      resolveDisplayText(
+        t,
+        resolveVariables,
+        commonVariables,
+        subStep.variables,
+      ),
+    );
+    if (subConfirmText) {
+      subStepCellContent.push(paragraph(text(`☑️ ${subConfirmText}`)));
+    }
+
     // Sign-off checkboxes
     if (subStep.pic || subStep.reviewer) {
       const signOffText = ['Sign-off:'];
@@ -1113,6 +1179,9 @@ function addSubStepRows(
     if (subStep.if) {
       subStepCellContent.push(paragraph(text(`🔀 Condition: ${subStep.if}`)));
     }
+    const { ask: subStepAsk } = conditionManualTexts(subStep);
+    if (subStepAsk)
+      subStepCellContent.push(paragraph(text(`❓ ${subStepAsk}`)));
 
     // Evidence requirements for sub-steps (metadata only)
     const subEvidenceInfo = formatEvidenceInfo(subStep.evidence);
@@ -1298,10 +1367,7 @@ function addSubStepRows(
       dataRows.push(
         tableRow([
           tableCell()(
-            rollbackJumpParagraph(
-              stepRollbackAnchor(subStep),
-              stepRollbackHeadingText(subStep),
-            ),
+            rollbackJumpParagraph(rollbackLinkFor(linkRollbacks, subStep)),
           ),
           ...environments.map(() => tableCell()(paragraph(text('—')))),
         ]),
@@ -1415,6 +1481,9 @@ function formatEvidenceInfo(
           } else {
             nodes.push(paragraph(text(`File: ${evidenceResult.file}`)));
           }
+        } else if (evidenceLinkUrl(evidenceResult)) {
+          const url = evidenceLinkUrl(evidenceResult) as string;
+          nodes.push(paragraph(link({ href: url })(text(url))));
         } else if (evidenceResult.content) {
           // Inline content - render in code block
           const language =

@@ -15,11 +15,14 @@ export type EventType =
   | 'user_input'
   | 'step_complete'
   | 'step_skip'
+  | 'condition_answered'
   | 'step_failed'
   | 'step_timeout'
   | 'rollback_start'
   | 'rollback_step'
   | 'rollback_complete'
+  // The run stopped by a decision (an approval rejected), not by `q`.
+  | 'run_stopped'
   | 'session_end'
   | 'iterm2_pane_opened'
   | 'assert_result';

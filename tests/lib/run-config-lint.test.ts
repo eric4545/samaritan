@@ -4,7 +4,7 @@ import { lintRunConfig } from '../../src/lib/run-config-lint';
 import type { Operation } from '../../src/models/operation';
 import { validateOperationSchema } from '../../src/validation/schema-validator';
 
-/** Minimal operation: two envs, only `sbx` defines TICKET. */
+/** Minimal operation: two envs, only `staging` defines TICKET. */
 function op(over: Partial<Operation> = {}): Operation {
   return {
     id: 'op',
@@ -12,10 +12,10 @@ function op(over: Partial<Operation> = {}): Operation {
     version: '1.0.0',
     description: 'd',
     environments: [
-      { name: 'sbx', description: 's' },
+      { name: 'staging', description: 's' },
       { name: 'dev', description: 'd' },
     ],
-    variables: { sbx: { TICKET: 'T-1' }, dev: {} },
+    variables: { staging: { TICKET: 'T-1' }, dev: {} },
     sessions: { work: {}, aux: {} },
     steps: [],
     metadata: { created_at: new Date(), updated_at: new Date() },
@@ -96,7 +96,7 @@ describe('schema: run.tmux_session / run.default_session', () => {
   const doc = (run: Record<string, unknown>) => ({
     name: 'n',
     version: '1.0.0',
-    environments: [{ name: 'sbx' }],
+    environments: [{ name: 'staging' }],
     steps: [{ name: 's', type: 'manual', instruction: 'i' }],
     run,
   });

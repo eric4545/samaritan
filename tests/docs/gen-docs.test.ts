@@ -122,7 +122,26 @@ describe('operation YAML reference generator', () => {
       output.split('\n').find((line) => line.startsWith(`| \`${field}\``)) ??
       '';
     assert.match(row('environments'), /object\[\]/);
-    assert.match(row('steps'), /object\[\]/);
+    assert.match(row('steps'), /\(object &#124; string\)\[\]/);
+    // `type` is optional since the short forms: the reference says so.
+    const stepType = output
+      .split('## Step\n')[1]
+      ?.split('\n')
+      .find((line) => line.startsWith('| `type`'));
+    assert.match(
+      stepType ?? '',
+      /\| no \| `"manual"` \| How the step is driven/,
+    );
+  });
+
+  it('describes every field (no empty Description cell)', () => {
+    // 40 rows had none: environment fields, every expect check, step `id`,
+    // `command`, `needs`… A new field must say what it does.
+    const empty = output
+      .split('\n')
+      .filter((line) => line.startsWith('| `'))
+      .filter((line) => line.split('|')[5]?.trim() === '');
+    assert.deepStrictEqual(empty, []);
   });
 
   it('encodes pipes without mangling backslashes', () => {
@@ -160,6 +179,22 @@ describe('operation YAML reference generator', () => {
     }
   });
 
+  it('never emits a Vue {{ }} interpolation', () => {
+    // VitePress compiles Markdown prose as a Vue template: `{{` outside a
+    // fenced block is evaluated, so `${{ }}` in a description rendered as a
+    // bare `$` (and `${{ … }}` failed the site build). Fenced blocks are
+    // left alone; prose must not contain it.
+    let fenced = false;
+    for (const line of output.split('\n')) {
+      if (line.trimStart().startsWith('```')) fenced = !fenced;
+      if (fenced) continue;
+      assert.ok(
+        !line.includes('{{'),
+        `Vue would evaluate this as an interpolation: ${line}`,
+      );
+    }
+  });
+
   it('never emits a pipe inside a code span', () => {
     // HTML entities are NOT decoded inside backticks, so an entity-encoded pipe
     // there would render as the literal text `&#124;`. Nothing does this today;
@@ -189,5 +224,45 @@ describe('operation YAML reference generator', () => {
         `verify row not marked deprecated: ${row}`,
       );
     }
+  });
+});
+
+describe('lint rules reference generator', () => {
+  it('escapes text VitePress would read as HTML, keeps code spans literal', async () => {
+    const { formatRuleList, tableCell } = await import(
+      '../../src/cli/commands/lint'
+    );
+    assert.strictEqual(
+      tableCell('runs in <env>; `exec <cmd>` and a|b', true),
+      'runs in &lt;env&gt;; `exec <cmd>` and a&#124;b',
+    );
+    // A | inside a code span cannot be written (an entity shows literally).
+    assert.throws(() => tableCell('`set -o errexit|nounset`'), /code span/);
+    // Terminal output (--list-rules) keeps < > as typed.
+    assert.strictEqual(tableCell('in <env>'), 'in <env>');
+    // No raw tag outside a code span anywhere on the generated page.
+    for (const line of formatRuleList(undefined, true).split('\n')) {
+      const outsideCode = line.replace(/`[^`]*`/g, '');
+      assert.ok(!/<[A-Za-z]/.test(outsideCode), `raw HTML in: ${line}`);
+    }
+  });
+});
+
+describe('generated pages build as VitePress (Vue) templates', () => {
+  // A raw `<word` outside a code span or fence is compiled as an HTML tag;
+  // `--max-warnings <n>`'s description once failed the docs build that way.
+  const rawTags = (markdown: string): string[] => {
+    let fenced = false;
+    return markdown.split('\n').filter((line) => {
+      if (line.startsWith('```')) fenced = !fenced;
+      if (fenced || line.startsWith('<!--')) return false;
+      return /<[A-Za-z]/.test(line.replace(/`[^`]*`/g, ''));
+    });
+  };
+  it('the CLI reference has no raw tag outside code', () => {
+    assert.deepStrictEqual(rawTags(renderCliReference(buildProgram())), []);
+  });
+  it('the YAML reference has no raw tag outside code', () => {
+    assert.deepStrictEqual(rawTags(renderSchemaReference()), []);
   });
 });

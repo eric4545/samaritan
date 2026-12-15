@@ -22,8 +22,8 @@
 - ✅ Comprehensive test suite (run `npm test` for the current count)
 
 ### Documentation
-- ✅ README.md with examples and workflows
-- ✅ USAGE.md for quick reference
+- ✅ Documentation site under `docs/` (VitePress), with a generated CLI and YAML reference
+- ✅ README.md landing page
 - ✅ CLI help system
 - ✅ Example operation files
 
@@ -48,7 +48,9 @@ in this roadmap:
 - ✅ Evidence report generation — the canonical `report.md` is always written
   beside the operation under `.samaritan-runs/<id>/`; `samaritan run --report
   <dir>` places an extra copy (`run` only, not `resume`) — Markdown
-  report embedding captured evidence (images, files, code blocks) per
+  (or, with `report --format html` / `run --report-format html`, one
+  self-contained HTML file with screenshots embedded; no PDF — print the
+  HTML) report embedding captured evidence (images, files, code blocks) per
   step, a per-step verification ledger, and an aggregated Approval Trail
 - ✅ `samaritan diff` command — compares how an operation's steps render
   across two environments (resolved commands, expects, etc.) and reports
@@ -67,6 +69,20 @@ in this roadmap:
   seeds a postmortem's timeline, participants, incident window, and
   operation/run back-references from a captured run record (`operation → run →
   postmortem`); `samaritan postmortem init` writes a blank template
+- ✅ Procedure lint (`samaritan lint`): named rules with a tier and a
+  severity over three families (the command itself, between steps, `expect`
+  vs the command) plus the existing validate checks under rule ids; team
+  config in the `lint:` section of `samaritan.config.yaml` (`extends` presets:
+  built-in `samaritan:recommended|strict|all` and local files, `rules`,
+  `banned`, `required`, …); `line:col` positions (also inside `uses:` files);
+  `# samaritan-lint-disable…` comments; exit codes 0/1/2, `--max-warnings`,
+  `--strict`, `--format json`. New rules show as warnings in `validate`.
+  `run --mock --fail-on-skipped` is the second CI gate. See `docs/linting.md`.
+  - ✅ Tool profiles: per-program knowledge as data (`src/lib/lint/tools/`),
+    extended by a team's `lint.tools`.
+  - 🚧 Next: remote presets (pinned refs, offline reproducibility),
+    `--fix` per rule. JavaScript rule plugins are deliberately not planned
+    (configs must not run code).
 
 ---
 
@@ -110,20 +126,34 @@ in this roadmap:
 ### 2.3 Interactive Execution Mode — ✅ IMPLEMENTED (v1.1)
 - [x] Step-by-step execution with user prompts
 - [x] Manual step instruction display
-- [x] Evidence upload interface (capture tmux output, attach file/screenshot/image, or paste text via `[e] evidence`)
+- [x] Evidence upload interface (`[e] evidence`: capture tmux output, attach a file/screenshot, record a URL as a link, or type/paste multi-line text; files are stored beside `report.md`)
 - [x] Step completion confirmation
 - [x] Pause/resume functionality
 - [x] Skip step capability
 - [x] Back/re-run navigation (`[b]` returns to an earlier step and re-runs from there)
 - [x] Sidecar send-to-pane (`[p]` pastes the command into the attached pane without executing)
+- [x] Sidecar `[y]` run-it: operator-triggered Enter for a `[p]` paste, guarded by a pane-state check (not non-interactive execution)
 - [x] Rollback on failure
 - [x] Progress tracking and display
+- [x] Failed verify `y=re-run` (sidecar): paste + guarded Enter + re-verify in one key
+- [x] Stray-`↵` guard: asks before completing a sidecar step with nothing pasted or run
+- [x] `[b]`/`[j]` pick a step by manual number (`2.7`) or name
+- [x] `[b]` re-run one earlier step and come back (later steps keep their status)
+- [x] Un-run `[p]` paste guard: the next `[p]` is refused and `↵` asks while a paste is still on the pane's input line
+- [x] `confirm:` gate: an out-of-band check the operator asserts (who, when, result), shown as CONFIRMED in `report.md`
+- [ ] Per-step pane target (`target:` or a window name) with `[p]` warn/refuse on mismatch with the attached pane
+- [ ] Audited "clear the pending input line" action (today a stale paste blocks `[p]` and must be cleared in the pane with Ctrl+U)
+- [x] Optional auto-advance on verify PASS (`run.advance_on_pass: true` in the operation; off by default)
+- [x] `[!]` paste + run in one key (same guarded Enter as `[p]` then `[y]`)
+- [ ] Artifact provenance checks (record an S3 ETag/sha at upload, assert it is unchanged before use, show both in `report`)
+- [ ] Sidecar `expect.retry` that re-runs the command between attempts (today `retry` re-captures; in sidecar the operator re-runs with `y`)
 
 `samaritan run` supports `sidecar` (default), `manual`, `automatic`, and `hybrid`
 modes. Sidecar mode displays each resolved command and verifies `step.expect`
 against captured tmux pane output without sending the command automatically — the
 operator can optionally `[p]` paste it into the attached pane (no Enter) and runs
-it themselves. See CLAUDE.md Gotcha #3 for full details on supported actions
+it themselves, or press `[y]` to have samaritan press Enter there (one guarded key
+per command — the pane must still hold the unrun paste). See `docs/running.md` for full details on supported actions
 (`[n]` note, `[e]` evidence, `[x]` remove evidence, `[v]` verify, `[t]` attach pane,
 `[p]` send to pane, `[b]` back to a previous step).
 
@@ -262,7 +292,7 @@ everything) with a `samaritan resume <id>` hint per resumable session.
 ## 🤝 Contributing
 
 Want to help build these features? Check out:
-- [CONTRIBUTING.md](CONTRIBUTING.md) - Contribution guidelines
+- [docs/contributing.md](docs/contributing.md) - Contribution guidelines
 - [CLAUDE.md](CLAUDE.md) - Development setup and code style
 - [GitHub Issues](https://github.com/eric4545/samaritan/issues) - Pick an issue
 

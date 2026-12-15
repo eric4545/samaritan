@@ -52,6 +52,8 @@ rather than being silently dropped. The ONLY excluded field is `rollback` itself
 Set `rollback.aggregate_step_rollbacks: true` to **group** every step's own
 `rollback` into the global plan: after the explicit `steps:`, each step's
 rollback is appended in **reverse step order**, labelled `↩ Rollback for "<step>"`.
+One step's own entries keep their **authored order** (restore, then verify) —
+only the steps are reversed.
 This drives both the rendered Rollback Plan ("see all rollbacks at once") and the
 interactive `[g]` global-rollback jump (which uses only **completed** steps).
 Opt-in (default false). Example: `examples/global-rollback-aggregated.yaml`.
@@ -63,6 +65,8 @@ Procedures** section is dropped — so the rollback content lives in one place a
 the step flow stays readable. In Markdown the target is a renderer-safe **heading
 slug** (`### Rollback for "<step>"`) so the link jumps in sanitized previews
 (GitHub); Confluence wiki uses a `{anchor}` macro and ADF an anchor-macro node.
+Each step gets its own target: when two names slug the same (`Deploy app` /
+`Deploy-App`), the later heading and link read `Rollback for "Deploy-App" (2)`.
 Applies to all formats. With the flag off, rendering is unchanged.
 
 ## Step content fields (shared by steps AND rollback steps — `StepContent`)
@@ -77,27 +81,123 @@ Applies to all formats. With the flag off, rendering is unchanged.
 manual formats — for steps, sub-steps, and rollback steps — as `⏱ Timeout: Ns`
 and `🖥 Session: <name>`.
 
+A sub-step without `session:` inherits the session of its nearest ancestor that
+sets one (its own `session:` wins) — in the run loop, every manual and lint
+(`src/lib/session-inheritance.ts`, lint `StepInfo.inheritedSession`). Declare
+it once on the parent. To send one sub-step elsewhere, give it a `session:`
+naming a declared entry (`local: {}`); `variants.<env>` cannot set `session`.
+A step's `rollback` entries (and `variants.<env>.rollback`) inherit the step's
+session, their sub-steps the rollback parent's; in the operation-level
+`rollback.steps` only sub-steps inherit. Opt-in lint
+`compat/inherited-session` lists every step this moves. Example:
+`examples/substep-sessions.yaml`.
+
 ## Step-only structural fields
 
 `name`, `type`, `id`, `phase` (`preflight`/`flight`/`postflight`), `if`,
-`foreach`, `sub_steps`, `when`, `variants`, `approval`, `needs`,
-`template`/`with`, `variables`, `capture`, `retry`, `rollback`,
+`foreach`, `sub_steps`, `when`, `groups`, `variants`, `approval`, `needs`,
+`template`/`with`, `variables`, `capture`, `retry` (deprecated: does
+nothing, use `expect.retry`), `rollback`,
 `section_heading`, `timeline`, `ticket`, `estimated_duration`, `env`.
+
+### Short forms (each parses to exactly its long form)
+
+- A step that is only a command: `- kubectl get pods -n web` = `{ name:
+  <command's first line>, type: manual, command: <command> }`. Also in
+  `sub_steps:` and in `uses:` files. Give it a `name:` once another step
+  `needs` it or the name should say why.
+- `type` may be left out: it defaults to `manual` (a `uses:` entry stays a
+  `uses:` entry; `uses` + `type` is still rejected).
+- `when: production` = `when: [production]` (steps and rollback steps).
+- A rollback entry that is only a command (`rollback: [kubectl rollout
+  undo …]`, `rollback.steps`, rollback `sub_steps`, or `rollback: <command>`)
+  = `{ command: <command> }`.
+
+Accepted but unused (lint `compat/unused-field`, schema `deprecated`):
+step `retry`, step `env` (never passed to the command; use `sessions.<name>.env`), `manual_override`, `manual_instructions`, every `approval` key
+but `required` and, on a `type: approval` step, `allow_skip` (use `reviewer:` for the approver).
+
+`type: approval` fails closed in a run: `approve` passes, `reject` stops the
+run (resumable: `resume` asks again), `s` skips only with
+`approval: { allow_skip: true }`, anything else asks again. A rollback entry
+with `type: approval` is the same gate. A rollback entry with no `type:` is
+`manual` (like a step's short form); rollback entries are walked by the same
+step loop as steps, so every field above behaves on them as on a step,
+`when:` on nested sub-steps included. Example: `examples/rollback-with-gates.yaml`. `common_variables:` is the
+older name of `variables:` (opt-in `compat/common-variables`).
+
+Expanded by `src/operations/shorthand.ts` before parsing, so manuals,
+validate, lint (`line:col` still points at the string), run and reports see
+the long form. Example: `examples/shorthand-steps.yaml`.
 
 > Rollback steps accept these too (full parity), except nested `rollback`
 > (use `sub_steps` for multi-part rollbacks). In particular `foreach`/`matrix`
 > AND `uses`/`with` file composition expand on rollback steps at parse time
 > just like normal steps.
 
+### `groups` — several near-identical runbooks in one file
+
+A second axis next to `environments`. Declare the groups at the top level and
+list on each step the groups it belongs to; a step without `groups:` is in
+every group.
+
+```yaml
+groups:
+  - name: web-server
+    variables: { APP: web-server }
+  - name: api-gateway
+    variables: { APP: api-gateway }
+steps:
+  - name: Deploy ${APP}            # every group
+    type: manual
+    command: kubectl apply -f ${APP}.yaml -n ${NAMESPACE}
+  - name: Purge the CDN
+    type: manual
+    groups: [web-server]           # this group only
+    command: curl -X POST https://cdn.example.com/purge/${APP}
+  - uses: ./common/cache-probe.yaml
+    groups: [api-gateway]          # file is only loaded for this group
+```
+
+- Selected with `--group <name>`; the parser then drops the other groups'
+  steps and adds the group's variables (parse-time projection, so every
+  manual format and the run loop see an ordinary operation).
+- Accepted on steps, sub-steps, `uses:` entries and rollback steps.
+- Variable precedence: `common_variables` < group `variables` < environment
+  `variables` < `step.variables`.
+- A value may reference another variable in ANY layer (common, group, env,
+  `step.variables`, `with:` incl. with → with, a reusable file's own
+  `common_variables`, `foreach` values), e.g.
+  `CACHE_HOST: cache.${NAMESPACE}.example.com`. Chains resolve fully,
+  independent of declaration order, identically in every manual format and
+  the run (`resolveVariableChains`); unknown names (`${HOME}`) and cycles stay
+  literal. `validate` warns `Variable 'X' references '${Y}', which is not
+  defined…` for a chain ending at an undefined name. Multi-env manuals keep
+  env-specific placeholders in the shared name cell (by design).
+- An undeclared name in a step's `groups:` is a parse error.
+- Not supported: per-group `variants`, per-group environment lists.
+- Example: `examples/deployment-with-groups.yaml`.
+
 ### `needs` — step dependencies (GitHub-Actions style)
 
 `needs: [<id-or-name>, …]` references earlier steps by `id` or `name` (a
 foreach step is matched by its original authored name → all expanded instances).
-Top-level steps only in v1 (sub-step `needs` is ignored with a warning).
-`validate`: unknown ref → warning (error under `--strict`); cycle / self-ref /
-forward-ref (needing a LATER step) → error. Drives run-loop forward-gating,
-dependents-aware `[r]` rollback, and reverse-topological global-rollback order.
-Example: `examples/deployment-with-needs.yaml`.
+Forward flow: top-level steps only (sub-step `needs` is ignored with a warning).
+A step from a `uses:` file resolves inside its own copy of the file first, then
+in the importing operation. Rollback entries `needs` entries of the SAME list
+(a step's `rollback:`, `rollback.steps:`, an entry's `sub_steps:`), never a
+forward step: import a shared derivation into the rollback with `uses:`.
+`validate` errors: unknown ref, self-ref, forward-ref (a LATER step), cycle,
+a dependency `when:` leaves out of an env the dependent runs in
+(`[staging] Step 2 …`), a rollback entry needing a forward step; ambiguous ref
+→ warning (lint: `deps/*`). Run: an unmet need is walked first (asked once:
+`Enter=run … first, then come back`, `y` starts without it), then the run comes
+back; a completed need is never re-run (run-once, safe for recorded values).
+This replaces copy-pasted derivations: one step sets `ACTIVE_COLOR=$(…)`,
+every step using `${ACTIVE_COLOR:?}` `needs` it. Also drives `[r]` nearest
+upstream rollback and reverse-topological global-rollback order.
+Examples: `examples/needs-prerequisite.yaml`,
+`examples/deployment-with-needs.yaml`.
 
 ## command vs script
 
@@ -114,29 +214,95 @@ Mutually exclusive — a step cannot have both.
 
 ```yaml
 evidence:
-  required: true
-  types: [screenshot, log, command_output]   # documentation only
-  results:                                    # embedded into the manual, keyed by env
+  required: true                              # run blocks ↵ until ANY item is recorded
+  types: [screenshot, link, command_output]   # hint shown to the operator, not a filter
+  results:                                    # hand-written, embedded into the manual, keyed by env
     staging:
       - type: command_output
         file: ./evidence/staging-deploy.log   # file content read + embedded
         description: Deploy output
+      - type: link                            # URL in `content` → rendered as a link
+        content: https://ci.example.com/job/web-server-deploy/42/console
     production:
       - type: command_output
         content: |                            # OR inline content (not both — oneOf)
           deployment.apps/web created
 ```
 
+Types: `screenshot`, `photo`, `video`, `file`, `command_output`, `log`, `text`,
+`link`. `evidence` and each result are strict (`additionalProperties: false`): a
+misspelled `require:` / `type:` is a schema error. `validate` warns when a
+`results` key is not an environment of the operation (never rendered), a `file`
+is missing, a `link` holds no URL, or an image type has inline `content`.
+
 When `results` are absent for an environment, every manual format (Markdown, single-env
 Markdown, Confluence markup, ADF) renders a `# Paste command output here` code block for
 `command_output` evidence. Other evidence types show only the metadata, with no placeholder.
 
-`evidence.required: true` is also **enforced live** in `samaritan run`: a step can't be
+`evidence.required: true` is **enforced live** in `samaritan run`: a step can't be
 completed (or, for `type: approval`, approved) until at least one evidence item is
-captured via `[e]` (a typed-text note counts), or the operator `[s]` skips it. See
-"Evidence-required gate" in `reference/cli.md`. `types`/`results` above remain
-documentation/embedding only — this enforcement is purely about whether *any*
-evidence was captured, not which types.
+recorded via `[e]` (a file, a URL or typed text all count), or the operator `[s]`
+skips it. See "Evidence-required gate" in `reference/cli.md`. A run never writes
+`results`; what the operator records goes to the run's `report.md` (files to
+`evidence/` beside it).
+
+## Run settings (`run:`)
+
+```yaml
+run:
+  advance_on_pass: true   # default false
+```
+
+`advance_on_pass`: in a sidecar/manual run a passing `expect` verify completes
+the step without `↵` (evidence and `confirm:` gates still ask; no `expect` or
+a failed verify still waits). `auto_send` / `auto_exec` are older settings for
+the non-sidecar tmux mode.
+
+## Confirm gate (`confirm`)
+
+A check made outside the pane (dashboard, browser, another operator):
+
+```yaml
+confirm:
+  prompt: Error rate below 1% on the ${APP} dashboard?
+  result: required        # optional (default) | required
+# short form: confirm: "Release note posted?"
+```
+
+On `StepContent`, so it works on steps, rollback steps and `variants.<env>`.
+Every manual format prints `Confirm: <prompt> (record the result | result
+optional)`; `run` asks it before `↵` completes the step (see "Confirm gate" in
+`reference/cli.md`). Example: `examples/confirm-out-of-band.yaml`.
+
+## Step conditions (`if`, `ask_if`)
+
+```yaml
+- name: Warm the premium tier
+  if: "${TIER} == 'premium'"          # machine check, fail closed
+  command: kubectl rollout restart deployment/web-cache-warmer
+- name: Post a status update
+  ask_if: The incident channel asked for an update   # asked first, Enter = skip
+  instruction: Post the cache status.
+```
+
+`if:` grammar (`src/lib/condition.ts`, no shell): `success()` / `failure()`
+(the step just before completed / failed; the first step counts as success),
+`always()`, `steps.<id>.status == 'completed'|'failed'|'skipped'|'pending'`,
+`${VAR}` / `env.VAR` compared with `==` / `!=` as text, `&&` `||` `!( )` `( )`,
+optionally wrapped in `${{ }}`. A bare value, `=`, an unknown function or a
+misspelled status is a syntax error with `line:col`. `validate` errors on
+unknown / later `steps.<id>`; an undefined variable is a warning there and an
+error when `run`/`resume`/`--mock` starts (`--var` counts).
+
+`if` is a `Step` field (rollback steps inherit it); `ask_if` is on
+`StepContent`. Neither is in `variants.<env>`. In a rollback, `success()`
+reads the entry before it in the same rollback and `steps.<id>` finds an
+earlier entry first; a condition on a rollback entry with `sub_steps` is an
+error. A false condition on a section skips its sub-steps. Manuals: `🔀
+Condition: …` and `❓ Ask first: … — skip the step if not` (Confluence `(?)`)
+on steps, sub-steps and rollback entries. Lint `flow/destructive-without-gate`
+(opt-in) flags a data deletion with no `if`/`ask_if`/`confirm`. Example:
+`examples/conditional-recovery.yaml`.
 
 ## Verification (`expect`)
 
@@ -166,7 +332,10 @@ these: uncompilable patterns are errors, ReDoS-prone ones are warnings
 (errors under `--strict`).
 
 Only `${VAR}` operation variables resolve in `expect` — a bare `$USER` is
-compared as the literal text `$USER` (validate warns `expect-lint:`). In a
+compared as the literal text `$USER` (validate warns `expect-lint:`). validate
+also warns `expect-lint:` when a `contains`/`any_line_contains` value appears in
+the step's own command (it can match the echoed command line) or is a bare short
+number (`'2'` also matches `12` — use `matches: '\b2\b'`). In a
 sidecar capture the trailing shell prompt is stripped before checks, so
 `line_count`/`all_lines_match`/`equals` see only the command's output.
 

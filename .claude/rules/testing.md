@@ -45,7 +45,11 @@ then hangs forever. Integration tests for these flows should stick to
 single-prompt interactions (e.g. `'q\n'` or `'abort\n'`); **never** chain
 `'t\ntarget\n'`. For unavoidable multi-question flows use the sleep-delimited
 `bash -c` piping technique (`runSequenced` helper). See the `[x] remove evidence`
-tests in `tests/cli/run.test.ts`.
+tests in `tests/cli/run.test.ts`. A fixed lead `sleep` races the CLI's
+start-up on a slow runner (two answers land in one chunk, the second is
+lost: seen on CI). Prefer answering only when the CLI waits at a prompt —
+`runSequenced` in `tests/cli/approval-gate.test.ts` writes the next line once
+stdout ends with `> ` / `: ` and stays there 150 ms.
 
 `Ctrl+C`-saves tests spawn `node --import tsx` (so SIGINT hits our process, not a
 shim) and assert the session persists as `paused`.
@@ -60,6 +64,14 @@ wait on captured output (`TmuxDriver.waitFor`), not fixed sleeps. Named `*.e2e.t
 (NOT `*.test.ts`) so the default `npm test` glob skips them; run via
 `npm run test:e2e`. Skip gracefully when tmux is absent unless
 `SAMARITAN_E2E_REQUIRE_TMUX=1`. Fixtures: `tests/fixtures/operations/features/e2e-*.yaml`.
+
+## Mock data in fixtures and tests
+
+Fixtures, test strings and e2e YAML use fictional names only (`web-server`,
+`staging`, `example.com`). A test that reproduces a field report keeps the
+failure's shape (keys, structure, which check failed) with new values, and its
+comments say "a failure seen in a real run", never a ticket key, product or
+date. See `.claude/rules/mock-data.md`.
 
 ## Debug files
 

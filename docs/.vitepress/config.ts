@@ -34,6 +34,7 @@ export default defineConfig({
         items: [
           { text: 'Operation YAML', link: '/operation-yaml' },
           { text: 'Environments & variables', link: '/environments' },
+          { text: 'Groups', link: '/groups' },
           { text: 'Reusable steps', link: '/reusable-steps' },
           { text: 'Rollback', link: '/rollback' },
         ],
@@ -41,6 +42,7 @@ export default defineConfig({
       {
         text: 'Using SAMARITAN',
         items: [
+          { text: 'Linting', link: '/linting' },
           { text: 'Generating manuals', link: '/generating-manuals' },
           { text: 'Running an operation', link: '/running' },
           { text: 'Evidence & reports', link: '/evidence-and-reports' },
@@ -53,11 +55,15 @@ export default defineConfig({
         items: [
           { text: 'CLI', link: '/reference/cli' },
           { text: 'Operation YAML fields', link: '/reference/operation-yaml' },
+          { text: 'Lint rules', link: '/reference/lint-rules' },
         ],
       },
       {
         text: 'Project',
-        items: [{ text: 'Contributing', link: '/contributing' }],
+        items: [
+          { text: 'Contributing', link: '/contributing' },
+          { text: 'Formal verification', link: '/formal-verification' },
+        ],
       },
     ],
 

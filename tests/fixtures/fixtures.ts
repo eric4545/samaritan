@@ -20,6 +20,7 @@ export const FIXTURES = {
   multiRegion: 'examples/multi-region-deployment.yaml',
   complexDeployment: 'examples/complex-deployment.yaml',
   nestedDeployment: 'examples/nested-deployment.yaml',
+  deploymentWithGroups: 'examples/deployment-with-groups.yaml',
 
   // Test-specific valid fixtures
   minimal: 'tests/fixtures/operations/valid/minimal.yaml',
@@ -37,10 +38,17 @@ export const FIXTURES = {
     'tests/fixtures/operations/invalid/missing-template-vars.yaml',
   deprecatedEvidenceFields:
     'tests/fixtures/operations/invalid/deprecated-evidence-fields.yaml',
+  evidenceTypo: 'tests/fixtures/operations/invalid/evidence-typo.yaml',
+  expectShapeMismatch:
+    'tests/fixtures/operations/invalid/expect-shape-mismatch.yaml',
 
   // ===== Feature-Specific Tests =====
   // Foreach & Matrix
   foreachLoop: 'tests/fixtures/operations/features/foreach-loop.yaml',
+  rollbackSessionInherit:
+    'tests/fixtures/operations/features/rollback-session-inherit.yaml',
+  substepSessionInherit:
+    'tests/fixtures/operations/features/substep-session-inherit.yaml',
   matrixForeach: 'tests/fixtures/operations/features/matrix-foreach.yaml',
   matrixWithFilters:
     'tests/fixtures/operations/features/matrix-with-filters.yaml',
@@ -62,6 +70,7 @@ export const FIXTURES = {
 
   // Conditional steps
   conditional: 'tests/fixtures/operations/features/conditional.yaml',
+  stepConditions: 'tests/fixtures/operations/features/step-conditions.yaml',
 
   // Variable resolution
   variableInCodeBlock:
@@ -96,6 +105,8 @@ export const FIXTURES = {
     'tests/fixtures/operations/features/evidence-with-results.yaml',
   evidenceWithFileResults:
     'tests/fixtures/operations/features/evidence-with-file-results.yaml',
+  // link / text evidence: results in every format + recorded during a run
+  evidenceKinds: 'tests/fixtures/operations/features/evidence-kinds.yaml',
   reviewerAndEnvEvidence:
     'tests/fixtures/operations/features/reviewer-and-env-evidence.yaml',
 
@@ -103,6 +114,11 @@ export const FIXTURES = {
   stepNeeds: 'tests/fixtures/operations/features/step-needs.yaml',
   needsCycle: 'tests/fixtures/operations/invalid/needs-cycle.yaml',
   needsForwardRef: 'tests/fixtures/operations/invalid/needs-forward-ref.yaml',
+  needsPrerequisite:
+    'tests/fixtures/operations/features/needs-prerequisite.yaml',
+  needsPrerequisiteChain:
+    'tests/fixtures/operations/features/needs-prerequisite-chain.yaml',
+  needsFragment: 'tests/fixtures/operations/features/needs-fragment.yaml',
 
   // Run manifest: operation with explicit step ids
   withStepIds: 'tests/fixtures/operations/features/with-step-ids.yaml',
@@ -126,6 +142,10 @@ export const FIXTURES = {
   globalRollbackSubsteps:
     'tests/fixtures/operations/features/global-rollback-substeps.yaml',
 
+  // `when:` on rollback entries at every level (nested sub-steps included)
+  rollbackNestedWhen:
+    'tests/fixtures/operations/features/rollback-nested-when.yaml',
+
   // Step-level rollback (Step.rollback) whose rollback step nests sub_steps
   stepRollbackSubsteps:
     'tests/fixtures/operations/features/step-rollback-substeps.yaml',
@@ -133,6 +153,10 @@ export const FIXTURES = {
   // Global rollback that aggregates per-step rollbacks (aggregate_step_rollbacks)
   aggregatedGlobalRollback:
     'tests/fixtures/operations/features/aggregated-global-rollback.yaml',
+
+  // aggregate_step_rollbacks with step names whose slugs collide
+  rollbackAnchorCollision:
+    'tests/fixtures/operations/features/rollback-anchor-collision.yaml',
 
   // Rollback steps with foreach/matrix (step-level + operation-level + nested)
   rollbackForeach: 'tests/fixtures/operations/features/rollback-foreach.yaml',
@@ -219,6 +243,17 @@ export const FIXTURES = {
   // has no per-entry when: — split into separate steps with when: instead.
   rollbackMatrixEnvScope:
     'tests/fixtures/operations/features/rollback-matrix-env-scope.yaml',
+  // A variable value referencing another variable, in every layer (group,
+  // env, step, with:, template defaults, foreach): must resolve identically
+  // in manuals and the run.
+  variableChains: 'tests/fixtures/operations/features/variable-chains.yaml',
+  lintCommandRules:
+    'tests/fixtures/operations/features/lint-command-rules.yaml',
+  lintSuppression: 'tests/fixtures/operations/features/lint-suppression.yaml',
+  lintVariants: 'tests/fixtures/operations/features/lint-variants.yaml',
+  lintVagueDecision:
+    'tests/fixtures/operations/features/lint-vague-decision.yaml',
+  lintTerminology: 'tests/fixtures/operations/features/lint-terminology.yaml',
 } as const;
 
 /**

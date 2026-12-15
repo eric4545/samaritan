@@ -1,6 +1,7 @@
 ---
 paths:
   - "src/operations/**"
+  - "src/validation/**"
   - "src/models/**"
   - "src/schemas/**"
 ---
@@ -11,16 +12,42 @@ paths:
 
 `StepContent` is the shared base for both `Step` and `RollbackStep`, holding all
 "what to do / who does it" fields: `command`, `script`, `instruction`, `timeout`,
-`description`, `evidence`, `options`, `session`, `pic`, `reviewer`, `expect`.
+`description`, `evidence`, `options`, `session`, `pic`, `reviewer`, `expect`,
+`confirm`, `ask_if`.
 **Never** add a content/execution field directly to `Step` or `RollbackStep` —
 add it to `StepContent` so both types benefit automatically.
 
 `Step`-only structural fields: `name`, `type`, `id`, `phase`, `if`, `foreach`,
-`sub_steps`, `when`, `variants`, `approval`, `needs`, `template`/`with`,
+`sub_steps`, `when`, `groups`, `variants`, `approval`, `needs`, `template`/`with`,
 `variables`, `capture`, `retry`, `rollback`, `section_heading`, `timeline`,
 `ticket`, `manual_override`, `manual_instructions`, `estimated_duration`, `env`,
 `usesGroup` (parser-set: groups steps expanded from one `uses:` block for
-block-aware phase grouping).
+block-aware phase grouping), `usesScope` (parser-set by `stampUsesScope` in
+BOTH `uses:` branches, steps and rollback: one id per enclosing expansion,
+outermost first; `buildStepDepGraph` resolves a `needs` ref inside the
+innermost expansion that holds a match, then outwards, then globally).
+
+## YAML short forms — expanded BEFORE parsing, never after
+
+`src/operations/shorthand.ts` (pure): `expandStepShorthand` (bare command
+string → `{name: first line, type: 'manual', command}`; missing `type` →
+`manual` unless `uses`; `when: 'x'` → `['x']`) runs at the top of
+`resolveStepReferences` (steps, `sub_steps`, `uses:` files) and the
+no-importContext `sub_steps` fallback; `expandRollbackShorthand` (string →
+`{command}`, `when` string → list) at the top of `resolveRollbackReferences`
+and `normalizeRollbackStep`. Downstream code must never see a shorthand: a
+new place that reads raw step entries must expand first. Schema:
+`#/definitions/bareCommand` is `steps.items.oneOf[2]` (the step object MUST
+stay `oneOf[1]`: many `$ref`s point at it) and `rollbackEntry`
+(`rollbackStep | bareCommand`) is the item type of every rollback list. The
+step object requires only `name`, plus `anyOf: [required type, not required
+uses]`, so `{uses, name}` stays a `uses:` entry exactly as before (both
+branches matching = oneOf failure). `pruneOneOfErrors` breaks a tie between
+object branches by how many of the data's keys each declares. gen-docs
+renders a node with `properties` as `object` even when it has an `anyOf`.
+Proof the forms are identical: `tests/operations/shorthand.test.ts`
+(deepStrictEqual of parsed steps/rollback, schema, uses files, lint
+`line:col`).
 
 ## A rollback step IS a normal step — FULL field parity
 
@@ -52,6 +79,11 @@ them:
 3. **Renderers** — see `.claude/rules/manuals.md` (iterate all entries, route
    through the one shared per-format helper).
 
+**Run-time parity is structural too:** the run walks a rollback's entries
+with the SAME step loop as steps (`walkSteps`, see `.claude/rules/run-loop.md`),
+so a field that works on a step works on a rollback entry without new code.
+Never add a rollback-only execution path.
+
 **`foreach`/`matrix` and `uses`/`with` on rollback steps expand at PARSE TIME**,
 exactly like a normal step, via `expandForeachItem()` + `expandRollbackForeach()`
 and `resolveRollbackReferences()`. The uses-loading core (circular guard,
@@ -66,7 +98,7 @@ one pure helper `buildGlobalRollback(globalSteps, stepsToAggregate, { aggregate 
 (`src/lib/global-rollback.ts`): explicit `rollback.steps` followed by every
 step's own rollback (recursing `sub_steps`) in reverse step order, each named
 `↩ Rollback for "<step>"`. It returns `EffectiveRollbackStep[]` — folded entries
-also carry `sourceAnchor` (`stepRollbackAnchor(step)` from `src/lib/anchor.ts`),
+also carry `sourceAnchor` / `sourceHeading` (from the `rollbackAnchors` table, `src/lib/anchor.ts`),
 the jump-link target the manuals' inline rollback links point at (see
 `.claude/rules/manuals.md`). `EffectiveRollbackStep extends RollbackStep` with an
 OPTIONAL `sourceAnchor`, so it stays assignable to `RollbackStep[]` and the run
@@ -75,6 +107,49 @@ iterate its output unchanged. Fixtures: `global-rollback-substeps.yaml`,
 `step-rollback-substeps.yaml`, `rollback-foreach.yaml`, `rollback-with-uses.yaml`,
 `aggregated-global-rollback.yaml` (the sub-step jump-link case reuses
 `nested-substep-with-rollback.yaml` with the flag set in-test).
+
+## Per-step provenance (`step-source.ts`) — keep it on every step you build
+
+`src/operations/step-source.ts`: the parser stamps every Step / RollbackStep
+with `{file, path}` (absolute file or URL, YAML path such as
+`['steps', 2, 'rollback', 0]`) as a NON-ENUMERABLE symbol property, so
+deep-equality, JSON, snapshots and session files never see it, and object
+spreads drop it. Set in `resolveStepReferences` (regular steps, path
+`[...basePath, i]`), `resolveRollbackReferences` (`stampRollbackSources`,
+sub-steps included; object-form `rollback:` has no index), and carried by
+`copyStepSource` in `expandForeachItem` and `expandRollbackForeach`.
+`expandUsesEntry` switches `importContext.sourceFile` to the `uses:` file and
+passes its steps path (`[]` for a bare list, `['steps']` for an operation
+file). `samaritan lint` turns it into `line:col` and matches
+`# samaritan-lint-disable…` comments (`src/lib/lint/source-index.ts`, eemeli
+`yaml` for positions; js-yaml stays the parser). If you add a code path that
+builds a step object (a new expansion), copy the source onto it or lint
+findings for it lose their position. Test:
+`tests/operations/step-source.test.ts` (every step of 10 examples resolves).
+
+## Groups are a parse-time projection (keep generators group-unaware)
+
+Top-level `groups:` + step-level `groups: [name]` are a second axis next to
+environments. `parseOperation(file, { group })` projects the operation onto one
+group: `inSelectedGroup()` drops other groups' entries at the top of BOTH
+`resolveStepReferences` and `resolveRollbackReferences` (before `uses:`
+expansion, so another group's file is never loaded), `pruneRollbackSubSteps`
+handles rollback `sub_steps` (they bypass the resolver), the group's
+`variables` are merged over `commonVariables`, and `operation.name` gets a
+` (<group>)` suffix. Generators, validate checks and the run loop therefore
+need NO group FILTERING: do not add group filtering to a renderer. The run
+ARTIFACTS still have to say which group they are (`session.group`,
+`session_start.group`, the report's `- Group:` line, `sessions`), and
+`report merge` refuses mixed groups because it merges by step index. See
+`.claude/rules/feature-surface.md`.
+
+Commands that act on one runbook call `parseOperationForGroup(file, group)`,
+which throws when the operation has groups and none was chosen. `validate`
+without `--group` validates every projection (`validateFileAndGroups`). The
+session stores `group` and `resume` re-applies it, because step indices depend
+on the projection. Undeclared names in a step's `groups:` are a parse error in
+every parse, selected or not. Tests: `tests/operations/groups.test.ts`,
+`tests/cli/groups.test.ts`; example `examples/deployment-with-groups.yaml`.
 
 ## Variable resolution layering (don't conflate the two layers)
 
@@ -99,6 +174,25 @@ iterate its output unchanged. Fixtures: `global-rollback-substeps.yaml`,
    variables, `step.variables` taking priority. `stepVariables` values that are
    themselves `${VAR}` references are pre-resolved against `envVariables` in one
    pass before merging, so chained references resolve in a single call.
+3. **Chains, every engine** — `resolveVariableChains(vars)`
+   (`src/lib/variable-resolver.ts`) expands `${OTHER}` INSIDE variable values
+   against the same map (DFS, order-independent, any depth; unknown names and
+   cycles stay literal — never throw, `${HOME}` in a value is a shell var).
+   `substituteVariables`, `resolveVars`/`resolveVarsSafe` (run TUI display +
+   `[p]`) and `SessionState.interpolate` (`[v]` expect, automatic send) all
+   call it first. Never add a substitution engine that skips it: the run
+   pasted `${GROUP_VAR_TARGET}` literally while manuals resolved it, because
+   each engine resolved chains differently (or not at all).
+   `tests/lib/variable-chain-parity.test.ts` asserts the engines agree.
+   **Parse time too:** names that only exist inside a `uses:` expansion
+   (template `common_variables` defaults + `with:`) are chain-resolved in
+   `expandUsesEntry` (`mergedVars`), and `expandForeachItem` chain-resolves
+   its `contextVars` — nothing downstream can resolve those names later.
+   `validate` (`validateVariables`) chain-resolves each env (and each
+   `step.variables` scope) and warns on a leftover undefined name; a step's
+   own `variables:` count as defined for its command/instruction.
+   `tests/cli/variable-chains.test.ts` + fixture `variable-chains.yaml` walk
+   every consumer (parse, validate, 4 formats, multi-env, run).
 
 Shell parameter expansions (`${X:?}`, `${X:-default}`, `${X##*/}` — any name
 that isn't a plain `\w+` identifier) are NOT template variables:
@@ -135,3 +229,45 @@ timestamps stay strings). Renderers live in `src/manuals/postmortem-*.ts`.
 Because a postmortem has its OWN sections (not operation steps), the
 four-render-path `StepContent` parity concern does NOT apply. See the skill's
 `reference/postmortem-yaml.md` for the authoring surface.
+
+The parser also runs `validatePostmortemTimestamps` (impossible dates, and a
+timeline `until` of another kind than `at` or before it, are errors). Never
+read a postmortem time with `new Date(ts)`: it reads a zone-less value as the
+RENDERER's local time. Every time goes through `parseInstant(ts, timezone)`
+(zone-less = wall time in the `--timezone` zone, default UTC), and
+`postmortemWarnings()` tells the author which fields had no zone. The three
+renderers draw the Timeline ONLY from `timelineView()` in
+`postmortem-shared.ts` (sort, chart-or-not, which optional columns) and split
+events with `eventLines()`; never iterate `pm.timeline` directly in a renderer
+or the formats drift. In Mermaid `timeline`, `:` must be written `#58;` (a bare
+colon is a parse error; verified on Mermaid 9.4, 10 and 11).
+
+## Schema errors — prune `oneOf` noise, name the field
+
+Ajv (`allErrors`) reports EVERY failed branch of a `oneOf`. One wrong value in a
+step therefore also produced `must have required property 'uses'` (the `uses:`
+branch), `expect must be string/array` and two `must match exactly one schema`
+lines (#118). `pruneOneOfErrors` (`src/validation/schema-validator.ts`) picks
+the branch the DATA takes (`applicableBranches`: branch `type` vs the value's
+JSON type; a branch whose `required` keys are all absent while another's are
+present is ruled out) and drops the other branches' errors. A `oneOf` error
+survives only when nothing more specific is left under it. Errors inside a
+`$ref` branch carry the referenced path (`#/definitions/x/...`), and another
+branch can reach the same definition deeper (expect list items), so a `$ref`
+match only drops errors at the oneOf's OWN instance path (`fromBranch`).
+`SchemaValidationError.message` = `schemaFailureMessage(errors)` (headline +
+`formatValidationError` lines, capped at 10), and the parser forwards that
+message, so `generate`/`run`/`resume` print the field too; `validate` prints the
+headline once plus every line. Tests: `tests/schemas/schema-errors.test.ts`.
+
+## `evidence` is strict; `types` is a hint
+
+`evidence` and each `results` item are `additionalProperties: false`: a
+misspelled `require:` / `type:` used to validate, the parser dropped it and
+the run's evidence gate silently never applied. `EvidenceType` adds `link`
+(URL in `content`, rendered as a link by ALL four manual paths via
+`evidenceLinkUrl`) and `text`; the enum lives in the operation schema (twice)
+AND `run-manifest.schema.json`. What the schema cannot see is linted by
+`lintEvidenceResults` (`src/lib/evidence-lint.ts`, warnings from `validate`):
+a `results` key that is no environment, a missing `file`, a non-URL `link`,
+an image type with inline `content`.

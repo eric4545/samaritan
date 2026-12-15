@@ -2,7 +2,10 @@ import { readFileSync } from 'node:fs';
 import type {
   RollbackCommandRecord,
   RollbackRecord,
+  StepConditionAnswer,
+  StepConfirmation,
   StepRecord,
+  StepVerification,
   VerificationCheck,
 } from '../models/step-record';
 
@@ -37,6 +40,13 @@ export function readEvents(jsonlPath: string): SessionEvent[] {
   return events;
 }
 
+/** The manual's step number a `step_start`/`step_skip` event carries, if any. */
+function stepLabelOf(event: SessionEvent): string | undefined {
+  return typeof event.label === 'string' && event.label
+    ? event.label
+    : undefined;
+}
+
 /**
  * Fold a JSONL event stream into structured per-step records and rollback
  * records. Steps are keyed by index so a re-run step (e.g. after `resume`)
@@ -51,35 +61,62 @@ export function foldEvents(events: SessionEvent[]): {
 
   let currentStep: StepRecord | null = null;
   let currentRollback: RollbackRecord | null = null;
+  // A rollback entry's `ask_if:` answer arrives before the entry's own record
+  // (its `command_displayed`, or its condition skip): hold it until then.
+  // Which run segment (one per `session_start`: the run, then each resume)
+  // each step record was started in.
+  let segment = 0;
+  const segmentOf = new Map<number, number>();
 
   for (const event of events) {
+    // What is done on a rollback entry carries the rollback's `context` and
+    // belongs to the open rollback record, never to the forward step that
+    // triggered the rollback.
+    if (event.context && ROLLBACK_ENTRY_EVENTS.has(event.type)) {
+      if (currentRollback) foldRollbackEntry(currentRollback, event);
+      continue;
+    }
     switch (event.type) {
+      case 'session_start':
+        segment += 1;
+        break;
+
       case 'step_start': {
         const index = event.step as number;
+        // `resume` re-starts the step the run stopped on. What was recorded
+        // on it before the stop (notes, evidence, commands, verify) is part
+        // of the same attempt: carry it over instead of dropping it from the
+        // report. Only across a resume: a step re-started in the same run
+        // ([b] back) or one that had finished is a re-run and starts over.
+        const previous = stepsByIndex.get(index);
+        const resumed =
+          previous?.status === 'pending' &&
+          (segmentOf.get(index) ?? segment) < segment;
+        segmentOf.set(index, segment);
         currentStep = {
           index,
+          label: stepLabelOf(event),
           name: event.name as string,
           pic: event.pic as string | undefined,
           reviewer: event.reviewer as string | undefined,
           status: 'pending',
           started_at: event.ts,
-          commands: [],
-          notes: [],
-          evidence: [],
+          commands: resumed ? previous.commands : [],
+          notes: resumed ? previous.notes : [],
+          evidence: resumed ? previous.evidence : [],
+          ...(resumed && previous.verification
+            ? { verification: previous.verification }
+            : {}),
+          ...(resumed && previous.confirmation
+            ? { confirmation: previous.confirmation }
+            : {}),
         };
         stepsByIndex.set(index, currentStep);
         break;
       }
 
       case 'command_sent': {
-        // Any rollback context ('rollback', 'nearest', 'global') belongs to the
-        // open rollback record, never to the step that triggered it.
-        if (event.context) {
-          currentRollback?.commands.push({
-            session: event.session as string,
-            command: event.command as string,
-          });
-        } else if (currentStep) {
+        if (currentStep) {
           currentStep.commands.push({
             session: event.session as string,
             command: event.command as string,
@@ -90,16 +127,7 @@ export function foldEvents(events: SessionEvent[]): {
       }
 
       case 'command_displayed': {
-        if (event.context) {
-          currentRollback?.commands.push({
-            session: event.session as string,
-            command: event.command as string,
-            displayed: true,
-            name: event.name as string | undefined,
-            instruction:
-              (event.instruction as boolean | undefined) || undefined,
-          });
-        } else if (currentStep) {
+        if (currentStep) {
           currentStep.commands.push({
             session: event.session as string,
             command: event.command as string,
@@ -111,11 +139,7 @@ export function foldEvents(events: SessionEvent[]): {
 
       case 'pane_captured': {
         const output = event.output as string;
-        if (event.context) {
-          const last =
-            currentRollback?.commands[currentRollback.commands.length - 1];
-          if (last) last.output = output;
-        } else if (currentStep) {
+        if (currentStep) {
           const last = [...currentStep.commands]
             .reverse()
             .find((cmd) => !cmd.output);
@@ -125,27 +149,11 @@ export function foldEvents(events: SessionEvent[]): {
       }
 
       case 'assert_result': {
-        if (event.context) {
-          // A rollback command's [v] — record it on that rollback entry.
-          const last = currentRollback?.commands.at(-1);
-          if (last) last.verified = event.pass as boolean;
-        } else if (currentStep && Array.isArray(event.checks)) {
-          // One event = one verify attempt carrying its full checklist. The
-          // record keeps the FINAL state (latest attempt) plus attempt counts,
-          // so a re-verified or overridden step doesn't render every failure.
-          currentStep.verification ??= { pass: true, checks: [] };
-          const v = currentStep.verification;
-          const pass = event.pass as boolean;
-          v.pass = pass;
-          v.checks = (event.checks as VerificationCheck[]).map((c) => ({
-            pass: c.pass,
-            actual: c.actual,
-            expected: c.expected,
-            type: c.type,
-          }));
-          v.output = event.output as string | undefined;
-          v.attempts = (v.attempts ?? 0) + 1;
-          v.failedAttempts = (v.failedAttempts ?? 0) + (pass ? 0 : 1);
+        if (currentStep && Array.isArray(event.checks)) {
+          currentStep.verification = foldVerification(
+            currentStep.verification,
+            event,
+          );
         } else if (currentStep) {
           // Legacy logs: one event per check, folded with AND.
           currentStep.verification ??= { pass: true, checks: [] };
@@ -162,13 +170,12 @@ export function foldEvents(events: SessionEvent[]): {
       }
 
       case 'user_input': {
-        if (event.context) {
-          // `[p]` paste of a rollback command.
-          const last = currentRollback?.commands.at(-1);
-          if (last && event.action === 'send_to_pane') last.pasted = true;
-        } else if (currentStep) {
+        if (currentStep) {
           const action = event.action as string;
-          if (action === 'verify_ok') {
+          if (action === 'enter_sent') {
+            const last = currentStep.commands.at(-1);
+            if (last) last.enterSent = true;
+          } else if (action === 'verify_ok') {
             currentStep.verification ??= { pass: true, checks: [] };
             currentStep.verification.verifiedBy = event.actor as string;
             currentStep.verification.verifiedAt = event.ts;
@@ -179,9 +186,36 @@ export function foldEvents(events: SessionEvent[]): {
               at: event.ts,
               reason: (event.reason as string | undefined) || undefined,
             };
+          } else if (isConfirmAction(action)) {
+            currentStep.confirmation = foldConfirmation(
+              currentStep.confirmation,
+              event,
+            );
           } else if (action === 'note') {
             const notes = event.notes as string | undefined;
             if (notes) currentStep.notes.push(notes);
+          } else if (action === 'paste_not_run') {
+            // ↵ confirmed while the [p]-pasted command was still un-run on
+            // the pane's input line (#115).
+            currentStep.notes.push(
+              `⚠️ Marked done while the pasted command was not run: ${event.command as string}`,
+            );
+          } else if (NEEDS_NOTE_ACTIONS.has(action)) {
+            // What `needs` did on the way to this step: run it first for a
+            // step that needs it, its needs ran first, or started without.
+            const notes = event.notes as string | undefined;
+            if (notes) currentStep.notes.push(notes);
+          } else if (action === 'resumed_after_abort') {
+            // `resume` picked this step up again: what had been done on it
+            // before the run stopped (pasted, Enter sent, verified).
+            const notes = event.notes as string | undefined;
+            if (notes) currentStep.notes.push(notes);
+          } else if (action === 'done_without_run') {
+            // ↵ confirmed though nothing was pasted or ran in the attached
+            // pane since the step started (stray-Enter guard).
+            currentStep.notes.push(
+              '⚠️ Marked done with nothing pasted or run in the attached pane',
+            );
           } else if (action === 'approved' || action === 'rejected') {
             currentStep.approval = {
               approver: event.actor as string,
@@ -239,6 +273,7 @@ export function foldEvents(events: SessionEvent[]): {
         if (!rec) {
           rec = {
             index,
+            label: stepLabelOf(event),
             name: event.name as string,
             status: 'skipped',
             started_at: event.ts,
@@ -251,6 +286,22 @@ export function foldEvents(events: SessionEvent[]): {
           rec.status = 'skipped';
         }
         rec.ended_at = event.ts;
+        if (typeof event.reason === 'string' && event.reason) {
+          rec.skipReason = event.reason;
+        }
+        break;
+      }
+
+      case 'condition_answered': {
+        const answer: StepConditionAnswer = {
+          condition: event.condition as string,
+          answer: event.answer === true,
+          by: event.actor as string | undefined,
+          at: event.ts,
+        };
+        // A rollback entry's answer is folded with the entry (above).
+        const rec = stepsByIndex.get(event.step as number);
+        if (rec) rec.condition = answer;
         break;
       }
 
@@ -279,6 +330,7 @@ export function foldEvents(events: SessionEvent[]): {
       }
 
       case 'rollback_step': {
+        // Always carries a context (folded above); kept for a log without.
         const last = currentRollback?.commands.at(-1);
         if (last) {
           last.outcome = event.outcome as RollbackCommandRecord['outcome'];
@@ -296,6 +348,9 @@ export function foldEvents(events: SessionEvent[]): {
             currentRollback.skipped = event.skipped as number;
             currentRollback.total = event.total;
           }
+          if (typeof event.not_applicable === 'number') {
+            currentRollback.notApplicable = event.not_applicable;
+          }
           currentRollback = null;
         }
         break;
@@ -305,6 +360,261 @@ export function foldEvents(events: SessionEvent[]): {
 
   const steps = [...stepsByIndex.values()].sort((a, b) => a.index - b.index);
   return { steps, rollbacks };
+}
+
+/** Step-loop events that, with a `context`, belong to a rollback entry. */
+/** `user_input` actions of the `needs` gate, folded as step notes. */
+const NEEDS_NOTE_ACTIONS: ReadonlySet<string> = new Set([
+  'needs_prerequisite',
+  'needs_satisfied',
+  'needs_override',
+]);
+
+const ROLLBACK_ENTRY_EVENTS: ReadonlySet<string> = new Set([
+  'step_start',
+  'step_complete',
+  'step_skip',
+  'step_failed',
+  'command_sent',
+  'command_displayed',
+  'pane_captured',
+  'assert_result',
+  'user_input',
+  'evidence_captured',
+  'evidence_removed',
+  'rollback_step',
+  'condition_answered',
+]);
+
+/**
+ * The entry an event is about. Events from a rollback walked by the step loop
+ * carry the entry's `index`; older logs (one flat rollback loop) did not, and
+ * every event there was about the latest entry.
+ */
+function rollbackEntryOf(
+  rb: RollbackRecord,
+  event: SessionEvent,
+): RollbackCommandRecord | undefined {
+  const last = rb.commands.at(-1);
+  if (typeof event.index !== 'number') return last;
+  for (let k = rb.commands.length - 1; k >= 0; k--) {
+    if (rb.commands[k].index === event.index) return rb.commands[k];
+  }
+  // An older log: its `rollback_step` had an index, its entries did not.
+  return last && last.index === undefined && last.label === undefined
+    ? last
+    : undefined;
+}
+
+/**
+ * Fold one event done on a rollback entry into the rollback record: what a
+ * step records (verify, approval, evidence, notes, confirm, paste/Enter),
+ * on the entry. Older logs (no `step_start` per entry, no `index`) fold as
+ * they always did: one record per displayed / sent command.
+ */
+function foldRollbackEntry(rb: RollbackRecord, event: SessionEvent): void {
+  if (event.type === 'step_start') {
+    const entry: RollbackCommandRecord = {
+      index: event.index as number | undefined,
+      label: stepLabelOf(event),
+      name: event.name as string | undefined,
+      session: (event.session as string | undefined) ?? '',
+      command: (event.command as string | undefined) ?? '',
+      displayed: true,
+      ...(event.instruction ? { instruction: true } : {}),
+      ...(event.section ? { section: true } : {}),
+    };
+    // A re-run ([b] inside the rollback) replaces the earlier attempt.
+    const at = rb.commands.findIndex((c) => c.index === entry.index);
+    if (at >= 0 && entry.index !== undefined) rb.commands[at] = entry;
+    else rb.commands.push(entry);
+    return;
+  }
+  if (event.type === 'step_skip') {
+    // Skipped by its `if:` / `ask_if:`: the reason, the expression's values.
+    const reason =
+      typeof event.reason === 'string' && event.reason
+        ? { skipReason: event.reason }
+        : {};
+    const entry = rollbackEntryOf(rb, event);
+    if (entry) Object.assign(entry, { outcome: 'skipped', ...reason });
+    // Jumped over with [j], or its `if:` did not hold: never started, so
+    // create it.
+    else
+      rb.commands.push({
+        index: event.index as number | undefined,
+        label: stepLabelOf(event),
+        name: event.name as string | undefined,
+        session: '',
+        command: (event.command as string | undefined) ?? '',
+        displayed: true,
+        outcome: 'skipped',
+        ...(event.instruction ? { instruction: true } : {}),
+        ...reason,
+      });
+    return;
+  }
+
+  const indexed = typeof event.index === 'number';
+  // Older logs: each displayed / sent command was its own entry.
+  if (
+    !indexed &&
+    (event.type === 'command_displayed' || event.type === 'command_sent')
+  ) {
+    rb.commands.push({
+      session: event.session as string,
+      command: event.command as string,
+      ...(event.type === 'command_displayed'
+        ? {
+            displayed: true,
+            name: event.name as string | undefined,
+            instruction:
+              (event.instruction as boolean | undefined) || undefined,
+          }
+        : {}),
+    });
+    return;
+  }
+
+  const entry = rollbackEntryOf(rb, event);
+  if (!entry) return;
+  switch (event.type) {
+    case 'command_displayed':
+      // The pane the entry was shown for (`tmux pane …:app.0`).
+      if (event.session) entry.session = event.session as string;
+      break;
+    case 'command_sent':
+      entry.sent = true;
+      if (event.session) entry.session = event.session as string;
+      break;
+    case 'pane_captured':
+      entry.output = event.output as string;
+      break;
+    case 'assert_result':
+      entry.verified = event.pass as boolean;
+      // The checklist is kept for entries walked as steps; an older log's
+      // record stays exactly as it was folded then.
+      if (Array.isArray(event.checks) && entry.label !== undefined)
+        entry.verification = foldVerification(entry.verification, event);
+      break;
+    case 'user_input': {
+      const action = event.action as string;
+      const note = (text: string | undefined) => {
+        if (text) entry.notes = [...(entry.notes ?? []), text];
+      };
+      if (action === 'send_to_pane') entry.pasted = true;
+      else if (action === 'enter_sent') entry.enterSent = true;
+      else if (isConfirmAction(action))
+        entry.confirmation = foldConfirmation(entry.confirmation, event);
+      else if (action === 'note' || NEEDS_NOTE_ACTIONS.has(action))
+        note(event.notes as string | undefined);
+      else if (action === 'approved' || action === 'rejected')
+        entry.approval = {
+          approver: event.actor as string,
+          approved: action === 'approved',
+          rationale: event.rationale as string | undefined,
+          timestamp: event.ts,
+        };
+      else if (action === 'override') {
+        entry.verification ??= { pass: false, checks: [] };
+        entry.verification.override = {
+          by: event.actor as string,
+          at: event.ts,
+          reason: (event.reason as string | undefined) || undefined,
+        };
+      } else if (action === 'verify_ok') {
+        entry.verification ??= { pass: true, checks: [] };
+        entry.verification.verifiedBy = event.actor as string;
+        entry.verification.verifiedAt = event.ts;
+      } else if (action === 'paste_not_run')
+        note(
+          `⚠️ Marked done while the pasted command was not run: ${event.command as string}`,
+        );
+      else if (action === 'done_without_run')
+        note('⚠️ Marked done with nothing pasted or run in the attached pane');
+      break;
+    }
+    case 'evidence_captured':
+      entry.evidence = entry.evidence ?? [];
+      entry.evidence.push({
+        id: event.evidence_id as string | undefined,
+        type: event.evidence_type as string,
+        description: event.description as string | undefined,
+        content: event.content as string | undefined,
+        filename: event.filename as string | undefined,
+        path: event.path as string | undefined,
+      });
+      break;
+    case 'evidence_removed':
+      entry.evidence = entry.evidence?.filter(
+        (e) => e.id !== (event.evidence_id as string | undefined),
+      );
+      break;
+    case 'step_complete':
+      if (!entry.section && !entry.outcome) entry.outcome = 'executed';
+      break;
+    case 'condition_answered':
+      entry.condition = {
+        condition: event.condition as string,
+        answer: event.answer === true,
+        by: event.actor as string | undefined,
+        at: event.ts,
+      };
+      break;
+    case 'rollback_step':
+      entry.outcome = event.outcome as RollbackCommandRecord['outcome'];
+      if (typeof event.verified === 'boolean') entry.verified = event.verified;
+      break;
+  }
+}
+
+/**
+ * Fold one verify attempt (an `assert_result` with its full checklist). The
+ * record keeps the FINAL state (latest attempt) plus attempt counts, so a
+ * re-verified or overridden step doesn't render every failure.
+ */
+function foldVerification(
+  previous: StepVerification | undefined,
+  event: SessionEvent,
+): StepVerification {
+  const v = previous ?? { pass: true, checks: [] };
+  const pass = event.pass as boolean;
+  v.pass = pass;
+  v.checks = (event.checks as VerificationCheck[]).map((c) => ({
+    pass: c.pass,
+    actual: c.actual,
+    expected: c.expected,
+    type: c.type,
+  }));
+  v.output = event.output as string | undefined;
+  v.attempts = (v.attempts ?? 0) + 1;
+  v.failedAttempts = (v.failedAttempts ?? 0) + (pass ? 0 : 1);
+  return v;
+}
+
+const isConfirmAction = (action: unknown): boolean =>
+  action === 'confirmed_out_of_band' || action === 'confirm_declined';
+
+/**
+ * Fold a `confirm:` answer. `y` (`confirmed_out_of_band`) sets who/when/result
+ * — the latest wins, as for verification; `n` only counts, and clears nothing
+ * (a step re-confirmed after a re-run keeps its earlier refusals visible).
+ */
+function foldConfirmation(
+  previous: StepConfirmation | undefined,
+  event: SessionEvent,
+): StepConfirmation {
+  const prompt = (event.prompt as string | undefined) ?? previous?.prompt ?? '';
+  if (event.action === 'confirm_declined') {
+    return { ...previous, prompt, declined: (previous?.declined ?? 0) + 1 };
+  }
+  return {
+    prompt,
+    by: event.actor as string | undefined,
+    at: event.ts,
+    result: (event.result as string | undefined) || undefined,
+    declined: previous?.declined,
+  };
 }
 
 /** Convenience wrapper returning just the `StepRecord[]` from `foldEvents`. */

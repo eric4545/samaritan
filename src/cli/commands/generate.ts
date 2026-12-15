@@ -1,16 +1,26 @@
 import { mkdir, writeFile } from 'node:fs/promises';
 import { basename, dirname, join } from 'node:path';
 import { Command } from 'commander';
-import { stepRollbackAnchor, stepRollbackHeadingText } from '../../lib/anchor';
+import {
+  type RollbackAnchors,
+  rollbackAnchors,
+  rollbackLinkFor,
+} from '../../lib/anchor';
 import { renderExpectParts } from '../../lib/assertions';
 import { getBuiltinVariables } from '../../lib/builtin-variables';
+import { conditionManualTexts } from '../../lib/condition';
+import { confirmLine } from '../../lib/confirm';
+import { evidenceLinkUrl } from '../../lib/evidence-input';
 import { createGenerationMetadata } from '../../lib/git-metadata';
 import { buildEffectiveRollback } from '../../lib/global-rollback';
 import { indexToLetters } from '../../lib/letter-sequence';
 import { groupByPhase } from '../../lib/phase-grouping';
-import { hasRollbackContent } from '../../lib/rollback';
+import { hasRollbackContent, rollbackAppliesToEnv } from '../../lib/rollback';
+import { withInheritedSessions } from '../../lib/session-inheritance';
 import {
   mergeStepVariant,
+  resolveDisplayText,
+  resolveOperationVariablesForManual,
   shouldRenderStepForEnvironment,
   substituteExpectVars,
   substituteVariables,
@@ -21,11 +31,19 @@ import {
   generateManualWithMetadata,
   generateSingleEnvManual,
 } from '../../manuals/generator';
+import { generateMinimalManual } from '../../manuals/minimal-generator';
 import { generatePostmortemADFString } from '../../manuals/postmortem-adf-generator';
 import { generatePostmortemConfluence } from '../../manuals/postmortem-confluence';
 import { generatePostmortemMarkdown } from '../../manuals/postmortem-generator';
+import {
+  assertValidTimezone,
+  postmortemWarnings,
+} from '../../manuals/postmortem-shared';
 import type { Step } from '../../models/operation';
-import { parseOperation } from '../../operations/parser';
+import {
+  parseOperation,
+  parseOperationForGroup,
+} from '../../operations/parser';
 import { parsePostmortemFile } from '../../operations/postmortem-parser';
 import { parseRunManifest } from '../../operations/run-manifest-parser';
 
@@ -66,6 +84,10 @@ interface GenerateOptions {
   allEnvs?: boolean;
   outputDir?: string;
   prefix?: string;
+  group?: string;
+  allGroups?: boolean;
+  timezone?: string;
+  minimal?: boolean;
 }
 
 // File extension per output format for --all-envs naming
@@ -99,19 +121,137 @@ ${step.instruction ? `**Instructions**: ${step.instruction}` : ''}
   return out;
 }
 
+/**
+ * `--minimal` renders one environment as plain Markdown: it has no
+ * environment table, evidence or chart, so the flags that add those are
+ * refused rather than silently ignored. Checked once, before `--all-envs` /
+ * `--all-groups` fan out.
+ */
+export function assertMinimalFlags(options: GenerateOptions): void {
+  const format = options.format || 'markdown';
+  if (format !== 'markdown') {
+    throw new Error(
+      `--minimal is a Markdown layout; it cannot be combined with -f ${format}`,
+    );
+  }
+  if (options.gantt)
+    throw new Error('--minimal cannot be combined with --gantt');
+  if (options.run) throw new Error('--minimal cannot be combined with --run');
+}
+
+/**
+ * The one environment a `--minimal` manual renders: `--env`, which must be
+ * declared (the manual promises commands that paste as-is; an unknown name
+ * would resolve nothing and drop every `when:` step, silently), or the only
+ * environment (with none declared, the parser's `default`).
+ */
+export function minimalEnvironment(
+  operation: any,
+  options: GenerateOptions,
+): string {
+  const names: string[] = (operation.environments ?? []).map(
+    (e: any) => e.name,
+  );
+  if (options.env) {
+    if (names.includes(options.env)) return options.env;
+    throw new Error(
+      `Environment '${options.env}' not found in operation. Available: ${names.join(', ')}`,
+    );
+  }
+  if (names.length === 1) return names[0];
+  throw new Error(
+    '--minimal renders one environment: pass --env <name> or --all-envs',
+  );
+}
+
 class DocumentationGenerator {
   async generateManual(
     operationFile: string,
     options: GenerateOptions,
   ): Promise<void> {
+    if (options.minimal) assertMinimalFlags(options);
+
+    // --all-groups: emit the manuals of every group, one directory per group
+    if (options.allGroups) {
+      await this.generateAllGroupManuals(operationFile, options);
+      return;
+    }
+
     // --all-envs: emit one manual per environment defined in the operation
     if (options.allEnvs) {
       await this.generateAllEnvManuals(operationFile, options);
       return;
     }
 
-    const operation = await parseOperation(operationFile);
+    const operation = await parseOperationForGroup(
+      operationFile,
+      options.group,
+    );
     await this.renderManual(operation, operationFile, options);
+  }
+
+  /**
+   * Generate the manuals of every group declared in the operation, each into
+   * its own directory: `<output-dir>/<group>/<base>.<ext>`. Combined with
+   * --all-envs each group directory holds one manual per environment instead.
+   */
+  private async generateAllGroupManuals(
+    operationFile: string,
+    options: GenerateOptions,
+  ): Promise<void> {
+    if (options.group) {
+      throw new Error('Use either --group <name> or --all-groups, not both');
+    }
+    if (options.output) {
+      throw new Error(
+        '--all-groups writes one directory per group; use --output-dir instead of --output',
+      );
+    }
+    const groups = (await parseOperation(operationFile)).groups ?? [];
+    if (groups.length === 0) {
+      throw new Error(
+        `No groups defined in ${operationFile}; --all-groups needs a top-level 'groups:'`,
+      );
+    }
+    const format = options.format || 'markdown';
+    const ext = FORMAT_EXTENSIONS[format];
+    if (!ext) {
+      throw new Error(
+        `--all-groups does not support format '${format}'. Supported: ${Object.keys(
+          FORMAT_EXTENSIONS,
+        ).join(', ')}`,
+      );
+    }
+    const base = options.prefix || basename(operationFile, '.yaml');
+    const outputDir = options.outputDir || '.';
+
+    for (const group of groups) {
+      const groupDir = join(outputDir, group.name);
+      const groupOptions: GenerateOptions = {
+        ...options,
+        allGroups: false,
+        group: group.name,
+      };
+      if (options.allEnvs) {
+        await this.generateAllEnvManuals(operationFile, {
+          ...groupOptions,
+          outputDir: groupDir,
+        });
+        continue;
+      }
+      const operation = await parseOperation(operationFile, {
+        group: group.name,
+      });
+      await this.renderManual(operation, operationFile, {
+        ...groupOptions,
+        output: join(groupDir, `${base}${ext}`),
+      });
+    }
+    console.log(
+      `✅ Generated manuals for ${groups.length} group(s): ${groups
+        .map((g) => g.name)
+        .join(', ')}`,
+    );
   }
 
   /**
@@ -123,19 +263,29 @@ class DocumentationGenerator {
     options: GenerateOptions,
   ): Promise<void> {
     const format = options.format || 'markdown';
+    if (options.timezone) assertValidTimezone(options.timezone);
     const pm = parsePostmortemFile(postmortemFile);
     const postmortemDir = dirname(postmortemFile);
+    const renderOptions = { timezone: options.timezone };
+
+    for (const warning of postmortemWarnings(pm, options.timezone)) {
+      console.warn(`⚠️  ${warning}`);
+    }
 
     let content: string;
     switch (format) {
       case 'confluence':
-        content = generatePostmortemConfluence(pm, postmortemDir);
+        content = generatePostmortemConfluence(
+          pm,
+          postmortemDir,
+          renderOptions,
+        );
         break;
       case 'adf':
-        content = generatePostmortemADFString(pm, postmortemDir);
+        content = generatePostmortemADFString(pm, postmortemDir, renderOptions);
         break;
       case 'markdown':
-        content = generatePostmortemMarkdown(pm, postmortemDir);
+        content = generatePostmortemMarkdown(pm, postmortemDir, renderOptions);
         break;
       default:
         throw new Error(
@@ -204,10 +354,19 @@ class DocumentationGenerator {
     operationFile: string,
     options: GenerateOptions,
   ): Promise<void> {
-    if (options.resolveVars) {
-      operation = this.injectBuiltinVariables(operation);
-    }
+    const minimalEnv = options.minimal
+      ? minimalEnvironment(operation, options)
+      : undefined;
+    // A minimal manual's commands paste as-is: variables always resolve.
+    if (minimalEnv)
+      options = { ...options, env: minimalEnv, resolveVars: true };
     const targetEnv = getTargetEnvironment(options);
+    if (options.resolveVars) {
+      operation = resolveOperationVariablesForManual(
+        this.injectBuiltinVariables(operation),
+        targetEnv,
+      );
+    }
     const envSuffix = targetEnv ? ` (${targetEnv})` : '';
     const format = options.format || 'markdown';
     console.log(
@@ -246,6 +405,15 @@ class DocumentationGenerator {
         );
         break;
       default:
+        if (minimalEnv) {
+          await this.generateMinimalMarkdownManual(
+            operation,
+            operationName,
+            minimalEnv,
+            options.output,
+          );
+          break;
+        }
         await this.generateMarkdownManual(
           operation,
           operationFile,
@@ -272,7 +440,10 @@ class DocumentationGenerator {
     operationFile: string,
     options: GenerateOptions,
   ): Promise<void> {
-    const operation = await parseOperation(operationFile);
+    const operation = await parseOperationForGroup(
+      operationFile,
+      options.group,
+    );
     const environments = operation.environments || [];
     if (environments.length === 0) {
       throw new Error(
@@ -379,6 +550,22 @@ class DocumentationGenerator {
     console.log(`✅ Manual generated: ${outputFile}`);
   }
 
+  /**
+   * `--minimal`: no metadata, run manifest or chart to gather. Its own
+   * default path, so it never overwrites the `--env` manual.
+   */
+  private async generateMinimalMarkdownManual(
+    operation: any,
+    operationName: string,
+    env: string,
+    output?: string,
+  ): Promise<void> {
+    const outputFile = output || `manuals/${operationName}-${env}-minimal.md`;
+    await mkdir(dirname(outputFile), { recursive: true });
+    await writeFile(outputFile, generateMinimalManual(operation, env));
+    console.log(`✅ Manual generated: ${outputFile}`);
+  }
+
   private async generateConfluenceManual(
     operation: any,
     operationName: string,
@@ -480,7 +667,10 @@ class DocumentationGenerator {
   ): Promise<void> {
     console.log(`📚 Generating documentation for: ${operationFile}`);
 
-    const operation = await parseOperation(operationFile);
+    const operation = await parseOperationForGroup(
+      operationFile,
+      options.group,
+    );
     const operationName = basename(operationFile, '.yaml');
 
     switch (options.format) {
@@ -664,6 +854,7 @@ ${step.instruction}`
 ${step.timeout ? `**Timeout**: ${step.timeout}s` : ''}
 ${step.estimated_duration ? `**Estimated Duration**: ${step.estimated_duration}s` : ''}
 ${step.evidence?.required ? `**Evidence Required**: ${step.evidence.types?.join(', ') || 'Yes'}` : ''}
+${confirmLine(step.confirm) ? `**${confirmLine(step.confirm)}**` : ''}
 ${step.continue_on_error ? `**Continue on Error**: Yes` : ''}
 
 ${(() => {
@@ -768,7 +959,10 @@ ${operation.rollback.conditions?.length ? `**Conditions**: ${operation.rollback.
   ): Promise<void> {
     console.log(`📅 Generating schedule for: ${operationFile}`);
 
-    const operation = await parseOperation(operationFile);
+    const operation = await parseOperationForGroup(
+      operationFile,
+      options.group,
+    );
     const schedule = this.createGanttSchedule(operation);
     const outputFile =
       options.output ||
@@ -901,12 +1095,14 @@ function collectAllStepsWithTimelineForConfluence(steps: any[]): any[] {
 
 // Export as standalone function for testing
 export function generateConfluenceContent(
-  operation: any,
+  authored: any,
   resolveVars: boolean = false,
   includeGantt: boolean = false,
   targetEnvironment?: string,
   operationDir?: string,
 ): string {
+  // A sub-step with no `session:` shows its nearest ancestor's.
+  const operation = withInheritedSessions(authored);
   // Filter environments if specified
   let environments = operation.environments;
   if (targetEnvironment) {
@@ -932,8 +1128,12 @@ export function generateConfluenceContent(
   // When aggregate_step_rollbacks is on, per-step rollbacks are centralized in
   // the Rollback Plan (with {anchor} jump targets) and inline rollbacks collapse
   // to jump-links into it.
+  // One anchor table for the inline links AND the Plan's {anchor} targets.
+  const rollbackLinks = rollbackAnchors(filteredOperation.steps);
   const aggregateRollbacks =
-    operation.rollback?.aggregate_step_rollbacks === true;
+    operation.rollback?.aggregate_step_rollbacks === true
+      ? rollbackLinks
+      : undefined;
 
   // Use Confluence emoticons instead of Unicode emojis for better compatibility
   const phaseIcons = {
@@ -1064,6 +1264,8 @@ export function generateConfluenceContent(
           else {
             content += `\n[View ${evidenceResult.type}|${evidenceResult.file}]`;
           }
+        } else if (evidenceLinkUrl(evidenceResult)) {
+          content += `\n[${evidenceLinkUrl(evidenceResult)}]`;
         } else if (evidenceResult.content) {
           // Inline content - render in code block
           const language =
@@ -1371,6 +1573,11 @@ ${filteredOperation.environments
           stepInfo += `\n(i) PIC: [~${escapeConfluenceMacros(step.pic)}]`;
         if (step.reviewer)
           stepInfo += `\n(/) Reviewer: [~${escapeConfluenceMacros(step.reviewer)}]`;
+        const confirmText = confirmLine(step.confirm, (t) =>
+          resolveStepName(t, step.variables),
+        );
+        if (confirmText)
+          stepInfo += `\n(?) ${escapeConfluenceMacros(confirmText)}`;
         if (step.timeline)
           stepInfo += `\n(time) Timeline: ${escapeConfluenceMacros(formatTimelineForDisplay(step.timeline))}`;
         if (step.needs && step.needs.length > 0)
@@ -1383,6 +1590,8 @@ ${filteredOperation.environments
           stepInfo += `\n(flag) Tickets: ${escapeConfluenceMacros(Array.isArray(step.ticket) ? step.ticket.join(', ') : step.ticket)}`;
         if (step.if)
           stepInfo += `\n(?) Condition: ${escapeConfluenceMacros(step.if)}`;
+        const { ask: stepAsk } = conditionManualTexts(step);
+        if (stepAsk) stepInfo += `\n(?) ${escapeConfluenceMacros(stepAsk)}`;
 
         // Add evidence metadata (not environment-specific) to step column
         if (step.evidence) {
@@ -1561,7 +1770,8 @@ ${filteredOperation.environments
         if (aggregateRollbacks && stepRollbacks.length > 0) {
           // Collapse the inline block to a single jump-link into the bottom
           // Rollback Plan (the {anchor} target lives there).
-          content += `\n(<) *Rollback:* [${stepRollbackHeadingText(step)} |#${stepRollbackAnchor(step)}]\n\n`;
+          const link = rollbackLinkFor(aggregateRollbacks, step);
+          content += `\n(<) *Rollback:* [${link.heading} |#${link.anchor}]\n\n`;
           tableOpen = false;
           return;
         }
@@ -1599,6 +1809,7 @@ ${filteredOperation.environments
   const globalRollbackSteps = buildEffectiveRollback(
     filteredOperation.rollback,
     filteredOperation.steps,
+    rollbackLinks,
   );
   if (filteredOperation.rollback && globalRollbackSteps.length > 0) {
     content += `h2. (<) Rollback Procedures
@@ -1613,10 +1824,17 @@ ${filteredOperation.rollback.conditions?.length ? `*Conditions*: ${filteredOpera
 || Step || ${filteredOperation.environments.map((e: any) => `${e.name} ||`).join(' ')}
 `;
 
-    const buildRollbackCells = (rollbackStep: any): string[] => {
+    const buildRollbackCells = (authoredStep: any): string[] => {
       const rollbackCells: string[] = [];
 
       filteredOperation.environments.forEach((env: any) => {
+        // `when:` at every level: an entry for other environments has
+        // nothing in this environment's cell.
+        const rollbackStep = authoredStep;
+        if (!rollbackAppliesToEnv(rollbackStep, env.name)) {
+          rollbackCells.push('-');
+          return;
+        }
         let cellContent = '';
 
         // Get rollback options (defaults)
@@ -1704,6 +1922,23 @@ ${filteredOperation.rollback.conditions?.length ? `*Conditions*: ${filteredOpera
           }
         }
 
+        const rollbackConditions = conditionManualTexts(rollbackStep, (t) =>
+          resolveVars ? substituteVariables(t, env.variables || {}, {}) : t,
+        );
+        for (const line of [
+          rollbackConditions.condition,
+          rollbackConditions.ask,
+        ]) {
+          if (line)
+            cellContent += `${cellContent ? '\n' : ''}(?) ${escapeConfluenceMacros(line)}`;
+        }
+        const rollbackConfirm = confirmLine(rollbackStep.confirm, (t) =>
+          resolveVars ? substituteVariables(t, env.variables || {}, {}) : t,
+        );
+        if (rollbackConfirm) {
+          cellContent += `${cellContent ? '\n' : ''}* [ ] ${escapeConfluenceMacros(rollbackConfirm)}`;
+        }
+
         // Process rollback pic/reviewer sign-off
         if (rollbackStep.pic || rollbackStep.reviewer) {
           const sep = cellContent ? '\n' : '';
@@ -1748,7 +1983,7 @@ ${filteredOperation.rollback.conditions?.length ? `*Conditions*: ${filteredOpera
     const emittedAnchors = new Set<string>();
     const emitRollbackRow = (rollbackStep: any, label: string): void => {
       const namedLabel = rollbackStep.name
-        ? `${label}: ${rollbackStep.name}`
+        ? `${label}: ${resolveDisplayText(rollbackStep.name, resolveVars, operation.common_variables, rollbackStep.variables)}`
         : label;
       // Prepend the {anchor} macro once per source step so inline jump-links
       // resolve to this folded entry.
@@ -1829,7 +2064,12 @@ function renderInlineRollback(
   // Build one rollback step's cell content for an env, recursing into nested
   // sub_steps (rendered inline within the same cell). `bare` skips the fallback
   // dash so empty sub-steps are omitted.
-  const buildCell = (rb: any, env: any, bare = false): string => {
+  const buildCell = (authored: any, env: any, bare = false): string => {
+    // `when:` at every level: an entry for other environments has nothing in
+    // this environment's cell (a nested one is skipped by the recursion,
+    // keeping its siblings' numbers).
+    const rb = authored;
+    if (!rollbackAppliesToEnv(rb, env.name)) return bare ? '' : '-';
     let cellContent = '';
 
     const substituteVars = rb?.options?.substitute_vars ?? true;
@@ -1896,6 +2136,24 @@ function renderInlineRollback(
         cellContent += `${sep}*Expected:*`;
         for (const p of parts) cellContent += `\n* [ ] _${p}_`;
       }
+    }
+
+    const rbConditions = conditionManualTexts(rb ?? {}, (t) =>
+      resolveVars && (rb.options?.substitute_vars ?? true)
+        ? substituteVariables(t, env.variables || {}, stepVariables)
+        : t,
+    );
+    for (const line of [rbConditions.condition, rbConditions.ask]) {
+      if (line)
+        cellContent += `${cellContent ? '\n' : ''}(?) ${escapeConfluenceMacros(line)}`;
+    }
+    const rbConfirm = confirmLine(rb?.confirm, (t) =>
+      resolveVars && (rb.options?.substitute_vars ?? true)
+        ? substituteVariables(t, env.variables || {}, stepVariables)
+        : t,
+    );
+    if (rbConfirm) {
+      cellContent += `${cellContent ? '\n' : ''}* [ ] ${escapeConfluenceMacros(rbConfirm)}`;
     }
 
     if (rb?.pic || rb?.reviewer) {
@@ -1993,7 +2251,7 @@ function addConfluenceSubStepRows(
   formatTimelineForDisplay: (timeline: any) => string,
   operationDir?: string,
   commonVariables?: Record<string, any>,
-  linkRollbacks = false,
+  linkRollbacks?: RollbackAnchors,
 ): string {
   // Resolve ${VAR} placeholders in sub-step names against common variables +
   // the sub-step's own variables when --resolve-vars is set. MUST run BEFORE
@@ -2054,6 +2312,11 @@ function addConfluenceSubStepRows(
       subStepInfo += `\n(i) PIC: [~${escapeConfluenceMacros(subStep.pic)}]`;
     if (subStep.reviewer)
       subStepInfo += `\n(/) Reviewer: [~${escapeConfluenceMacros(subStep.reviewer)}]`;
+    const subConfirmText = confirmLine(subStep.confirm, (t) =>
+      resolveSubStepName(t, subStep.variables),
+    );
+    if (subConfirmText)
+      subStepInfo += `\n(?) ${escapeConfluenceMacros(subConfirmText)}`;
     if (subStep.timeline)
       subStepInfo += `\n(time) Timeline: ${escapeConfluenceMacros(formatTimelineForDisplay(subStep.timeline))}`;
     if (subStep.needs && subStep.needs.length > 0)
@@ -2066,6 +2329,9 @@ function addConfluenceSubStepRows(
       subStepInfo += `\n(flag) Tickets: ${escapeConfluenceMacros(Array.isArray(subStep.ticket) ? subStep.ticket.join(', ') : subStep.ticket)}`;
     if (subStep.if)
       subStepInfo += `\n(?) Condition: ${escapeConfluenceMacros(subStep.if)}`;
+    const { ask: subStepAsk } = conditionManualTexts(subStep);
+    if (subStepAsk)
+      subStepInfo += `\n(?) ${escapeConfluenceMacros(subStepAsk)}`;
 
     // Add evidence metadata (not environment-specific) to step column
     if (subStep.evidence) {
@@ -2231,7 +2497,8 @@ function addConfluenceSubStepRows(
       const subRollbacks = (subStep.rollback ?? []).filter(hasRollbackContent);
       if (linkRollbacks && subRollbacks.length > 0) {
         // Collapse the inline block to a jump-link into the bottom Rollback Plan.
-        content += `\n(<) *Rollback:* [${stepRollbackHeadingText(subStep)} |#${stepRollbackAnchor(subStep)}]\n\n`;
+        const link = rollbackLinkFor(linkRollbacks, subStep);
+        content += `\n(<) *Rollback:* [${link.heading} |#${link.anchor}]\n\n`;
         return;
       }
       subRollbacks.forEach((subRb: any, subRbIndex: number) => {
@@ -2281,12 +2548,20 @@ generateCommand
     'Generate one manual per environment defined in the operation',
   )
   .option(
+    '-g, --group <group>',
+    'Generate for one group of an operation that defines groups',
+  )
+  .option(
+    '--all-groups',
+    'Generate the manuals of every group, each in its own directory under --output-dir',
+  )
+  .option(
     '--output-dir <dir>',
-    'Directory for --all-envs output (default: current directory)',
+    'Directory for --all-envs / --all-groups output (default: current directory)',
   )
   .option(
     '--prefix <name>',
-    'Base filename for --all-envs output (default: operation file name); env name is appended as suffix',
+    'Base filename for --all-envs / --all-groups output (default: operation file name); env name is appended as suffix',
   )
   .option(
     '--resolve-vars',
@@ -2296,6 +2571,10 @@ generateCommand
   .option(
     '--run <manifest>',
     'Path to a run manifest YAML to overlay run-specific evidence',
+  )
+  .option(
+    '--minimal',
+    'Plain Markdown for one environment (--env or --all-envs): a "# <number>. <name>" heading per step, raw commands with variables resolved, "### expect" and "### note" lines, non-shell code blocks (messages, queries) kept fenced; no tables or metadata',
   )
   .action(async (operation: string, options: GenerateOptions) => {
     try {
@@ -2317,6 +2596,10 @@ generateCommand
     'markdown',
   )
   .option('-e, --env <environment>', 'Generate for specific environment')
+  .option(
+    '-g, --group <group>',
+    'Generate for one group of an operation that defines groups',
+  )
   .option(
     '--resolve-vars',
     'Resolve variables to actual values instead of showing placeholders',
@@ -2340,12 +2623,19 @@ generateCommand
     'Output format (markdown, confluence, adf)',
     'markdown',
   )
+  .option(
+    '--timezone <tz>',
+    'Show every timestamp in this IANA time zone, e.g. Asia/Tokyo (default: UTC)',
+  )
   .action(async (postmortem: string, options: GenerateOptions) => {
     try {
       const generator = new DocumentationGenerator();
       await generator.generatePostmortem(postmortem, options);
     } catch (error: any) {
       console.error(`❌ Failed to generate postmortem: ${error.message}`);
+      for (const e of error.errors ?? []) {
+        console.error(`   ${e.field}: ${e.message}`);
+      }
       process.exit(1);
     }
   });
@@ -2354,6 +2644,10 @@ generateCommand
   .command('schedule <operation>')
   .description('Generate execution timeline and Gantt chart')
   .option('-o, --output <file>', 'Output file path')
+  .option(
+    '-g, --group <group>',
+    'Generate for one group of an operation that defines groups',
+  )
   .action(async (operation: string, options: GenerateOptions) => {
     try {
       const generator = new DocumentationGenerator();

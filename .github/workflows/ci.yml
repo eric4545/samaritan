@@ -38,6 +38,8 @@ jobs:
         npm start -- --help
         npm start -- validate examples/deployment.yaml
         npm start -- generate manual examples/deployment.yaml -o /tmp/test-manual.md
+        npm start -- lint $(find examples -name '*.yaml' -not -path 'examples/postmortems/*' -not -path 'examples/common/*' -not -path 'examples/environments/*' -not -path 'examples/templates/*' -not -path 'examples/lint/presets/*' -not -name 'samaritan.config.yaml')
+        npm start -- run examples/mock-run-expect.yaml --mock -e staging --fail-on-skipped
 
     - name: Upload test results
       uses: actions/upload-artifact@v7
@@ -120,6 +122,33 @@ jobs:
     - name: Run linting
       run: npx @biomejs/biome check .
 
+  # Lean proofs of the core algorithms (formal/). `lake build` fails if any
+  # proof breaks; the vectors must be what the proved models compute, and
+  # `npm test` (tests/formal/) checks the TypeScript against them.
+  formal:
+    name: Formal proofs (Lean)
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v5
+
+    - name: Install elan (the toolchain comes from formal/lean-toolchain)
+      run: |
+        curl -sSfL https://raw.githubusercontent.com/leanprover/elan/v4.5.0/elan-init.sh -o /tmp/elan-init.sh
+        sh /tmp/elan-init.sh -y --default-toolchain none
+        echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
+
+    - name: Check the proofs
+      working-directory: formal
+      run: lake build
+
+    - name: Vectors are up to date
+      working-directory: formal
+      run: |
+        lake exe vectors
+        git diff --exit-code -- vectors/
+
   validate-examples:
     runs-on: ubuntu-latest
 
@@ -147,7 +176,12 @@ jobs:
       run: |
         for file in examples/*.yaml; do
           echo "Generating manual for $file"
-          npm start -- generate manual "$file" -o "/tmp/$(basename "$file" .yaml)-manual.md"
+          # An operation with `groups:` is several runbooks: generate them all.
+          if grep -q '^groups:' "$file"; then
+            npm start -- generate manual "$file" --all-groups --output-dir "/tmp/$(basename "$file" .yaml)-manuals"
+          else
+            npm start -- generate manual "$file" -o "/tmp/$(basename "$file" .yaml)-manual.md"
+          fi
         done
 
     - name: Test postmortem generation for all postmortem examples
@@ -175,11 +209,14 @@ jobs:
     - name: Install dependencies
       run: npm ci
 
+    # Production dependencies only: what `npm install samaritan` installs.
+    # devDependencies (the docs site's vitepress/vite chain, test tooling) are
+    # not shipped, so an advisory there must not block every merge.
     - name: Run security audit
-      run: npm audit --audit-level=moderate
+      run: npm audit --omit=dev --audit-level=moderate
 
     - name: Check for vulnerabilities
-      run: npx audit-ci --moderate
+      run: npx audit-ci --moderate --skip-dev
 
   build-test:
     name: Test Build Process

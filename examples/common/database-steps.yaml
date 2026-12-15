@@ -12,8 +12,9 @@ steps:
     evidence:
       required: true
       types: ["command_output"]
-    env:
-      PGPASSWORD: "${DB_PASSWORD}"
+    instruction: |
+      Set `PGPASSWORD` in the pane first, from your secret store. It is not
+      in this file: samaritan pastes commands, it never runs them.
     
   - name: database-restore
     type: automatic  
@@ -25,14 +26,15 @@ steps:
           < ${BACKUP_FILE}
       else
         echo "Error: Backup file ${BACKUP_FILE} not found"
-        exit 1
+        false
       fi
     timeout: 1200
     evidence:
       required: true
       types: ["command_output"]
-    env:
-      PGPASSWORD: "${DB_PASSWORD}"
+    instruction: |
+      Set `PGPASSWORD` in the pane first, from your secret store. It is not
+      in this file: samaritan pastes commands, it never runs them.
       
   - name: database-migrate
     type: automatic
@@ -56,5 +58,6 @@ steps:
     evidence:
       required: true
       types: ["command_output"]
-    env:
-      PGPASSWORD: "${DB_PASSWORD}"
+    instruction: |
+      Set `PGPASSWORD` in the pane first, from your secret store. It is not
+      in this file: samaritan pastes commands, it never runs them.

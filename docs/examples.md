@@ -1,6 +1,6 @@
 # Examples
 
-Worked operations. Every file under `examples/` is validated in CI, so these are copy-ready starting points.
+Worked operations. Every file under `examples/` is validated and lint-clean in CI (`samaritan lint` reports nothing, also inside the files they include), so these are copy-ready starting points.
 
 ## Simple Database Backup
 
@@ -95,7 +95,7 @@ steps:
     type: manual
     instruction: |
       Clear Redis cache:
-      1. Connect to Redis: redis-cli -h cache.company.com
+      1. Connect to Redis: redis-cli -h cache.example.com
       2. Run: FLUSHALL
       3. Confirm with: INFO keyspace
     evidence:

@@ -42,12 +42,36 @@ function fixturePath(name: string): string {
     tmuxSessionName:
       'tests/fixtures/operations/features/e2e-tmux-session-name.yaml',
     runVariants: 'tests/fixtures/operations/features/run-variants.yaml',
+    rerunStep: 'tests/fixtures/operations/features/rerun-step.yaml',
+    substepSessionInherit:
+      'tests/fixtures/operations/features/substep-session-inherit.yaml',
   };
   return resolve(map[name]);
 }
 
 const CLI = 'node_modules/.bin/tsx';
 const INDEX = 'src/cli/index.ts';
+
+/**
+ * Pipe timed keystrokes (`keys`, a bash command list) into `samaritan <argv>`.
+ * The CLI argv reaches bash as positional parameters ("$@"), never spliced
+ * into the script text, so paths are not re-parsed by the shell. With `tty`,
+ * the CLI runs under `script` (a pseudo-terminal); its command string is
+ * rebuilt with `printf %q` so each argument stays one word.
+ */
+function feedKeys(keys: string, argv: string[], tty = false) {
+  const sink = tty
+    ? `script -qec "$(printf '%q ' "$@")" /dev/null`
+    : 'timeout 20 "$@"';
+  return spawnSync(
+    'bash',
+    ['-c', `(${keys}) | ${sink}`, 'bash', CLI, INDEX, ...argv],
+    {
+      encoding: 'utf8',
+      timeout: 30_000,
+    },
+  );
+}
 
 function runCli(
   args: string[],
@@ -145,6 +169,143 @@ describe('run command: dry-run semantics', () => {
       !combined.includes('samaritan resume'),
       'dry-run must not suggest "samaritan resume"',
     );
+  });
+
+  it('dry-run prints what each step would execute, variables resolved', () => {
+    const fixture = fixturePath('deploymentTest');
+    const result = runCli(['run', fixture, '--env', 'staging', '--dry-run']);
+    assert.strictEqual(result.status, 0);
+    assert.match(result.stdout, /\[dry-run\] Would execute: /);
+    const plan = result.stdout.slice(result.stdout.indexOf('📝 Plan'));
+    const executeLines = plan
+      .split('\n')
+      .filter((l) => l.includes('[dry-run] Would execute:'));
+    assert.ok(executeLines.length > 0, 'at least one command is shown');
+    for (const line of executeLines) {
+      if (line.includes('${'))
+        assert.ok(
+          plan.includes('unresolved:'),
+          `a \${VAR} left in a command is flagged: ${line}`,
+        );
+    }
+  });
+
+  it('dry-run never claims the operation completed', () => {
+    const fixture = fixturePath('deploymentTest');
+    const result = runCli(['run', fixture, '--env', 'staging', '--dry-run']);
+    assert.ok(!result.stdout.includes('Operation completed successfully'));
+    assert.ok(!result.stdout.includes('not yet implemented'));
+  });
+
+  it('dry-run: a sub-step shows the session it inherits from its parent', () => {
+    const fixture = fixturePath('substepSessionInherit');
+    const result = runCli(['run', fixture, '--env', 'staging', '--dry-run']);
+    assert.strictEqual(result.status, 0);
+    assert.match(
+      result.stdout,
+      /Step 1\.1 {2}Check identity {2}\[automatic\] · session ops/,
+    );
+    assert.match(
+      result.stdout,
+      /Step 1\.2 {2}Record local time .*· session local/,
+    );
+    assert.match(result.stdout, /Step 1\.3\.1 {2}List buckets .*· session ops/);
+  });
+
+  it('dry-run reports what validate finds and what it did not check', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'samaritan-dryrun-'));
+    try {
+      const file = join(dir, 'defects.yaml');
+      writeFileSync(
+        file,
+        [
+          'name: Dry Run Defects',
+          'version: 1.0.0',
+          'description: Defects a dry run must not hide.',
+          'environments:',
+          '  - name: staging',
+          '    description: Staging',
+          '    variables:',
+          '      NAMESPACE: staging',
+          'steps:',
+          '  - name: Restart',
+          '    type: automatic',
+          '    command: kubectl rollout restart deploy/${APP_NAME} -n ${NAMESPACE}',
+          '    expect:',
+          '      matches: "^restarted$x"',
+          '',
+        ].join('\n'),
+      );
+      const result = runCli(['run', file, '--env', 'staging', '--dry-run']);
+      assert.strictEqual(result.status, 0, 'warnings do not fail, as validate');
+      const out = result.stdout;
+      assert.ok(
+        out.includes(
+          '[dry-run] Would execute: kubectl rollout restart deploy/${APP_NAME} -n staging',
+        ),
+      );
+      assert.ok(out.includes('unresolved: ${APP_NAME}'));
+      assert.match(out, /APP_NAME/);
+      assert.match(out, /"\$x" is compared literally/);
+      assert.ok(out.includes('What this dry run checked'));
+      assert.match(out, /Not checked: that any command succeeds/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('dry-run leaves no saved session behind (sessions --all does not list it)', () => {
+    const home = mkdtempSync(join(tmpdir(), 'samaritan-dryrun-home-'));
+    try {
+      const env = { ...process.env, HOME: home };
+      const fixture = fixturePath('deploymentTest');
+      const run = spawnSync(
+        CLI,
+        [INDEX, 'run', fixture, '--env', 'staging', '--dry-run'],
+        { encoding: 'utf8', env, timeout: 15_000 },
+      );
+      assert.strictEqual(run.status, 0);
+      assert.match(run.stdout, /dry run: not saved/);
+      const list = spawnSync(CLI, [INDEX, 'sessions', '--all'], {
+        encoding: 'utf8',
+        env,
+        timeout: 15_000,
+      });
+      assert.ok(
+        !/completed/.test(list.stdout),
+        `a dry run must not be listed as a completed run:\n${list.stdout}`,
+      );
+    } finally {
+      rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  it('dry-run exits 1 when validate finds an error', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'samaritan-dryrun-'));
+    try {
+      const file = join(dir, 'dup-ids.yaml');
+      writeFileSync(
+        file,
+        [
+          'name: Duplicate Ids',
+          'version: 1.0.0',
+          'description: Two steps share an id.',
+          'environments:',
+          '  - name: staging',
+          '    description: Staging',
+          'steps:',
+          '  - { name: One, id: check, type: automatic, command: echo one }',
+          '  - { name: Two, id: check, type: automatic, command: echo two }',
+          '',
+        ].join('\n'),
+      );
+      const result = runCli(['run', file, '--env', 'staging', '--dry-run']);
+      assert.strictEqual(result.status, 1);
+      assert.match(result.stdout, /❌ Errors:/);
+      assert.match(result.stdout, /1 error\(s\)/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('generate manual guidance does not show <operation.yaml> placeholder', () => {
@@ -250,10 +411,16 @@ describe('run command: interactive mode', () => {
 // ─── Manual-step note/evidence/verify actions ────────────────────────────────
 
 describe('run command: manual-step note/evidence/verify actions', () => {
-  it('manual step prompt offers [n] note and [e] evidence actions', () => {
+  it('manual step prompt offers [n] note and [e] evidence actions (under ?)', () => {
     const fixture = fixturePath('manualStepActions');
-    const result = runCli(['run', fixture, '--env', 'default'], {
+    const plain = runCli(['run', fixture, '--env', 'default'], {
       input: 'abort\n',
+    });
+    const bar = plain.stdout + plain.stderr;
+    assert.ok(bar.includes('more'), 'the compact bar offers ? more');
+    assert.ok(!bar.includes('note'), 'note is tucked behind ?');
+    const result = runCli(['run', fixture, '--env', 'default'], {
+      input: '?\nabort\n',
     });
     const combined = result.stdout + result.stderr;
     assert.ok(combined.includes('note'), 'should offer a note action');
@@ -335,7 +502,7 @@ describe('run command: manual-step note/evidence/verify actions', () => {
       'should warn that verify needs an attached capture',
     );
     assert.ok(
-      !combined.includes('re-verify') && !combined.includes('more'),
+      !combined.includes('re-verify') && !combined.includes('m=more'),
       'failure menu hints must not appear without a captured outcome',
     );
   });
@@ -451,7 +618,7 @@ describe('run command: evidence-required gate', () => {
     );
     const combined = stdout + stderr;
     assert.ok(
-      combined.includes('📎 Evidence captured'),
+      combined.includes('📎 Evidence recorded: text, 1 line'),
       `should confirm evidence capture; output:\n${combined.slice(-1200)}`,
     );
     assert.ok(
@@ -514,10 +681,11 @@ describe('run command: sidecar verify UX (--attach + tmux)', () => {
     process.platform === 'linux' &&
     spawnSync('tmux', ['-V'], { encoding: 'utf8' }).status === 0;
 
-  // Pre-populate a detached tmux pane with output, then attach samaritan to
-  // it and press [v] to verify. The pane echoes its output shortly after
-  // creation so it's present in the pipe-pane capture by the time samaritan
-  // reaches the [v] prompt (~3s in).
+  // A detached tmux pane prints `paneOutput`; samaritan attaches to it and
+  // [v] verifies. The pane REPEATS the line every 0.2s: [v] judges only what
+  // the pipe captured since the step started, and a single echo at a fixed
+  // time raced the CLI start-up. On a busy runner the echo landed before the
+  // attach, [v] saw "Nothing captured" and FAILed with no `missing:` line.
   function withTmuxPane(
     paneOutput: string,
     run: (target: string) => { stdout: string; stderr: string },
@@ -533,7 +701,7 @@ describe('run command: sidecar verify UX (--attach + tmux)', () => {
       '200',
       '-y',
       '50',
-      `sleep 1.5 && echo '${paneOutput}' && sleep 30`,
+      `while :; do echo '${paneOutput}'; sleep 0.2; done`,
     ]);
     try {
       return run(target);
@@ -552,11 +720,10 @@ describe('run command: sidecar verify UX (--attach + tmux)', () => {
       const { stdout, stderr } = withTmuxPane(
         'deployment "web" successfully rolled out',
         (target) => {
-          const cmd = `(sleep 3; printf 'v\\n'; sleep 1; printf 'abort\\n') | timeout 20 node_modules/.bin/tsx src/cli/index.ts run ${fixture} --env default --attach ${target}`;
-          const result = spawnSync('bash', ['-c', cmd], {
-            encoding: 'utf8',
-            timeout: 30_000,
-          });
+          const result = feedKeys(
+            `sleep 3; printf 'v\\n'; sleep 1; printf 'abort\\n'`,
+            ['run', fixture, '--env', 'default', '--attach', target],
+          );
           return { stdout: result.stdout ?? '', stderr: result.stderr ?? '' };
         },
       );
@@ -588,11 +755,10 @@ describe('run command: sidecar verify UX (--attach + tmux)', () => {
       const { stdout, stderr } = withTmuxPane(
         'deployment still progressing...',
         (target) => {
-          const cmd = `(sleep 3; printf 'v\\n'; sleep 1; printf '\\n'; sleep 1; printf 'abort\\n') | timeout 20 node_modules/.bin/tsx src/cli/index.ts run ${fixture} --env default --attach ${target}`;
-          const result = spawnSync('bash', ['-c', cmd], {
-            encoding: 'utf8',
-            timeout: 30_000,
-          });
+          const result = feedKeys(
+            `sleep 3; printf 'v\\n'; sleep 1; printf '\\n'; sleep 1; printf 'abort\\n'`,
+            ['run', fixture, '--env', 'default', '--attach', target],
+          );
           return { stdout: result.stdout ?? '', stderr: result.stderr ?? '' };
         },
       );
@@ -624,11 +790,10 @@ describe('run command: sidecar verify UX (--attach + tmux)', () => {
         'deployment still progressing...',
         (target) => {
           // v → verify fails → menu; c → copy command + re-render menu; Enter → stop; abort.
-          const cmd = `(sleep 3; printf 'v\\n'; sleep 1; printf 'c\\n'; sleep 1; printf '\\n'; sleep 1; printf 'abort\\n') | timeout 20 node_modules/.bin/tsx src/cli/index.ts run ${fixture} --env default --attach ${target}`;
-          const result = spawnSync('bash', ['-c', cmd], {
-            encoding: 'utf8',
-            timeout: 30_000,
-          });
+          const result = feedKeys(
+            `sleep 3; printf 'v\\n'; sleep 1; printf 'c\\n'; sleep 1; printf '\\n'; sleep 1; printf 'abort\\n'`,
+            ['run', fixture, '--env', 'default', '--attach', target],
+          );
           return { stdout: result.stdout ?? '', stderr: result.stderr ?? '' };
         },
       );
@@ -875,7 +1040,7 @@ describe('run command: sidecar mode', () => {
     // rendered nothing runnable in the run loop.
     const fixture = fixturePath('scriptOnlyStep');
     const result = runCli(['run', fixture, '--env', 'staging'], {
-      input: 'q\n',
+      input: '?\nq\n',
       timeout: 15_000,
     });
     const combined = result.stdout + result.stderr;
@@ -893,7 +1058,7 @@ describe('run command: sidecar mode', () => {
     );
     assert.ok(
       combined.includes('copy'),
-      'should offer [c] copy for the script invocation',
+      'should offer [c] copy for the script invocation (under ?)',
     );
   });
 
@@ -969,18 +1134,35 @@ describe('run command: sidecar mode', () => {
     );
   });
 
-  it('[j] jump hint is offered on an early step but not on the last step', () => {
-    // sidecar fixture has 2 steps. Complete step 1 (Enter), then abort on the
-    // last step (q). Jump must appear before the last step, not on it.
-    const fixture = fixturePath('sidecar');
-    const result = runCli(['run', fixture, '--env', 'staging'], {
-      input: '\nq\n',
+  it('without a pane, the command header says how to attach one for [p]/[v]', () => {
+    const r = runCli(['run', fixturePath('sidecar'), '--env', 'staging'], {
+      input: 'q\n',
       timeout: 15_000,
     });
-    const combined = result.stdout + result.stderr;
-    const [firstStepBlock, lastStepBlock] = combined.split(
-      /\] [A-Z]+: Verify Health/,
+    const combined = r.stdout + r.stderr;
+    assert.ok(
+      combined.includes(
+        'Run this command in your terminal ([t] attaches a pane for [p]/[v]):',
+      ),
+      combined.slice(-800),
     );
+  });
+
+  it('[j] jump hint is offered on an early step but not on the last step', () => {
+    // sidecar fixture has 2 steps. [j] lives under `?`; open it on step 1,
+    // then (separate run — piped multi-line stdin drops lines after `?`, the
+    // readline gotcha) on the last step via --from-step 2.
+    const fixture = fixturePath('sidecar');
+    const run = (extra: string[]): string => {
+      const r = runCli(['run', fixture, '--env', 'staging', ...extra], {
+        input: '?\nq\n',
+        timeout: 15_000,
+      });
+      return r.stdout + r.stderr;
+    };
+    const firstStepBlock = run([]);
+    const lastStepBlock = run(['--from-step', '2']);
+    assert.ok(lastStepBlock.includes('Verify Health'), lastStepBlock);
     // Note: labels are wrapped in ANSI codes (e.g. \x1b[2mjump\x1b[0m), so a
     // \bjump\b regex would fail on the leading boundary — use includes().
     assert.ok(
@@ -988,7 +1170,7 @@ describe('run command: sidecar mode', () => {
       'the [j] jump action must appear on a step that has later steps',
     );
     assert.ok(
-      lastStepBlock !== undefined && !lastStepBlock.includes('jump'),
+      !lastStepBlock.includes('jump'),
       'the [j] jump action must not appear on the last step',
     );
   });
@@ -1277,13 +1459,18 @@ describe('run command: TTY raw-mode action prompt', () => {
     },
     () => {
       const fixture = fixturePath('manualStepActions');
-      // Hold stdin open, send a single raw `q` keypress after the prompt renders.
-      const cmd = `(sleep 3; printf 'q'; sleep 3) | script -qec "${CLI} ${INDEX} run ${fixture} --env default" /dev/null`;
-      const result = spawnSync('bash', ['-c', cmd], {
-        encoding: 'utf8',
-        timeout: 30_000,
-      });
+      // Hold stdin open, send a raw `q` keypress after the prompt renders,
+      // then `y` at the abort confirmation (a lone `q` only asks).
+      const result = feedKeys(
+        `sleep 3; printf 'q'; sleep 1; printf 'y'; sleep 3`,
+        ['run', fixture, '--env', 'default'],
+        true,
+      );
       const combined = (result.stdout ?? '') + (result.stderr ?? '');
+      assert.ok(
+        combined.includes('Abort this run? [y/N]'),
+        `q must ask before aborting; output was:\n${combined.slice(-2000)}`,
+      );
       assert.ok(
         combined.includes('aborted by operator'),
         `process must stay alive at the raw-mode prompt and abort on q; output was:\n${combined.slice(-2000)}`,
@@ -1417,7 +1604,7 @@ describe('run command: --from-step starts at a later step', () => {
     );
     const combined = result.stdout + result.stderr;
     assert.ok(
-      combined.includes('Starting at step 2'),
+      combined.includes('Starting at Step 2: '),
       'must announce the jumped-to start step',
     );
     // The first per-step banner shown must be step 2 of 2, not step 1.
@@ -1436,6 +1623,52 @@ describe('run command: --from-step starts at a later step', () => {
     );
   });
 
+  it("takes a step's id; an ambiguous fragment lists the matches", () => {
+    const fixture = join(
+      process.cwd(),
+      'tests/fixtures/operations/features/e2e-step-ids.yaml',
+    );
+    const byId = runCli(
+      ['run', fixture, '--env', 'staging', '--from-step', 'scale-up'],
+      { input: 'q\n', timeout: 15_000 },
+    );
+    const firstBanner = (byId.stdout + byId.stderr).match(
+      /\[Step [\d.]+ · \d+\/\d+\]/,
+    );
+    assert.strictEqual(firstBanner?.[0], '[Step 2.2 · 4/5]');
+
+    const ambiguous = runCli(
+      ['run', fixture, '--env', 'staging', '--from-step', 'scale'],
+      { input: 'q\n', timeout: 15_000 },
+    );
+    assert.match(
+      ambiguous.stdout + ambiguous.stderr,
+      /--from-step: 2 steps match "scale": 2\.1 Scale down old, 2\.2 Scale up new/,
+    );
+  });
+
+  it('takes the manual number of a sub-step, or a step name', () => {
+    // nested fixture: 1 { 1.1 { 1.1.1 … } … }. Flat position 2 is Step 1.1;
+    // `--from-step 2` must be Step 2, never the 2nd row of the flat list.
+    const fixture = 'examples/nested-deployment.yaml';
+    const start = (from: string): string => {
+      const r = runCli(
+        ['run', fixture, '--env', 'staging', '--from-step', from],
+        { input: 'q\n', timeout: 15_000 },
+      );
+      return r.stdout + r.stderr;
+    };
+    assert.ok(
+      start('2').includes('Starting at Step 2: Post-Deployment Verification'),
+    );
+    assert.ok(start('1.2.1.2').includes('[Step 1.2.1.2 · 14/36]'));
+    // The multi-env manual prints the same step as 1b1b.
+    assert.ok(start('1b1b').includes('[Step 1.2.1.2 · 14/36]'));
+    assert.ok(start('Load Seed Data').includes('[Step 1.2.1.2 · 14/36]'));
+    // The old flat position is refused, not silently reinterpreted.
+    assert.ok(start('14').includes('--from-step: There is no Step 14.'));
+  });
+
   it('exits non-zero for an out-of-range --from-step', () => {
     const fixture = fixturePath('sidecar');
     const result = runCli(
@@ -1449,18 +1682,180 @@ describe('run command: --from-step starts at a later step', () => {
     );
     const combined = result.stdout + result.stderr;
     assert.ok(
-      /--from-step must be between 1 and \d+/.test(combined),
-      'must print the valid range error',
+      combined.includes('--from-step: There is no Step 9.'),
+      'must say the step does not exist',
     );
   });
 });
 
 // ─── needs forward-gating in the run loop ────────────────────────────────────
 
+describe('run command: [b] re-run one earlier step and come back (#117)', () => {
+  // One line per prompt, a second apart (readline drops batched lines; see
+  // .claude/rules/testing.md).
+  function runLines(args: string[], lines: string[]): string {
+    const quote = (v: string) => `'${v.replace(/'/g, "'\\''")}'`;
+    const piped = lines
+      .map((l) => `printf ${quote(`${l}\\n`)}`)
+      .join('; sleep 1; ');
+    const cmd = `(sleep 1; ${piped}) | timeout 30 ${quote(CLI)} ${quote(INDEX)} ${args.map(quote).join(' ')}`;
+    const r = spawnSync('bash', ['-c', cmd], {
+      encoding: 'utf8',
+      timeout: 35_000,
+    });
+    return `${r.stdout ?? ''}${r.stderr ?? ''}`;
+  }
+
+  const reportOf = (out: string): string => {
+    const m = /📄 Report: (\S+)/.exec(out);
+    assert.ok(m, `no report path in output:\n${out.slice(-600)}`);
+    return readFileSync(m[1], 'utf8');
+  };
+
+  it('y: re-runs only the picked step; the steps in between stay completed', () => {
+    const out = runLines(
+      ['run', fixturePath('rerunStep'), '--env', 'default'],
+      // A, B, C done → on D: [b] → 1 → y → A again → back on D → done.
+      ['', '', '', 'b', '1', 'y', '', ''],
+    );
+    assert.ok(
+      out.includes(
+        'Re-run only Step 1: Rerun alpha, then come back to Step 4: Rerun delta?',
+      ),
+      out.slice(-1500),
+    );
+    assert.ok(
+      out.includes(
+        'Re-running Step 1: Rerun alpha only. Step 4: Rerun delta comes next.',
+      ),
+    );
+    assert.ok(
+      out.includes(
+        'Next     : back to Step 4: Rerun delta (re-running this step only)',
+      ),
+    );
+    assert.ok(out.includes('Back at Step 4: Rerun delta.'), out.slice(-1500));
+    assert.ok(
+      out.includes('Operation completed successfully'),
+      out.slice(-800),
+    );
+    const report = reportOf(out);
+    assert.ok(report.includes('Steps completed: 4/4'), report.slice(0, 800));
+    assert.ok(!/skip/i.test(report), 'B and C were never skipped');
+  });
+
+  it('n: rewinds as before (steps from the picked one run again)', () => {
+    const out = runLines(
+      ['run', fixturePath('rerunStep'), '--env', 'default'],
+      ['', '', '', 'b', '1', 'n', 'q'],
+    );
+    assert.ok(
+      out.includes(
+        'Going back to Step 1: Rerun alpha — re-running from there.',
+      ),
+      out.slice(-1500),
+    );
+    assert.ok(!out.includes('Back at Step'));
+  });
+
+  it('no prompt when going back to the immediately previous step', () => {
+    const out = runLines(
+      ['run', fixturePath('rerunStep'), '--env', 'default'],
+      ['', 'b', '1', 'q'],
+    );
+    assert.ok(
+      out.includes('Going back to Step 1: Rerun alpha'),
+      out.slice(-1500),
+    );
+    assert.ok(!out.includes('Re-run only'));
+  });
+});
+
+describe("run command: one step number everywhere (the manual's)", () => {
+  const NESTED = 'examples/nested-deployment.yaml';
+  // One line per prompt, a second apart (readline drops batched lines).
+  function runLines(args: string[], lines: string[]): string {
+    const quote = (v: string) => `'${v.replace(/'/g, "'\\''")}'`;
+    const piped = lines
+      .map((l) => `printf ${quote(`${l}\\n`)}`)
+      .join('; sleep 1; ');
+    const cmd = `(sleep 1; ${piped}) | timeout 30 ${quote(CLI)} ${quote(INDEX)} ${args.map(quote).join(' ')}`;
+    const r = spawnSync('bash', ['-c', cmd], {
+      encoding: 'utf8',
+      timeout: 35_000,
+    });
+    return `${r.stdout ?? ''}${r.stderr ?? ''}`;
+  }
+
+  it('[b] lists one number per row and the run artifacts use the same number', () => {
+    // Start on Step 1.2.1.2 (the 14th step of the run): [b], cancel, quit.
+    const out = runLines(
+      [
+        'run',
+        NESTED,
+        '--env',
+        'staging',
+        '--no-require-evidence',
+        '--from-step',
+        '1.2.1.2',
+      ],
+      ['b', '', 'q'],
+    );
+    assert.ok(out.includes('Go back to which step?'), out.slice(-1500));
+    assert.ok(out.includes('      1.2.1.1.3  Create Indexes  (skipped)'), out);
+    assert.ok(out.includes('      1          Full Stack Deployment'), out);
+    // No flat position next to it (was `13) [1.2.1.1.3] Create Indexes`).
+    assert.ok(!/\d+\) \[[\d.]+\]/.test(out), out.slice(-1500));
+
+    // Rows 5-8: session listing, events and report carry the same number.
+    const sessionId = /📋 Session: ([0-9a-f-]{36})/.exec(out)?.[1];
+    assert.ok(sessionId, 'session id printed');
+    const listing = runCli(['sessions', '--all']).stdout;
+    const mine = listing.slice(listing.indexOf(sessionId as string));
+    assert.match(mine.split('\n\n')[0], /Step: 1\.2\.1\.2 /);
+
+    const report = /📄 Report: (\S+)/.exec(out)?.[1];
+    assert.ok(report, `no report path:\n${out.slice(-600)}`);
+    const md = readFileSync(report as string, 'utf8');
+    assert.ok(
+      md.includes('## Step 1.2.1.2: Load Seed Data'),
+      md.slice(0, 1500),
+    );
+    assert.ok(md.includes('## Step 1.2.1.1.3: Create Indexes ⏭ (skipped)'));
+    assert.ok(!md.includes('## Step 14:'), 'no flat position in the report');
+    const events = readFileSync(
+      (report as string).replace(/report\.md$/, 'events.jsonl'),
+      'utf8',
+    )
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l));
+    const start = events.find((e) => e.type === 'step_start');
+    assert.strictEqual(start.label, '1.2.1.2');
+    assert.strictEqual(start.step, 13);
+  });
+
+  it('[b] takes the manual number: 2 is Step 2, never the 2nd row', () => {
+    const out = runLines(
+      ['run', NESTED, '--env', 'staging', '--from-step', '1.2.1.2'],
+      ['b', '2'],
+    );
+    // The 2nd row of the flat list is Step 1.1. Step 2 is ahead of 1.2.1.2:
+    // it is named and refused, not silently taken as row 2.
+    assert.ok(
+      out.includes(
+        'Step 2: Post-Deployment Verification is not one of the steps listed.',
+      ),
+      out.slice(-1500),
+    );
+    assert.ok(!out.includes('Going back to'), out.slice(-800));
+  });
+});
+
 describe('run command: needs forward-gating', () => {
-  it('warns and lets the operator proceed when a dependency is skipped', () => {
+  it('names the unmet dependency and lets the operator start anyway', () => {
     // --from-step 2 skips Build (id: build); Deploy needs build → gate fires.
-    // Single prompt: 'y' proceeds, then EOF ends the run.
+    // Single prompt: 'y' starts Deploy without it, then EOF ends the run.
     const fixture = fixturePath('needsGate');
     const result = runCli(
       ['run', fixture, '--env', 'staging', '--from-step', '2'],
@@ -1468,14 +1863,16 @@ describe('run command: needs forward-gating', () => {
     );
     const combined = result.stdout + result.stderr;
     assert.ok(
-      combined.includes('This step needs: Build (skipped)'),
+      combined.includes('This step needs: Step 1: Build (skipped)'),
       `must warn that Build is unmet; output:\n${combined.slice(-800)}`,
     );
     assert.ok(
-      combined.includes('Start anyway?'),
-      'must offer to proceed or go back',
+      combined.includes(
+        'Start anyway? [y=start without it / Enter=run Step 1: Build first, then come back]',
+      ),
+      'must offer to run the prerequisite first',
     );
-    // After proceeding, the Deploy step banner is shown.
+    // After starting anyway, the Deploy step banner is shown.
     assert.match(combined, /\[Step 2 · 2\/2\] MANUAL: Deploy/);
   });
 
@@ -1499,11 +1896,12 @@ describe('run command: needs forward-gating', () => {
       ['run', fixture, '--env', 'staging', '--from-step', '2'],
       { input: '', timeout: 15_000 },
     );
-    // Terminates (status not null via timeout kill) and shows the go-back offer.
+    // Terminates on its own and offers to run the unmet dependency first.
     const combined = result.stdout + result.stderr;
+    assert.ok(result.status !== null, 'terminated on its own');
     assert.ok(
-      combined.includes('go back to "Build"'),
-      'must offer to go back to the unmet dependency',
+      combined.includes('Enter=run Step 1: Build first'),
+      combined.slice(-800),
     );
   });
 });
@@ -1523,11 +1921,11 @@ describe('run command: TTY [r] nearest-upstream rollback', () => {
       // rollback of its own). Complete Build (Enter), then on Deploy press r →
       // the loop offers Build's rollback as the nearest upstream source.
       const fixture = fixturePath('nearestRollback');
-      const cmd = `(sleep 3; printf '\\n'; sleep 3; printf 'r'; sleep 2; printf 'n\\n'; sleep 2; printf 'q'; sleep 2) | script -qec "${CLI} ${INDEX} run ${fixture} --env staging" /dev/null`;
-      const result = spawnSync('bash', ['-c', cmd], {
-        encoding: 'utf8',
-        timeout: 30_000,
-      });
+      const result = feedKeys(
+        `sleep 3; printf '\\n'; sleep 3; printf 'r'; sleep 2; printf 'n\\n'; sleep 2; printf 'q'; sleep 2`,
+        ['run', fixture, '--env', 'staging'],
+        true,
+      );
       const combined = (result.stdout ?? '') + (result.stderr ?? '');
       assert.ok(
         combined.includes('Nearest rollback comes from step'),
@@ -1556,11 +1954,11 @@ describe('run command: TTY [t] attach prompt', () => {
     () => {
       const fixture = fixturePath('sidecar');
       // t → attach prompt appears immediately; Enter cancels it; q aborts.
-      const cmd = `(sleep 3; printf 't'; sleep 2; printf '\\n'; sleep 2; printf 'q'; sleep 2) | script -qec "${CLI} ${INDEX} run ${fixture} --env staging" /dev/null`;
-      const result = spawnSync('bash', ['-c', cmd], {
-        encoding: 'utf8',
-        timeout: 30_000,
-      });
+      const result = feedKeys(
+        `sleep 3; printf 't'; sleep 2; printf '\\n'; sleep 2; printf 'q'; sleep 2`,
+        ['run', fixture, '--env', 'staging'],
+        true,
+      );
       const combined = (result.stdout ?? '') + (result.stderr ?? '');
       assert.ok(
         combined.includes('Select pane') ||
@@ -1695,12 +2093,12 @@ describe('run command: when-gated step filtering by environment', () => {
   // children are env-filtered.
   it('shows a content-bearing parent even when all its sub-steps are env-filtered', () => {
     const fixture = fixturePath('whenEnvFilter');
-    // Use --from-step 6 to jump to flat index 5 (Content Bearing Parent, label
+    // Use --from-step 5 to jump to Step 5 (Content Bearing Parent, flat index 5, label
     // "5") directly, avoiding the readline batch-stdin gotcha.  The parent is a
     // section header that auto-advances; the only prompt is for step 6 (label
     // "6") where we quit.
     const result = runCli(
-      ['run', fixture, '--env', 'stg', '--from-step', '6'],
+      ['run', fixture, '--env', 'stg', '--from-step', '5'],
       { input: 'q\n' },
     );
     const combined = result.stdout + result.stderr;
@@ -1715,7 +2113,7 @@ describe('run command: when-gated step filtering by environment', () => {
   });
 
   // Issue 2: authored step numbers must be stable across env-filtering so that
-  // --from-step N always refers to the Nth authored step (flat index N-1).
+  // --from-step N always refers to authored Step N (the manual's number).
   it('preserves authored step numbers for --from-step when env-filtered steps precede the target', () => {
     const fixture = fixturePath('whenEnvFilter');
     // "Dev Only Step" is at flat index 0 (label "1") and is filtered in stg.
@@ -1737,12 +2135,12 @@ describe('run command: when-gated step filtering by environment', () => {
   // filtered so the run loop falls through to the nearest-upstream fallback.
   it('filters env-gated rollback entries and falls through to no-rollback message in non-matching env', () => {
     const fixture = fixturePath('whenEnvFilter');
-    // Jump directly to "Step With Env Rollback" (flat index 7 = --from-step 8)
+    // Jump directly to "Step With Env Rollback" (Step 6, flat index 7)
     // so only one readline question is needed, avoiding the batch-stdin gotcha.
     // Its rollback has when: [dev] — in stg it must be filtered out so the
     // fallback "No rollback defined" message appears.
     const result = runCli(
-      ['run', fixture, '--env', 'stg', '--from-step', '8'],
+      ['run', fixture, '--env', 'stg', '--from-step', '6'],
       { input: 'r\n' },
     );
     const combined = result.stdout + result.stderr;
@@ -1773,7 +2171,9 @@ describe('run/resume: tmux session name + resume --attach (CLI)', () => {
     assert.notStrictEqual(yaml, src, 'fixture edit must apply');
     writeFileSync(file, yaml);
     try {
-      const result = runCli(['run', file, '--env', 'sbx'], { input: 'q\n' });
+      const result = runCli(['run', file, '--env', 'staging'], {
+        input: 'q\n',
+      });
       const combined = result.stdout + result.stderr;
       assert.notStrictEqual(result.status, 0, combined);
       assert.match(

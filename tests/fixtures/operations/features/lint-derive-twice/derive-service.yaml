@@ -1,0 +1,10 @@
+name: Derive service
+version: 1.0.0
+description: Derive the active service name
+steps:
+  - name: Derive the active service
+    type: manual
+    command: >-
+      ACTIVE_COLOR=$(kubectl get service web -n web -o jsonpath='{.spec.selector.color}') && echo "${ACTIVE_COLOR:?}"
+    expect:
+      matches: '^(blue|green)$'

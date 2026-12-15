@@ -12,13 +12,14 @@ import type { EvidenceItem } from '../models/evidence';
  * verification output from operator-attached evidence.
  */
 export function buildVerifiedEvidenceItem(
-  stepIndex: number,
+  // A step index, or the key of a rollback entry (`rollback:2:0`).
+  stepId: number | string,
   output: string,
   operator: string,
 ): EvidenceItem {
   return {
     id: randomUUID(),
-    step_id: String(stepIndex),
+    step_id: String(stepId),
     type: 'command_output',
     content: output,
     timestamp: new Date(),

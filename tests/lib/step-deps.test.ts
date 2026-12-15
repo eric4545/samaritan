@@ -3,6 +3,9 @@ import { describe, it } from 'node:test';
 import {
   buildStepDepGraph,
   dependentsOf,
+  envExcludedNeeds,
+  operationNeedsIssues,
+  prerequisitesToRun,
   sortStepsByDependencies,
   unmetNeeds,
   validateStepDeps,
@@ -174,5 +177,167 @@ describe('unmetNeeds', () => {
       unmetNeeds(g, 2, () => true),
       [],
     );
+  });
+});
+
+describe('needs: fragment-local resolution (uses:)', () => {
+  it('a step from a fragment resolves a name inside its own expansion first', () => {
+    // One fragment used twice: each copy has its own `derive`.
+    const steps = [
+      step({ name: 'derive', usesScope: ['f1'] }),
+      step({ name: 'use', needs: ['derive'], usesScope: ['f1'] }),
+      step({ name: 'derive', usesScope: ['f2'] }),
+      step({ name: 'use', needs: ['derive'], usesScope: ['f2'] }),
+    ];
+    const g = buildStepDepGraph(steps);
+    assert.deepStrictEqual(g.needsByIndex[1], [0]);
+    assert.deepStrictEqual(g.needsByIndex[3], [2]);
+    assert.deepStrictEqual(validateStepDeps(steps), []);
+  });
+
+  it('innermost expansion first, then outer, then the whole operation', () => {
+    const steps = [
+      step({ name: 'derive' }),
+      step({ name: 'derive', usesScope: ['outer'] }),
+      step({ name: 'derive', usesScope: ['outer', 'inner'] }),
+      step({ name: 'a', needs: ['derive'], usesScope: ['outer', 'inner'] }),
+      step({ name: 'b', needs: ['derive'], usesScope: ['outer', 'other'] }),
+      step({ name: 'c', needs: ['derive'] }),
+    ];
+    const g = buildStepDepGraph(steps);
+    assert.deepStrictEqual(g.needsByIndex[3], [2]);
+    assert.deepStrictEqual(g.needsByIndex[4], [1, 2]);
+    // From the importing operation: every match (ambiguous, as before).
+    assert.deepStrictEqual(g.needsByIndex[5], [0, 1, 2]);
+  });
+
+  it('falls back to the importing operation when the fragment has no match', () => {
+    const steps = [
+      step({ name: 'login' }),
+      step({ name: 'use', needs: ['login'], usesScope: ['f1'] }),
+    ];
+    assert.deepStrictEqual(buildStepDepGraph(steps).needsByIndex[1], [0]);
+  });
+});
+
+describe('needs: listed order and prerequisitesToRun', () => {
+  const steps = [
+    step({ name: 'version' }),
+    step({ name: 'region' }),
+    step({ name: 'target', needs: ['version'] }),
+    step({ name: 'apply', needs: ['target', 'region'] }),
+  ];
+  const g = buildStepDepGraph(steps);
+
+  it('keeps the order the needs list names', () => {
+    assert.deepStrictEqual(g.needsListed[3], [2, 1]);
+    assert.deepStrictEqual(g.needsByIndex[3], [1, 2]);
+  });
+
+  it('runs each unmet need in listed order, its own unmet needs first', () => {
+    assert.deepStrictEqual(
+      prerequisitesToRun(g, 3, () => false),
+      [0, 2, 1],
+    );
+  });
+
+  it('never re-runs a satisfied prerequisite, nor looks behind it', () => {
+    // target done (its needs were met when it ran): only region runs.
+    assert.deepStrictEqual(
+      prerequisitesToRun(g, 3, (k) => k === 2),
+      [1],
+    );
+    assert.deepStrictEqual(
+      prerequisitesToRun(g, 3, () => true),
+      [],
+    );
+  });
+});
+
+describe('needs: envExcludedNeeds', () => {
+  const steps = [
+    step({ name: 'prod-only', when: ['production'] }),
+    step({ name: 'any', needs: ['prod-only'] }),
+    step({ name: 'staging-only', when: ['staging'], needs: ['prod-only'] }),
+  ];
+
+  it('flags a dependency `when:` leaves out of an env the dependent runs in', () => {
+    const issues = envExcludedNeeds(steps, 'staging');
+    assert.deepStrictEqual(
+      issues.map((i) => [i.kind, i.stepIndex, i.env]),
+      [
+        ['env-excluded', 1, 'staging'],
+        ['env-excluded', 2, 'staging'],
+      ],
+    );
+    assert.match(
+      issues[0].message,
+      /^\[staging\] Step 2 \(any\): needs 'prod-only', which does not run in staging \(when: \[production\]\)$/,
+    );
+  });
+
+  it('is clean in an env where the dependency runs', () => {
+    assert.deepStrictEqual(envExcludedNeeds(steps, 'production'), []);
+  });
+});
+
+describe('needs: operationNeedsIssues (rollback lists)', () => {
+  const env = [{ name: 'staging' }] as never;
+
+  it('an entry needs a sibling entry of its own rollback list', () => {
+    const issues = operationNeedsIssues({
+      environments: env,
+      steps: [
+        step({
+          name: 'Deploy',
+          rollback: [
+            { name: 'derive', command: 'echo d' },
+            { name: 'undo', command: 'echo u', needs: ['derive'] },
+          ],
+        }),
+      ],
+    });
+    assert.deepStrictEqual(issues, []);
+  });
+
+  it('an entry that needs a forward step is rollback-forward-ref', () => {
+    const issues = operationNeedsIssues({
+      environments: env,
+      steps: [
+        step({ name: 'derive', command: 'echo d' }),
+        step({
+          name: 'Deploy',
+          rollback: [{ command: 'echo undo', needs: ['derive'] }],
+        }),
+      ],
+      rollback: { steps: [{ command: 'echo x', needs: ['Deploy'] }] },
+    });
+    assert.deepStrictEqual(
+      issues.map((i) => i.kind),
+      ['rollback-forward-ref', 'rollback-forward-ref'],
+    );
+    assert.match(
+      issues[0].message,
+      /^Step 2 \(Deploy\) rollback, entry 1 \(echo undo\): needs 'derive', a step of the forward flow\./,
+    );
+    assert.match(issues[1].message, /^Operation rollback, entry 1/);
+  });
+
+  it('unknown, forward and cyclic needs inside a rollback list are reported', () => {
+    const issues = operationNeedsIssues({
+      environments: env,
+      steps: [step({ name: 'A' })],
+      rollback: {
+        steps: [
+          { name: 'one', command: 'x', needs: ['two'] },
+          { name: 'two', command: 'y', needs: ['one'] },
+          { name: 'three', command: 'z', needs: ['ghost'] },
+        ],
+      },
+    });
+    const kinds = new Set(issues.map((i) => i.kind));
+    assert.ok(kinds.has('forward-ref'));
+    assert.ok(kinds.has('cycle'));
+    assert.ok(kinds.has('unknown-ref'));
   });
 });

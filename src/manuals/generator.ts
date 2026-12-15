@@ -1,11 +1,16 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  type RollbackAnchors,
+  type RollbackLink,
   resolveStepKey,
-  stepRollbackAnchor,
-  stepRollbackHeadingText,
+  rollbackAnchors,
+  rollbackLinkFor,
 } from '../lib/anchor';
 import { renderExpectParts } from '../lib/assertions';
+import { conditionManualTexts } from '../lib/condition';
+import { confirmLine } from '../lib/confirm';
+import { evidenceLinkUrl } from '../lib/evidence-input';
 import {
   type GenerationMetadata,
   generateYamlFrontmatter,
@@ -15,11 +20,19 @@ import {
   type EffectiveRollbackStep,
 } from '../lib/global-rollback';
 import { indexToLetters } from '../lib/letter-sequence';
+import {
+  escapeTableCodePipes,
+  escapeTableText,
+  tableCodeSpan,
+} from '../lib/markdown-table';
 import { groupByPhase } from '../lib/phase-grouping';
 import {
   filterRollbackStepsForEnvironment,
   hasRollbackContent,
+  rollbackAppliesToEnv,
+  scopeStepRollbacksToEnv,
 } from '../lib/rollback';
+import { withInheritedSessions } from '../lib/session-inheritance';
 import {
   mergeStepVariant,
   resolveDisplayText,
@@ -42,8 +55,8 @@ import type { RunEvidenceItem, RunManifest } from '../models/run-manifest';
  * in the bottom Rollback Plan (anchor emitted there), keeping the main step flow
  * readable instead of repeating the full rollback table inline.
  */
-function rollbackJumpLink(anchorId: string, label: string): string {
-  return `↩ **Rollback:** [${label} ↓](#${anchorId})\n\n`;
+function rollbackJumpLink({ anchor, heading }: RollbackLink): string {
+  return `↩ **Rollback:** [${heading} ↓](#${anchor})\n\n`;
 }
 
 export function evidenceLang(type: string): string {
@@ -181,6 +194,8 @@ function renderEvidenceItemMarkdown(
     } else {
       md += `[View ${item.type}](${item.file})\n\n`;
     }
+  } else if (evidenceLinkUrl(item)) {
+    md += `<${evidenceLinkUrl(item)}>\n\n`;
   } else if (item.content) {
     md += `\`\`\`${evidenceLang(item.type)}\n${item.content.trimEnd()}\n\`\`\`\n\n`;
   }
@@ -251,9 +266,10 @@ function formatEvidenceInfo(
               const filePath = path.resolve(operationDir, evidenceResult.file);
               const fileContent = fs.readFileSync(filePath, 'utf-8');
               const language = evidenceLang(evidenceResult.type);
-              const escapedContent = fileContent
-                .replace(/\|/g, '\\|')
-                .replace(/\n/g, '<br>');
+              const escapedContent = escapeTableCodePipes(fileContent).replace(
+                /\n/g,
+                '<br>',
+              );
               result += `<br>\`\`\`${language}<br>${escapedContent}<br>\`\`\``;
             } catch (_error) {
               // Fallback to link if file can't be read
@@ -271,13 +287,15 @@ function formatEvidenceInfo(
           else {
             result += `<br>[View ${evidenceResult.type}](${evidenceResult.file})`;
           }
+        } else if (evidenceLinkUrl(evidenceResult)) {
+          result += `<br><${evidenceLinkUrl(evidenceResult)}>`;
         } else if (evidenceResult.content) {
           // Inline content - render in code block
           const language = evidenceLang(evidenceResult.type);
           // Escape pipe characters and convert newlines
-          const escapedContent = evidenceResult.content
-            .replace(/\|/g, '\\|')
-            .replace(/\n/g, '<br>');
+          const escapedContent = escapeTableCodePipes(
+            evidenceResult.content,
+          ).replace(/\n/g, '<br>');
           result += `<br>\`\`\`${language}<br>${escapedContent}<br>\`\`\``;
         }
       }
@@ -426,7 +444,7 @@ function renderTableInstruction(
     resolveVariables && substituteVarsEnabled
       ? substituteVariables(instruction, envVars || {}, stepVars)
       : instruction;
-  return `**Instructions:**<br>${display.trim().replace(/\|/g, '\\|').replace(/\n/g, '<br>')}`;
+  return `**Instructions:**<br>${escapeTableText(display.trim()).replace(/\n/g, '<br>')}`;
 }
 
 /**
@@ -458,13 +476,18 @@ function rollbackEntryLabel(
  * operation-level (global) rollback rendering.
  */
 function renderRollbackCellMarkdown(
-  rb: RollbackStep,
+  authored: RollbackStep,
   env: Environment,
   resolveVariables: boolean,
   operationDir?: string,
   stepVariables?: Record<string, any>,
   includeSubsteps = false,
 ): string {
+  // `when:` at every level: an entry for other environments has nothing in
+  // this environment's cell (a nested one is skipped by the recursion below,
+  // keeping its siblings' numbers).
+  const rb = authored;
+  if (!rollbackAppliesToEnv(rb, env.name)) return '-';
   let cellContent = '';
 
   const substituteVars = rb.options?.substitute_vars ?? true;
@@ -488,19 +511,17 @@ function renderRollbackCellMarkdown(
         stepVariables,
       );
     }
-    const cleanCommand = displayCommand
-      .trim()
-      .replace(/\n/g, '<br>')
-      .replace(/\|/g, '\\|')
-      .replace(/`/g, '\\`')
-      .replace(/<br>$/, '');
+    // Code span with pipes escaped for the table (backticks get a longer fence)
+    const commandSpan = tableCodeSpan(
+      displayCommand.trim().replace(/\n/g, '<br>'),
+    );
 
     if (showCommandSeparately && rb.instruction) {
-      cellContent += `<br><br>**Command:**<br>\`${cleanCommand}\``;
+      cellContent += `<br><br>**Command:**<br>${commandSpan}`;
     } else if (!rb.instruction) {
-      cellContent += `\`${cleanCommand}\``;
+      cellContent += commandSpan;
     } else {
-      cellContent += `<br><br>\`${cleanCommand}\``;
+      cellContent += `<br><br>${commandSpan}`;
     }
   }
 
@@ -511,11 +532,9 @@ function renderRollbackCellMarkdown(
     if (operationDir) {
       try {
         const scriptPath = path.resolve(operationDir, rb.script);
-        const scriptContent = fs
-          .readFileSync(scriptPath, 'utf-8')
-          .trimEnd()
-          .replace(/\|/g, '\\|')
-          .replace(/\n/g, '<br>');
+        const scriptContent = escapeTableCodePipes(
+          fs.readFileSync(scriptPath, 'utf-8').trimEnd(),
+        ).replace(/\n/g, '<br>');
         cellContent += `<br>\`\`\`bash<br>${scriptContent}<br>\`\`\``;
       } catch {
         cellContent += ` <em>(file not found)</em>`;
@@ -535,6 +554,27 @@ function renderRollbackCellMarkdown(
       cellContent += `${sep}_Expected:_`;
       for (const p of parts) cellContent += `<br>- [ ] _${p}_`;
     }
+  }
+
+  const rbConditions = conditionManualTexts(rb, (t) =>
+    resolveVariables && substituteVars
+      ? substituteVariables(t, env.variables || {}, stepVariables)
+      : t,
+  );
+  for (const [icon, line] of [
+    ['🔀', rbConditions.condition],
+    ['❓', rbConditions.ask],
+  ]) {
+    if (line)
+      cellContent += `${cellContent ? '<br>' : ''}${icon} <em>${line}</em>`;
+  }
+  const rbConfirm = confirmLine(rb.confirm, (t) =>
+    resolveVariables && substituteVars
+      ? substituteVariables(t, env.variables || {}, stepVariables)
+      : t,
+  );
+  if (rbConfirm) {
+    cellContent += `${cellContent ? '<br>' : ''}- [ ] ☑️ ${rbConfirm}`;
   }
 
   // Rollback sign-off checkboxes
@@ -640,7 +680,7 @@ function generateStepRow(
   operationDir?: string,
   commonVariables?: Record<string, any>,
   tableState: TableState = { open: true },
-  linkRollbacks: boolean = false,
+  linkRollbacks?: RollbackAnchors,
 ): string {
   let rows = '';
 
@@ -707,6 +747,12 @@ function generateStepRow(
     stepCell += `<br>👥 <em>Reviewer: ${step.reviewer}</em>`;
   }
 
+  // Out-of-band gate the operator confirms (shared cell: common + step vars)
+  const confirmText = confirmLine(step.confirm, (t) =>
+    resolveDisplayText(t, resolveVariables, commonVariables, step.variables),
+  );
+  if (confirmText) stepCell += `<br>☑️ <em>${confirmText}</em>`;
+
   // Add timeline
   if (step.timeline) {
     stepCell += `<br>⏱️ <em>Timeline: ${formatTimelineForDisplay(step.timeline)}</em>`;
@@ -726,6 +772,8 @@ function generateStepRow(
   if (step.if) {
     stepCell += `<br>🔀 <em>Condition: ${step.if}</em>`;
   }
+  const { ask: stepAsk } = conditionManualTexts(step);
+  if (stepAsk) stepCell += `<br>❓ <em>${stepAsk}</em>`;
 
   // Add evidence requirements if present (metadata only, no env-specific results here)
   stepCell += formatEvidenceInfo(step.evidence);
@@ -772,22 +820,20 @@ function generateStepRow(
       }
 
       // Wrap in backticks and escape special characters
-      const cleanCommand = displayCommand
-        .trim()
-        .replace(/\n/g, '<br>')
-        .replace(/\|/g, '\\|') // Escape pipes to prevent table breakage
-        .replace(/`/g, '\\`')
-        .replace(/<br>$/, ''); // Remove trailing <br> tag
+      // Code span with pipes escaped for the table (backticks get a longer fence)
+      const commandSpan = tableCodeSpan(
+        displayCommand.trim().replace(/\n/g, '<br>'),
+      );
 
       if (showCommandSeparately && effectiveStep.instruction) {
         // Show command separately with label
-        cellContent += `<br><br>**Command:**<br>\`${cleanCommand}\``;
+        cellContent += `<br><br>**Command:**<br>${commandSpan}`;
       } else if (!effectiveStep.instruction) {
         // No instruction, just show command
-        cellContent += `\`${cleanCommand}\``;
+        cellContent += commandSpan;
       } else {
         // Both present, inline mode
-        cellContent += `<br><br>\`${cleanCommand}\``;
+        cellContent += `<br><br>${commandSpan}`;
       }
     }
 
@@ -798,11 +844,9 @@ function generateStepRow(
       if (operationDir) {
         try {
           const scriptPath = path.resolve(operationDir, effectiveStep.script);
-          const scriptContent = fs
-            .readFileSync(scriptPath, 'utf-8')
-            .trimEnd()
-            .replace(/\|/g, '\\|')
-            .replace(/\n/g, '<br>');
+          const scriptContent = escapeTableCodePipes(
+            fs.readFileSync(scriptPath, 'utf-8').trimEnd(),
+          ).replace(/\n/g, '<br>');
           cellContent += `<br>\`\`\`bash<br>${scriptContent}<br>\`\`\``;
         } catch {
           cellContent += ` <em>(file not found)</em>`;
@@ -919,10 +963,7 @@ function generateStepRow(
       // Aggregate mode: collapse the inline sub-step rollback to a jump-link
       // pointing at its folded entry in the bottom Rollback Plan.
       if (linkRollbacks) {
-        rows += rollbackJumpLink(
-          stepRollbackAnchor(subStep),
-          stepRollbackHeadingText(subStep),
-        );
+        rows += rollbackJumpLink(rollbackLinkFor(linkRollbacks, subStep));
         return;
       }
 
@@ -975,7 +1016,7 @@ function generateSubStepRow(
   operationDir?: string,
   commonVariables?: Record<string, any>,
   tableState: TableState = { open: true },
-  linkRollbacks: boolean = false,
+  linkRollbacks?: RollbackAnchors,
 ): string {
   let rows = '';
 
@@ -1032,6 +1073,12 @@ function generateSubStepRow(
     stepCell += `<br>👥 <em>Reviewer: ${step.reviewer}</em>`;
   }
 
+  // Out-of-band gate the operator confirms (shared cell: common + step vars)
+  const confirmText = confirmLine(step.confirm, (t) =>
+    resolveDisplayText(t, resolveVariables, commonVariables, step.variables),
+  );
+  if (confirmText) stepCell += `<br>☑️ <em>${confirmText}</em>`;
+
   // Add timeline
   if (step.timeline) {
     stepCell += `<br>⏱️ <em>Timeline: ${formatTimelineForDisplay(step.timeline)}</em>`;
@@ -1051,6 +1098,8 @@ function generateSubStepRow(
   if (step.if) {
     stepCell += `<br>🔀 <em>Condition: ${step.if}</em>`;
   }
+  const { ask: subStepAsk } = conditionManualTexts(step);
+  if (subStepAsk) stepCell += `<br>❓ <em>${subStepAsk}</em>`;
 
   // Add evidence requirements if present (metadata only)
   stepCell += formatEvidenceInfo(step.evidence);
@@ -1097,22 +1146,20 @@ function generateSubStepRow(
       }
 
       // Wrap in backticks and escape special characters
-      const cleanCommand = displayCommand
-        .trim()
-        .replace(/\n/g, '<br>')
-        .replace(/\|/g, '\\|') // Escape pipes to prevent table breakage
-        .replace(/`/g, '\\`')
-        .replace(/<br>$/, ''); // Remove trailing <br> tag
+      // Code span with pipes escaped for the table (backticks get a longer fence)
+      const commandSpan = tableCodeSpan(
+        displayCommand.trim().replace(/\n/g, '<br>'),
+      );
 
       if (showCommandSeparately && effectiveStep.instruction) {
         // Show command separately with label
-        cellContent += `<br><br>**Command:**<br>\`${cleanCommand}\``;
+        cellContent += `<br><br>**Command:**<br>${commandSpan}`;
       } else if (!effectiveStep.instruction) {
         // No instruction, just show command
-        cellContent += `\`${cleanCommand}\``;
+        cellContent += commandSpan;
       } else {
         // Both present, inline mode
-        cellContent += `<br><br>\`${cleanCommand}\``;
+        cellContent += `<br><br>${commandSpan}`;
       }
     }
 
@@ -1123,11 +1170,9 @@ function generateSubStepRow(
       if (operationDir) {
         try {
           const scriptPath = path.resolve(operationDir, effectiveStep.script);
-          const scriptContent = fs
-            .readFileSync(scriptPath, 'utf-8')
-            .trimEnd()
-            .replace(/\|/g, '\\|')
-            .replace(/\n/g, '<br>');
+          const scriptContent = escapeTableCodePipes(
+            fs.readFileSync(scriptPath, 'utf-8').trimEnd(),
+          ).replace(/\n/g, '<br>');
           cellContent += `<br>\`\`\`bash<br>${scriptContent}<br>\`\`\``;
         } catch {
           cellContent += ` <em>(file not found)</em>`;
@@ -1259,10 +1304,7 @@ function generateSubStepRow(
 
       // Aggregate mode: collapse the inline nested rollback to a jump-link.
       if (linkRollbacks) {
-        rows += rollbackJumpLink(
-          stepRollbackAnchor(nestedSubStep),
-          stepRollbackHeadingText(nestedSubStep),
-        );
+        rows += rollbackJumpLink(rollbackLinkFor(linkRollbacks, nestedSubStep));
         return;
       }
 
@@ -1355,6 +1397,8 @@ export function generateManualWithMetadata(
     workingOperation = augmented.operation;
     orphanedKeys = augmented.orphanedKeys;
   }
+  // A sub-step with no `session:` shows its nearest ancestor's.
+  workingOperation = withInheritedSessions(workingOperation);
 
   // Filter environments if specified
   let environments = workingOperation.environments;
@@ -1436,7 +1480,7 @@ function generateOverviewSection(overview: Record<string, any>): string {
     }
 
     // Escape pipes in value to prevent table breakage
-    formattedValue = formattedValue.replace(/\|/g, '\\|');
+    formattedValue = escapeTableText(formattedValue);
 
     markdown += `| ${key} | ${formattedValue} |\n`;
   });
@@ -1449,15 +1493,22 @@ function generateOverviewSection(overview: Record<string, any>): string {
  * Core manual content generation (without frontmatter)
  */
 function generateManualContent(
-  operation: Operation,
+  authored: Operation,
   resolveVariables: boolean = false,
   operationDir?: string,
 ): string {
+  // A sub-step with no `session:` shows its nearest ancestor's.
+  const operation = withInheritedSessions(authored);
   // When aggregate_step_rollbacks is on, per-step rollbacks are centralized in
   // the bottom Rollback Plan; inline blocks collapse to jump-links and the
   // duplicate Rollback Procedures section is dropped.
+  // One anchor table for the inline links AND the Rollback Plan headings, so
+  // two steps whose names slug the same still get their own target.
+  const rollbackLinks = rollbackAnchors(operation.steps);
   const aggregateRollbacks =
-    operation.rollback?.aggregate_step_rollbacks === true;
+    operation.rollback?.aggregate_step_rollbacks === true
+      ? rollbackLinks
+      : undefined;
   let markdown = `# Manual for: ${operation.name} (v${operation.version})\n\n`;
   if (operation.description) {
     markdown += `_${operation.description}_\n\n`;
@@ -1598,8 +1649,7 @@ function generateManualContent(
           // at this step's folded entry in the bottom Rollback Plan.
           markdown += closeStepTable(tableState);
           markdown += rollbackJumpLink(
-            stepRollbackAnchor(step),
-            stepRollbackHeadingText(step),
+            rollbackLinkFor(aggregateRollbacks, step),
           );
         } else if (inlineRollbacks.length > 0) {
           // Close current table (next step row reopens lazily)
@@ -1705,6 +1755,7 @@ function generateManualContent(
   const globalRollbackSteps = buildEffectiveRollback(
     operation.rollback,
     operation.steps,
+    rollbackLinks,
   );
   if (operation.rollback && globalRollbackSteps.length > 0) {
     markdown += '## 🔄 Rollback Plan\n\n';
@@ -1742,7 +1793,9 @@ function generateManualContent(
         rb: EffectiveRollbackStep,
         label: string,
       ): void => {
-        const namedLabel = rb.name ? `${label}: ${rb.name}` : label;
+        const namedLabel = rb.name
+          ? `${label}: ${resolveDisplayText(rb.name, resolveVariables, operation.common_variables, rb.variables)}`
+          : label;
         markdown += `| ${namedLabel} |`;
         operation.environments.forEach((env) => {
           const cellContent = renderRollbackCellMarkdown(
@@ -1823,14 +1876,26 @@ export function generateSingleEnvManual(
     workingOperation = augmented.operation;
     orphanedKeys = augmented.orphanedKeys;
   }
+  // A sub-step with no `session:` shows its nearest ancestor's.
+  workingOperation = withInheritedSessions(workingOperation);
 
   const env = workingOperation.environments.find((e) => e.name === targetEnv);
   const envVars = env?.variables ?? {};
 
   // Aggregate mode: inline step rollbacks collapse to jump-links pointing at
   // their folded entries in the bottom Rollback Plan.
+  // Steps whose rollbacks fold into this environment's Rollback Plan: their
+  // `when:` and their entries' `when:` include it. The inline links and the
+  // Plan headings share ONE anchor table built from them.
+  const stepsForRollback = scopeStepRollbacksToEnv(
+    filterStepsForEnvironments(workingOperation.steps ?? [], [targetEnv]),
+    targetEnv,
+  );
+  const rollbackLinks = rollbackAnchors(stepsForRollback);
   const aggregateRollbacks =
-    workingOperation.rollback?.aggregate_step_rollbacks === true;
+    workingOperation.rollback?.aggregate_step_rollbacks === true
+      ? rollbackLinks
+      : undefined;
 
   function resolveCmd(
     cmd: string,
@@ -1901,6 +1966,14 @@ export function generateSingleEnvManual(
       lines.push(`> Condition: ${effectiveStep.if}`);
       lines.push('');
     }
+    const { ask: singleEnvAsk } = conditionManualTexts(
+      effectiveStep,
+      resolveText,
+    );
+    if (singleEnvAsk) {
+      lines.push(`> ❓ ${singleEnvAsk}`);
+      lines.push('');
+    }
 
     if (effectiveStep.instruction) {
       lines.push('**Instructions**');
@@ -1957,6 +2030,12 @@ export function generateSingleEnvManual(
       }
     }
 
+    const confirmText = confirmLine(effectiveStep.confirm, resolveText);
+    if (confirmText) {
+      lines.push(`- [ ] ☑️ ${confirmText}`);
+      lines.push('');
+    }
+
     if (effectiveStep.evidence) {
       const evStatus = effectiveStep.evidence.required
         ? 'Required'
@@ -2007,13 +2086,15 @@ export function generateSingleEnvManual(
     // operation-level plan, so a step-level rollback's own sub_steps render too.
     // Renders EVERY entry (foreach-expanded or hand-authored siblings); the
     // renderer puts each rollback step's own name in its heading.
+    // Only the entries whose `when:` includes this environment (nested ones
+    // are skipped by renderRollbackStepSingleEnv), as the run walks them.
     const inlineRollbacks = (effectiveStep.rollback ?? []).filter(
-      hasRollbackContent,
+      (rb) => hasRollbackContent(rb) && rollbackAppliesToEnv(rb, targetEnv),
     );
     if (aggregateRollbacks && inlineRollbacks.length > 0) {
       // Collapse the inline block to a jump-link into the bottom Rollback Plan.
       lines.push(
-        `↩ **Rollback:** [${stepRollbackHeadingText(step)} ↓](#${stepRollbackAnchor(step)})`,
+        rollbackJumpLink(rollbackLinkFor(aggregateRollbacks, step)).trimEnd(),
       );
       lines.push('');
     } else {
@@ -2101,6 +2182,25 @@ export function generateSingleEnvManual(
       }
     }
 
+    const rbConditions = conditionManualTexts(rb, (t) =>
+      resolve ? substituteVariables(t, envVars, stepVariables) : t,
+    );
+    if (rbConditions.condition) {
+      lines.push(`> ${rbConditions.condition}`);
+      lines.push('');
+    }
+    if (rbConditions.ask) {
+      lines.push(`> ❓ ${rbConditions.ask}`);
+      lines.push('');
+    }
+    const rbConfirm = confirmLine(rb.confirm, (t) =>
+      resolve ? substituteVariables(t, envVars, stepVariables) : t,
+    );
+    if (rbConfirm) {
+      lines.push(`- [ ] ☑️ ${rbConfirm}`);
+      lines.push('');
+    }
+
     if (rb.pic || rb.reviewer) {
       lines.push('**Sign-off:**');
       if (rb.pic) lines.push(`- [ ] PIC (${rb.pic})`);
@@ -2143,7 +2243,10 @@ export function generateSingleEnvManual(
       }
     }
 
+    // A sub-step for other environments is left out; the others keep their
+    // authored numbers (as sub-steps of a step do).
     rb.sub_steps?.forEach((sub, subIndex) => {
+      if (!rollbackAppliesToEnv(sub, targetEnv)) return;
       renderRollbackStepSingleEnv(
         sub,
         `${label}.${subIndex + 1}`,
@@ -2187,7 +2290,6 @@ export function generateSingleEnvManual(
   // Also filter explicit rollback.steps by targetEnv so when-gated entries in
   // the top-level plan do not leak into manuals for non-matching environments.
   const globalRollback = workingOperation.rollback;
-  const stepsForRollback = filterStepsForEnvironments(allSteps, [targetEnv]);
   const filteredGlobalRollback = globalRollback
     ? {
         ...globalRollback,
@@ -2200,6 +2302,7 @@ export function generateSingleEnvManual(
   const globalRollbackSteps = buildEffectiveRollback(
     filteredGlobalRollback,
     stepsForRollback,
+    rollbackLinks,
   );
   if (globalRollback && globalRollbackSteps.length > 0) {
     lines.push('---');

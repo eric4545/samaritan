@@ -1,22 +1,70 @@
 import { homedir } from 'node:os';
-import { dirname } from 'node:path';
+import {
+  basename,
+  dirname,
+  isAbsolute,
+  relative,
+  resolve,
+  sep,
+} from 'node:path';
 import { evidenceLang } from '../manuals/generator';
 import type {
+  RollbackCommandRecord,
   RollbackRecord,
   StepApproval,
+  StepConditionAnswer,
+  StepConfirmation,
   StepEvidenceRef,
   StepRecord,
+  StepVerification,
 } from '../models/step-record';
 import { cleanTerminalOutput, stripControlChars } from './assertions';
+import { escapeTableText } from './markdown-table';
 import { redactLocalPaths } from './path-redact';
+import { imageDataUri, reportMarkdownToHtml } from './report-html';
 import { foldEvents, readEvents, type SessionEvent } from './session-log';
 
 /** Redacts operator-local path prefixes; identity when no bases are known. */
 type Redact = (text: string) => string;
 
-export function generateReport(jsonlPath: string): string {
+/** `session_start` fields that say which runbook a run was (label, key). */
+const RUN_IDENTITY_FIELDS = [
+  ['Operation', 'operation'],
+  ['Environment', 'environment'],
+  ['Group', 'group'],
+] as const;
+
+/** Output formats of the evidence report. PDF: print the HTML from a browser. */
+export const REPORT_FORMATS = ['markdown', 'html'] as const;
+export type ReportFormat = (typeof REPORT_FORMATS)[number];
+
+/** File extension per report format (`run --report <dir>` naming). */
+export const REPORT_EXTENSIONS: Record<ReportFormat, string> = {
+  markdown: '.md',
+  html: '.html',
+};
+
+export interface ReportOptions {
+  /**
+   * `markdown` (default) links evidence files. `html` is one self-contained
+   * file: the same report, with screenshot/photo evidence embedded as
+   * `data:` URIs so it opens offline after being moved or attached.
+   */
+  format?: ReportFormat;
+  /**
+   * Directory the report is WRITTEN to, when that is not the run directory
+   * (`run --report <dir>`, `report --output`, `report merge --output`).
+   * Evidence files are linked relative to it, so the links still open.
+   */
+  linkFrom?: string;
+}
+
+export function generateReport(
+  jsonlPath: string,
+  options: ReportOptions = {},
+): string {
   const events = readEvents(jsonlPath);
-  return renderReport(events, foldEvents(events), dirname(jsonlPath));
+  return renderReport(events, foldEvents(events), dirname(jsonlPath), options);
 }
 
 /**
@@ -28,9 +76,14 @@ export function renderReport(
   events: SessionEvent[],
   folded: { steps: StepRecord[]; rollbacks: RollbackRecord[] },
   runDir?: string,
+  options: ReportOptions = {},
 ): string {
   const sessionStart = events.find((e) => e.type === 'session_start');
-  const sessionEnd = events.find((e) => e.type === 'session_end');
+  // Each segment (the run, then every `resume`) ends with its own
+  // `session_end`: the latest one is how the run ended.
+  const sessionEnd = [...events]
+    .reverse()
+    .find((e) => e.type === 'session_end');
 
   const sessionId = events[0]?.session_id ?? 'unknown';
   const opFile = (sessionStart?.op as string) ?? 'unknown';
@@ -43,6 +96,27 @@ export function renderReport(
       runDir,
       opDir: opFile !== 'unknown' ? dirname(opFile) : undefined,
     });
+  // Evidence files are linked relative to where the report is read from.
+  // A file outside that tree is only linked with `..` when the caller said
+  // where the report goes; otherwise the redacted path is shown.
+  const linkBase = options.linkFrom ?? runDir;
+  const href: Redact = (path) => {
+    if (!linkBase || !isAbsolute(path)) return markdownLinkTarget(redact(path));
+    const rel = relative(resolve(linkBase), path);
+    const outside = rel.startsWith('..') || isAbsolute(rel);
+    return markdownLinkTarget(
+      outside && !options.linkFrom ? redact(path) : rel.split(sep).join('/'),
+    );
+  };
+  // HTML embeds image evidence; a relative path in an old log is read from
+  // the run directory, where the run stored it.
+  const embedImage =
+    options.format === 'html'
+      ? (path: string) =>
+          imageDataUri(
+            isAbsolute(path) || !runDir ? path : resolve(runDir, path),
+          )
+      : undefined;
   const status = (sessionEnd?.status as string) ?? 'unknown';
   const startTs = events[0]?.ts ? formatTs(events[0].ts) : 'unknown';
 
@@ -71,6 +145,14 @@ export function renderReport(
     ? [...steps].reverse().find((s) => s.status === 'pending' && s.started_at)
     : undefined;
   const abortedIndex = abortedStep?.index;
+  // A run stopped by a decision (an approval rejected), not by `q`.
+  // Only this segment's (after the last `session_start`): a run stopped by a
+  // rejection, resumed, then aborted with `q` was aborted, not rejected.
+  const lastStart = events.map((e) => e.type).lastIndexOf('session_start');
+  const stopped = events
+    .slice(Math.max(0, lastStart))
+    .find((e) => e.type === 'run_stopped');
+  const rejectedInRollback = !!stopped?.context;
 
   // If the operator pressed Ctrl+C AFTER all steps completed (e.g. during the
   // session-end confirmation), every step is done even though session_end says
@@ -91,20 +173,38 @@ export function renderReport(
   // Build Markdown
   const lines: string[] = [];
 
-  lines.push(`# Evidence Report: ${opFile}`);
+  // The operation path as a reader elsewhere can use it: home → ~, the
+  // operation's own directory dropped. The absolute path named the operator's
+  // machine in the first line of every shared report.
+  lines.push(`# Evidence Report: ${reportTitlePath(opFile, redact)}`);
   lines.push(
     `Session: ${sessionId} | Date: ${startTs} | Status: ${statusIcon(effectiveStatus)} ${effectiveStatus}`,
   );
   lines.push('');
   lines.push('## Summary');
   lines.push('');
+  // Run identity: one operation file is several runbooks (environments x
+  // groups). Absent on logs written before these fields were recorded.
+  for (const [label, key] of RUN_IDENTITY_FIELDS) {
+    const value = sessionStart?.[key];
+    if (typeof value === 'string' && value) lines.push(`- ${label}: ${value}`);
+  }
   lines.push(`- Steps completed: ${stepsCompleted}/${totalSteps}`);
   if (stepsSkipped > 0) {
-    lines.push(`- Steps skipped: ${stepsSkipped}`);
-  }
-  if (abortedStep) {
+    const byCondition = steps.filter(
+      (s) => s.status === 'skipped' && s.skipReason,
+    ).length;
     lines.push(
-      `- Aborted at step ${abortedStep.index + 1}: ${abortedStep.name}`,
+      `- Steps skipped: ${stepsSkipped}${byCondition ? ` (${byCondition} by condition)` : ''}`,
+    );
+  }
+  if (abortedStep && stopped) {
+    lines.push(
+      `- Stopped at Step ${stepNumber(abortedStep)}: ${abortedStep.name} — approval rejected${rejectedInRollback ? ' in its rollback' : ''}`,
+    );
+  } else if (abortedStep) {
+    lines.push(
+      `- Aborted at Step ${stepNumber(abortedStep)}: ${abortedStep.name}`,
     );
   }
   lines.push(`- Duration: ${duration}`);
@@ -113,7 +213,21 @@ export function renderReport(
   );
   if (overridden.length > 0) {
     lines.push(
-      `- Verification overridden: ${overridden.map((s) => `Step ${s.index + 1}`).join(', ')}`,
+      `- Verification overridden: ${overridden.map((s) => `Step ${stepNumber(s)}`).join(', ')}`,
+    );
+  }
+
+  const attested = steps.filter((s) => s.condition?.answer);
+  if (attested.length > 0) {
+    lines.push(
+      `- Conditions attested: ${attested.map((s) => `Step ${stepNumber(s)}`).join(', ')}`,
+    );
+  }
+
+  const confirmed = steps.filter((s) => s.confirmation?.by);
+  if (confirmed.length > 0) {
+    lines.push(
+      `- Confirmed out of band: ${confirmed.map((s) => `Step ${stepNumber(s)}`).join(', ')}`,
     );
   }
 
@@ -129,27 +243,62 @@ export function renderReport(
   if (operators.length) lines.push(`- Operators: ${operators.join(', ')}`);
 
   lines.push('');
+  // Steps the operator rolled back with `[r]` (their own rollback, confirmed
+  // run at least in part). Such a step is left `pending` in the log, which
+  // read as "not finished" with no hint that it was undone.
+  const rolledBack = new Set(
+    rollbacks
+      .filter(
+        (rb) =>
+          (!rb.context || rb.context === 'rollback') &&
+          ['completed', 'partial', 'success'].includes(rb.status ?? ''),
+      )
+      .map((rb) => rb.step),
+  );
+  const marks: StepMarks = {
+    abortedIndex,
+    rolledBack,
+    stoppedByRejection: !!stopped,
+  };
+  lines.push(...renderStepOverview(steps, marks));
 
   for (const step of steps) {
-    lines.push(...renderStep(step, redact, abortedIndex));
+    lines.push(...renderStep(step, redact, href, marks, embedImage));
   }
 
   // Approval Trail — aggregates every step-level approve/reject decision so
   // the change-management gate is auditable in one place.
-  const approved = steps.flatMap((s) =>
-    s.approval ? [{ step: s, approval: s.approval }] : [],
-  );
+  // Rollback entries are approved (or rejected) on the same bar as steps.
+  const stepNumberOf = (index: number): string =>
+    stepNumber(steps.find((s) => s.index === index) ?? { index });
+  const approved = [
+    ...steps.flatMap((s) =>
+      s.approval
+        ? [{ what: `Step ${stepNumber(s)}: ${s.name}`, approval: s.approval }]
+        : [],
+    ),
+    ...rollbacks.flatMap((rb) =>
+      rb.commands.flatMap((c) =>
+        c.approval
+          ? [
+              {
+                what: `Rollback ${c.label ?? ''} of Step ${stepNumberOf(rb.step)}: ${c.name ?? ''}`,
+                approval: c.approval,
+              },
+            ]
+          : [],
+      ),
+    ),
+  ];
   lines.push('## Approval Trail');
   lines.push('');
   if (approved.length === 0) {
     lines.push('_(none)_');
   } else {
-    for (const { step, approval } of approved) {
+    for (const { what, approval } of approved) {
       const decision = approval.approved ? '✅ approved' : '❌ rejected';
       const who = `${approval.approver} at ${formatTs(approval.timestamp)}`;
-      lines.push(
-        `- **Step ${step.index + 1}: ${step.name}** — ${decision} by ${who}`,
-      );
+      lines.push(`- **${what}** — ${decision} by ${who}`);
       if (approval.rationale)
         lines.push(`  - Rationale: ${approval.rationale}`);
     }
@@ -163,14 +312,97 @@ export function renderReport(
   if (rollbacks.length === 0) {
     lines.push('_(none)_');
   } else {
-    for (const rb of rollbacks) lines.push(...renderRollback(rb, redact));
+    for (const rb of rollbacks)
+      lines.push(
+        ...renderRollback(rb, redact, stepNumberOf(rb.step), href, embedImage),
+      );
   }
 
   // Every rendered field is already cleaned where it carries terminal output;
   // this final pass guarantees the whole report is plain UTF-8 Markdown — no
   // NUL/SI/ESC left from names, notes, reasons or commands (Slack and `file`
-  // treat a single NUL as binary).
-  return stripControlChars(lines.join('\n'));
+  // treat a single NUL as binary). HTML is built from that same Markdown.
+  const markdown = stripControlChars(lines.join('\n'));
+  return options.format === 'html' ? reportMarkdownToHtml(markdown) : markdown;
+}
+
+/** Run-level facts about a step that its own record does not carry. */
+interface StepMarks {
+  abortedIndex?: number;
+  rolledBack: ReadonlySet<number>;
+  /** The run stopped at `abortedIndex` because an approval was rejected. */
+  stoppedByRejection?: boolean;
+}
+
+const isRolledBack = (step: StepRecord, marks: StepMarks): boolean =>
+  step.status === 'pending' && marks.rolledBack.has(step.index);
+
+/** One-word outcome per step for the overview table. */
+function stepOutcome(step: StepRecord, marks: StepMarks): string {
+  if (isRolledBack(step, marks)) return '↩ rolled back';
+  if (step.index === marks.abortedIndex && marks.stoppedByRejection)
+    return step.approval?.approved === false
+      ? '⛔ rejected — run stopped'
+      : '⛔ run stopped (rollback approval rejected)';
+  if (step.index === marks.abortedIndex) return '🛑 aborted here';
+  if (step.status === 'completed') return '✅ completed';
+  if (step.status === 'skipped')
+    return step.skipReason ? '⏭ skipped (condition)' : '⏭ skipped';
+  if (step.status === 'failed') return '❌ failed';
+  return '⏳ not finished';
+}
+
+/** How the step was checked: verify result, out-of-band confirmation, approval. */
+function stepCheckSummary(step: StepRecord): string {
+  const parts: string[] = [];
+  const v = step.verification;
+  if (v && (v.checks.length > 0 || v.override)) {
+    parts.push(
+      v.pass ? '✅ verify' : v.override ? '⚠️ overridden' : '❌ verify',
+    );
+  }
+  if (step.confirmation) {
+    parts.push(step.confirmation.by ? '☑️ confirmed' : '❌ not confirmed');
+  }
+  if (step.condition) {
+    parts.push(step.condition.answer ? '❓ attested' : '❓ answered no');
+  }
+  if (step.approval) {
+    parts.push(step.approval.approved ? '✅ approved' : '❌ rejected');
+  }
+  return parts.join(', ') || '—';
+}
+
+/**
+ * The run at a glance: one row per step, so a reader finds the skipped,
+ * failed or unchecked step without scrolling through every section. Rows link
+ * nowhere on purpose (heading slugs differ between Markdown renderers).
+ */
+function renderStepOverview(steps: StepRecord[], marks: StepMarks): string[] {
+  if (steps.length === 0) return [];
+  const lines = [
+    '## Steps at a glance',
+    '',
+    '| # | Step | Outcome | Checked | Evidence | Duration |',
+    '|---|---|---|---|---|---|',
+  ];
+  for (const step of steps) {
+    const duration =
+      typeof step.duration_ms === 'number'
+        ? formatDurationMs(step.duration_ms)
+        : '—';
+    lines.push(
+      `| ${stepNumber(step)} | ${escapeTableText(step.name)} | ${stepOutcome(step, marks)} | ${stepCheckSummary(step)} | ${step.evidence.length || '—'} | ${duration} |`,
+    );
+  }
+  lines.push('');
+  return lines;
+}
+
+function reportTitlePath(opFile: string, redact: Redact): string {
+  if (opFile === 'unknown' || !isAbsolute(opFile)) return opFile;
+  const redacted = redact(opFile);
+  return redacted && redacted !== opFile ? redacted : basename(opFile);
 }
 
 const ROLLBACK_TITLES: Record<string, string> = {
@@ -178,11 +410,24 @@ const ROLLBACK_TITLES: Record<string, string> = {
   nearest: 'Nearest-upstream rollback (triggered at Step',
 };
 
+/** How the report credits a `[y]` Enter (operator-triggered, guarded). */
+const ENTER_SENT_NOTE = 'Enter sent from samaritan `[y]`';
+
 const ROLLBACK_OUTCOMES: Record<string, string> = {
   executed: '✅ run by operator',
   skipped: '⏭ skipped',
   aborted: '⛔ not run (rollback aborted)',
+  rejected: '❌ approval rejected — run stopped',
 };
+
+/**
+ * The number a step is shown under: the manual's (`1.2.1`, recorded on
+ * `step_start`), so the report reads like the run and the manual. Logs from
+ * before it was recorded only have the flat position.
+ */
+function stepNumber(step: { index: number; label?: string }): string {
+  return step.label ?? String(step.index + 1);
+}
 
 /**
  * Render one rollback: what was shown/sent, what the operator confirmed per
@@ -190,21 +435,31 @@ const ROLLBACK_OUTCOMES: Record<string, string> = {
  * `completed` only when every entry was confirmed run (or, for a spawn-own
  * tmux run, sent). Entries never confirmed read `not run`.
  */
-function renderRollback(rb: RollbackRecord, redact: Redact): string[] {
+function renderRollback(
+  rb: RollbackRecord,
+  redact: Redact,
+  stepNum: string,
+  href: Redact,
+  embedImage?: EmbedImage,
+): string[] {
   const lines: string[] = [];
   const title = ROLLBACK_TITLES[rb.context ?? ''];
   lines.push(
-    title
-      ? `### ${title} ${rb.step + 1})`
-      : `### Rollback for Step ${rb.step + 1}`,
+    title ? `### ${title} ${stepNum})` : `### Rollback for Step ${stepNum}`,
   );
   lines.push(`**Triggered by**: ${rb.triggeredBy}`);
   lines.push('');
   for (const cmd of rb.commands) {
+    // Walked by the step loop (one record per entry, with a label).
+    if (cmd.label !== undefined) {
+      lines.push(...renderRollbackEntry(cmd, redact, href, embedImage));
+      continue;
+    }
     if (cmd.displayed) {
       const outcome = ROLLBACK_OUTCOMES[cmd.outcome ?? ''] ?? '⚠️ not run';
       const notes = [
         ...(cmd.pasted ? ['pasted into pane'] : []),
+        ...(cmd.enterSent ? [ENTER_SENT_NOTE] : []),
         ...(cmd.verified === undefined
           ? []
           : [cmd.verified ? 'verify ✅' : 'verify ❌']),
@@ -216,6 +471,11 @@ function renderRollback(rb: RollbackRecord, redact: Redact): string[] {
       lines.push(
         `- ${outcome}: ${label}${body}${notes.length ? ` (${notes.join(', ')})` : ''}`,
       );
+      if (cmd.condition)
+        lines.push(...renderCondition(cmd.condition, redact, '  '));
+      if (cmd.confirmation) {
+        lines.push(...renderConfirmation(cmd.confirmation, redact, '  '));
+      }
       continue;
     }
     lines.push(
@@ -228,14 +488,87 @@ function renderRollback(rb: RollbackRecord, redact: Redact): string[] {
     }
   }
   if (rb.status) {
+    const applicable =
+      typeof rb.total === 'number' ? rb.total - (rb.notApplicable ?? 0) : 0;
     const counts =
       typeof rb.total === 'number'
-        ? ` — ${rb.executed ?? 0}/${rb.total} step(s) confirmed run${rb.skipped ? `, ${rb.skipped} skipped` : ''}`
+        ? ` — ${rb.executed ?? 0}/${applicable} step(s) confirmed run${rb.skipped ? `, ${rb.skipped} skipped` : ''}${rb.notApplicable ? `, ${rb.notApplicable} skipped by condition` : ''}`
         : '';
     lines.push('');
     lines.push(`**Status**: ${rollbackStatusLabel(rb.status)}${counts}`);
   }
   lines.push('');
+  return lines;
+}
+
+/**
+ * One entry of a rollback walked by the step loop: its outcome line (as
+ * before), then what a step would show under it — approval, verify,
+ * confirmation, notes, evidence, the output of a command samaritan sent.
+ * A grouping entry (with sub-steps) is a heading line only.
+ */
+function renderRollbackEntry(
+  cmd: RollbackCommandRecord,
+  redact: Redact,
+  href: Redact,
+  embedImage?: EmbedImage,
+): string[] {
+  const title = [cmd.label, cmd.name].filter(Boolean).join(' ');
+  if (cmd.section) return [`- ▸ ${title}`];
+  const outcome = cmd.skipReason
+    ? '⏭ skipped, condition not met'
+    : cmd.outcome === 'executed' && cmd.approval?.approved
+      ? '✅ approved'
+      : (ROLLBACK_OUTCOMES[cmd.outcome ?? ''] ?? '⚠️ not run');
+  const flags = [
+    ...(cmd.sent ? ['sent from samaritan'] : []),
+    ...(cmd.pasted ? ['pasted into pane'] : []),
+    ...(cmd.enterSent ? [ENTER_SENT_NOTE] : []),
+    ...(cmd.verified === undefined
+      ? []
+      : [cmd.verified ? 'verify ✅' : 'verify ❌']),
+  ];
+  const body = !cmd.command
+    ? ''
+    : cmd.instruction
+      ? ` — ${redact(cmd.command)}`
+      : ` — \`${redact(cmd.command)}\``;
+  const lines = [
+    `- ${outcome}: ${title}${body}${flags.length ? ` (${flags.join(', ')})` : ''}`,
+  ];
+  // Details nest under the entry's bullet.
+  // Every line, also inside a multi-line body: a fence only nests when its
+  // content is indented with it.
+  const nest = (block: string[]) => {
+    for (const line of block.flatMap((l) => l.split('\n')))
+      lines.push(line ? `  ${line}` : '');
+  };
+  if (cmd.skipReason) lines.push(`  - Reason: ${redact(cmd.skipReason)}`);
+  if (cmd.condition)
+    lines.push(...renderCondition(cmd.condition, redact, '  '));
+  if (cmd.approval) {
+    const a = cmd.approval;
+    lines.push(
+      `  - Approval: ${a.approved ? '✅ approved' : '❌ rejected'} by ${a.approver} at ${formatTs(a.timestamp)}${a.rationale ? ` — ${a.rationale}` : ''}`,
+    );
+  }
+  if (cmd.verification) nest(renderVerificationOf(cmd.verification, redact));
+  if (cmd.confirmation) {
+    lines.push(...renderConfirmation(cmd.confirmation, redact, '  '));
+  }
+  for (const note of cmd.notes ?? [])
+    lines.push(`  - Note: ${note.replace(/\n/g, '\n    ')}`);
+  for (const evidence of cmd.evidence ?? []) {
+    lines.push('');
+    nest(renderEvidenceBlock(evidence, redact, href, embedImage));
+  }
+  if (cmd.sent && cmd.output) {
+    const output = redact(cleanTerminalOutput(cmd.output)).trim();
+    const fence = codeFence(output);
+    lines.push('', `  ${fence}`);
+    for (const line of output.split('\n')) lines.push(`  ${line}`);
+    lines.push(`  ${fence}`);
+  }
   return lines;
 }
 
@@ -246,13 +579,19 @@ function rollbackStatusLabel(status: string): string {
   return status;
 }
 
+/** A `data:` URI for an image file, or `undefined` when it cannot be embedded. */
+type EmbedImage = (path: string) => string | undefined;
+
 function renderStep(
   step: StepRecord,
   redact: Redact,
-  abortedIndex?: number,
+  href: Redact,
+  marks: StepMarks,
+  embedImage?: EmbedImage,
 ): string[] {
   const lines: string[] = [];
-  const stepNum = step.index + 1;
+  const stepNum = stepNumber(step);
+  const rolledBackSuffix = isRolledBack(step, marks) ? ' ↩ (rolled back)' : '';
   const firstCmd = step.commands[0];
   const skippedSuffix = step.status === 'skipped' ? ' ⏭ (skipped)' : '';
   const overriddenSuffix =
@@ -262,9 +601,13 @@ function renderStep(
   // The step that was in progress when the operator aborted — flag it so the
   // report makes the stop point obvious instead of looking like a clean step.
   const abortedSuffix =
-    step.index === abortedIndex ? ' 🛑 (aborted here — in progress)' : '';
+    step.index === marks.abortedIndex && !rolledBackSuffix
+      ? marks.stoppedByRejection
+        ? ' ⛔ (approval rejected — the run stopped here)'
+        : ' 🛑 (aborted here — in progress)'
+      : '';
   lines.push(
-    `## Step ${stepNum}: ${step.name}${skippedSuffix}${overriddenSuffix}${abortedSuffix}`,
+    `## Step ${stepNum}: ${step.name}${skippedSuffix}${overriddenSuffix}${rolledBackSuffix}${abortedSuffix}`,
   );
   lines.push('');
 
@@ -282,10 +625,18 @@ function renderStep(
     lines.push(`**Operator**: ${step.executed_by}`);
   }
 
+  if (step.status === 'skipped' && step.skipReason) {
+    lines.push('');
+    lines.push(`**Skipped**: condition not met — ${redact(step.skipReason)}`);
+  }
+  if (step.condition) lines.push(...renderCondition(step.condition, redact));
+
   for (const cmd of step.commands) {
     lines.push('');
     if (cmd.displayed) {
-      lines.push(`**Command (run by operator)**: \`${redact(cmd.command)}\``);
+      lines.push(
+        `**Command (run by operator)**: \`${redact(cmd.command)}\`${cmd.enterSent ? ` — ⏎ ${ENTER_SENT_NOTE}` : ''}`,
+      );
     } else {
       lines.push(`**Command sent**: \`${redact(cmd.command)}\``);
     }
@@ -314,15 +665,21 @@ function renderStep(
 
   if (step.approval) lines.push(...renderApproval(step.approval));
 
+  if (step.confirmation) {
+    lines.push(...renderConfirmation(step.confirmation, redact));
+  }
+
   if (step.notes.length) {
     lines.push('');
     lines.push('**Notes**');
-    for (const note of step.notes) lines.push(`- ${note}`);
+    // A pasted multi-line note stays inside its bullet.
+    for (const note of step.notes)
+      lines.push(`- ${note.replace(/\n/g, '\n  ')}`);
   }
 
   for (const evidence of step.evidence) {
     lines.push('');
-    lines.push(...renderEvidenceBlock(evidence, redact));
+    lines.push(...renderEvidenceBlock(evidence, redact, href, embedImage));
   }
 
   lines.push('');
@@ -338,7 +695,13 @@ function renderStep(
  * why. An overridden failure reads `⚠️ OVERRIDDEN`, never a bare `❌ FAIL`.
  */
 function renderVerification(step: StepRecord, redact: Redact): string[] {
-  const v = step.verification;
+  return renderVerificationOf(step.verification, redact);
+}
+
+function renderVerificationOf(
+  v: StepVerification | undefined,
+  redact: Redact,
+): string[] {
   if (!v || (v.checks.length === 0 && !v.override)) return [];
   const lines: string[] = [''];
   const state = v.pass ? '✅ PASS' : v.override ? '⚠️ OVERRIDDEN' : '❌ FAIL';
@@ -412,6 +775,61 @@ function renderCheck(
   return lines;
 }
 
+/**
+ * A `confirm:` gate: a check made outside the pane that the operator asserted.
+ * Reads `✅ CONFIRMED by … at …` with the result they typed — distinct from a
+ * plain completion and from `⚠️ OVERRIDDEN`. A gate only ever answered `n`
+ * reads `❌ NOT CONFIRMED`.
+ */
+function renderConfirmation(
+  confirmation: StepConfirmation,
+  redact: Redact,
+  indent = '',
+): string[] {
+  const lines = indent ? [] : [''];
+  const declined = confirmation.declined
+    ? ` (answered "no" ${confirmation.declined}× first)`
+    : '';
+  const state = confirmation.by
+    ? `✅ CONFIRMED by ${confirmation.by} at ${formatTs(confirmation.at ?? '')}${declined}`
+    : `❌ NOT CONFIRMED (answered "no" ${confirmation.declined ?? 0}×)`;
+  lines.push(`${indent}**Confirmation (out of band)**: ${state}`);
+  lines.push(`${indent}- Asked: ${redact(confirmation.prompt)}`);
+  if (confirmation.result) {
+    const result = redact(cleanTerminalOutput(confirmation.result)).trim();
+    if (result.includes('\n') || result.includes('`')) {
+      const fence = codeFence(result);
+      lines.push(`${indent}- Result:`, '');
+      for (const line of [fence, ...result.split('\n'), fence])
+        lines.push(`${indent}  ${line}`);
+    } else {
+      lines.push(`${indent}- Result: ${result}`);
+    }
+  } else if (confirmation.by) {
+    lines.push(`${indent}- Result: _(none recorded)_`);
+  }
+  return lines;
+}
+
+/**
+ * An `ask_if:` condition: what was asked before the command was shown, the
+ * answer, and who gave it when. `y` reads `✅ HOLDS`, `n`/Enter `⏭ DOES NOT HOLD`.
+ */
+function renderCondition(
+  condition: StepConditionAnswer,
+  redact: Redact,
+  indent = '',
+): string[] {
+  const lines = indent ? [] : [''];
+  const who = condition.by ? ` by ${condition.by}` : '';
+  const state = condition.answer
+    ? `✅ HOLDS — attested${who} at ${formatTs(condition.at)}`
+    : `⏭ DOES NOT HOLD — answered${who} at ${formatTs(condition.at)}`;
+  lines.push(`${indent}**Condition (asked before the command)**: ${state}`);
+  lines.push(`${indent}- Asked: ${redact(condition.condition)}`);
+  return lines;
+}
+
 function renderApproval(approval: StepApproval): string[] {
   const decision = approval.approved ? '✅ approved' : '❌ rejected';
   const lines = [''];
@@ -422,9 +840,41 @@ function renderApproval(approval: StepApproval): string[] {
   return lines;
 }
 
+/**
+ * A link destination Markdown accepts: one with spaces or brackets has to be
+ * wrapped in `<...>`, or the image/link renders as plain text.
+ */
+function markdownLinkTarget(target: string): string {
+  return /[\s()<>]/.test(target)
+    ? `<${target.replace(/[<>]/g, encodeURIComponent)}>`
+    : target;
+}
+
+const IMAGE_TYPES = new Set(['screenshot', 'photo']);
+
+/**
+ * Text for `[...]` / `![...]`: an operator's description is free text, and a
+ * `]` in it ("Grafana [prod] panel]") ended the alt text early, so the image
+ * rendered as prose with its whole target visible (in HTML, the base64 of
+ * the screenshot). Brackets and backslashes are escaped; a line break would
+ * split the link across lines, so it becomes a space.
+ */
+function linkText(text: string): string {
+  // split, not /\s*\n\s*/: that regex rescans a long run of spaces from
+  // every position in it (polynomial time on a crafted description).
+  return text
+    .split('\n')
+    .map((line) => line.trim())
+    .filter(Boolean)
+    .join(' ')
+    .replace(/[\\[\]]/g, '\\$&');
+}
+
 function renderEvidenceBlock(
   evidence: StepEvidenceRef,
   redact: Redact,
+  href: Redact,
+  embedImage?: EmbedImage,
 ): string[] {
   const lines: string[] = [];
   const label = evidence.description
@@ -434,22 +884,48 @@ function renderEvidenceBlock(
   lines.push('');
 
   if (evidence.path) {
-    if (evidence.type === 'screenshot' || evidence.type === 'photo') {
-      lines.push(`![Evidence](${redact(evidence.path)})`);
+    const name = evidence.filename ?? evidence.type;
+    if (!IMAGE_TYPES.has(evidence.type)) {
+      lines.push(`[${linkText(name)}](${href(evidence.path)})`);
+    } else if (embedImage) {
+      // HTML: the image itself, so the report is one file. One that cannot be
+      // read (moved, deleted, not really an image) stays a link and says so.
+      const dataUri = embedImage(evidence.path);
+      lines.push(
+        dataUri
+          ? `![${linkText(evidence.description ?? name)}](${dataUri})`
+          : `[${linkText(name)}](${href(evidence.path)}) _(not embedded: file missing or not an image)_`,
+      );
     } else {
-      lines.push(`[View ${evidence.type}](${redact(evidence.path)})`);
+      lines.push(
+        `![${linkText(evidence.description ?? name)}](${href(evidence.path)})`,
+      );
     }
+  } else if (evidence.type === 'link' && evidence.content) {
+    // A URL (chat message, CI build, dashboard): a link, not a code block.
+    lines.push(`<${evidence.content.trim()}>`);
   } else if (evidence.content) {
     // Reuse evidenceLang() so captured-evidence code blocks fence
     // consistently with evidence.results rendering in the manual generator.
     // Clean terminal noise then redact local paths so auto-captured verify
     // output reads well and doesn't leak the operator's filesystem.
-    lines.push(`\`\`\`${evidenceLang(evidence.type)}`);
-    lines.push(redact(cleanTerminalOutput(evidence.content)).trim());
-    lines.push('```');
+    const body = redact(cleanTerminalOutput(evidence.content)).trim();
+    const fence = codeFence(body);
+    lines.push(`${fence}${evidenceLang(evidence.type)}`);
+    lines.push(body);
+    lines.push(fence);
   }
 
   return lines;
+}
+
+/** A fence longer than any backtick run in the body, so it cannot end early. */
+function codeFence(body: string): string {
+  const longest = Math.max(
+    0,
+    ...(body.match(/`+/g) ?? []).map((run) => run.length),
+  );
+  return '`'.repeat(Math.max(3, longest + 1));
 }
 
 function formatTs(ts: string): string {

@@ -67,24 +67,30 @@
                 "description": "Inherit environment definition from manifest"
               },
               "description": {
+                "description": "Shown next to the environment in the manuals and at the start of a run.",
                 "type": "string"
               },
               "variables": {
+                "description": "Values for `${VAR}` in this environment. They win over the top-level `variables:`.",
                 "type": "object"
               },
               "targets": {
+                "description": "Hosts or clusters this environment covers. Listed in the manual's environment table; nothing connects to them.",
                 "type": "array",
                 "items": {
                   "type": "string"
                 }
               },
               "approval_required": {
+                "description": "Shown in the manuals. `run` prints a warning at the start, and `validate --strict` warns when a production environment does not set it. Nothing blocks the run.",
                 "type": "boolean"
               },
               "validation_required": {
+                "description": "Shown in `generate docs` and at the start of a run. `validate --strict` warns when a production environment does not set it. Nothing is enforced.",
                 "type": "boolean"
               },
               "restrictions": {
+                "description": "Free-text access notes, listed by `generate docs`. Not enforced.",
                 "type": "array",
                 "items": {
                   "type": "string"
@@ -109,9 +115,31 @@
       "type": "object",
       "description": "Variables shared across all environments (convenience alias of common_variables; common_variables wins on key conflict)"
     },
+    "groups": {
+      "type": "array",
+      "minItems": 1,
+      "description": "Groups of this operation: near-identical runbooks kept in one file. Each group has its own variables, and a step lists the groups it belongs to in `groups:`. Select one with --group.",
+      "items": {
+        "type": "object",
+        "required": ["name"],
+        "additionalProperties": false,
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]*$",
+            "description": "Group name; used on the command line and as the output directory"
+          },
+          "description": { "type": "string" },
+          "variables": {
+            "type": "object",
+            "description": "Variables for this group. They override common_variables; an environment's own variables override them."
+          }
+        }
+      }
+    },
     "common_variables": {
       "type": "object",
-      "description": "Common variables shared across all environments (can be overridden by environment-specific variables)"
+      "description": "The older name of `variables:`: values shared across all environments (an environment's own variables win). Prefer `variables:`; when both set a name, `common_variables` wins. Opt-in lint `compat/common-variables` flags it."
     },
     "env_file": {
       "type": "string",
@@ -160,13 +188,18 @@
           "type": "string",
           "minLength": 1,
           "description": "sessions: key used by steps and rollback steps that have no session: of their own, so they can be sent, pasted ([p]) and verified ([v]) in that pane. Applied at run time only; generated manuals are unchanged."
+        },
+        "advance_on_pass": {
+          "type": "boolean",
+          "default": false,
+          "description": "Sidecar/manual run: when a step's `expect` verify passes, complete the step without waiting for Enter. A step with no `expect`, a failed verify, missing required evidence or a `confirm:` gate still waits for the operator."
         }
       },
       "additionalProperties": false
     },
     "steps": {
       "type": "array",
-      "description": "The ordered steps of the operation. An entry may instead be `{ uses: <file>, with: {...} }` to expand the steps of another file inline.",
+      "description": "The ordered steps of the operation. An entry may instead be `{ uses: <file>, with: {...} }` to expand the steps of another file inline, or a bare command string: a manual step whose name is the command's first line.",
       "minItems": 1,
       "items": {
         "oneOf": [
@@ -182,15 +215,26 @@
               "with": {
                 "type": "object",
                 "description": "Variables to pass to the included file (all ${VAR} placeholders must be provided)"
+              },
+              "groups": {
+                "type": "array",
+                "items": { "type": "string", "minLength": 1 },
+                "minItems": 1,
+                "description": "Only include this step for these groups (declared in the top-level `groups:`). Omit to include it for every group."
               }
             },
             "description": "Inline step composition — expands all steps from the referenced file at this position"
           },
           {
             "type": "object",
-            "required": ["name", "type"],
+            "required": ["name"],
+            "anyOf": [
+              { "required": ["type"] },
+              { "not": { "required": ["uses"] } }
+            ],
             "properties": {
               "id": {
+                "description": "A stable name for the step: `needs` can refer to it, and the `[b]`/`[j]` pickers and `--from-step` accept it. Must be unique.",
                 "type": "string"
               },
               "name": {
@@ -199,7 +243,9 @@
               },
               "type": {
                 "type": "string",
-                "enum": ["automatic", "manual", "approval", "conditional"]
+                "enum": ["automatic", "manual", "approval", "conditional"],
+                "default": "manual",
+                "description": "How the step is driven. Optional: a step without `type` is `manual`."
               },
               "phase": {
                 "type": "string",
@@ -207,9 +253,11 @@
                 "description": "Execution phase of the step"
               },
               "description": {
+                "description": "One line shown under the step heading in the manuals and in a run.",
                 "type": "string"
               },
               "command": {
+                "description": "The shell command, `${VAR}` resolved per environment. Shown in the manuals and pasted by `[p]` in a run. samaritan never runs it itself.",
                 "type": "string"
               },
               "script": {
@@ -217,11 +265,17 @@
                 "description": "Path to an external shell script (relative to operation file). Content is read and embedded in generated manuals."
               },
               "instruction": {
+                "description": "What the operator does, as Markdown. Shown in the manuals and in a run.",
                 "type": "string"
               },
               "if": {
                 "type": "string",
-                "description": "Condition for conditional steps"
+                "description": "Run the step only when this holds; otherwise it is skipped and the reason recorded. `success()` / `failure()` (the step just before completed / failed), `always()`, `steps.<id>.status == 'completed'` (or `failed`, `skipped`, `pending`), `${VAR} == 'x'` / `env.VAR != 'x'`, combined with `&&` (and), a double pipe (or), `!` and parentheses; may be wrapped in a GitHub Actions-style expression marker (a dollar sign and double braces). A condition that does not parse, or names an unknown step, is a validate error; an undefined variable stops the run before any step."
+              },
+              "ask_if": {
+                "type": "string",
+                "minLength": 1,
+                "description": "A condition only a person can check. Asked before the step's command is shown: `y` runs it, `n` or Enter skips it; the answer and who gave it are recorded in the run log and report."
               },
               "timeout": {
                 "type": "number",
@@ -232,6 +286,8 @@
                 "minimum": 0
               },
               "env": {
+                "deprecated": true,
+                "description": "DEPRECATED - not passed to the command (samaritan never runs it) and not shown anywhere (lint `compat/unused-field`). Say it in the `instruction:`, or set it in `sessions.<name>.env`.",
                 "type": "object"
               },
               "uses": {
@@ -248,12 +304,16 @@
               },
               "evidence": {
                 "type": "object",
+                "additionalProperties": false,
+                "description": "What the operator records for this step. `required` and `types` drive the run; `results` is evidence written into the file by hand and embedded in generated manuals.",
                 "properties": {
                   "required": {
-                    "type": "boolean"
+                    "type": "boolean",
+                    "description": "`run` refuses to complete the step until at least one piece of evidence is recorded with [e] (any kind counts). Off with --no-require-evidence."
                   },
                   "types": {
                     "type": "array",
+                    "description": "The kinds of evidence the step asks for. Shown to the operator in manuals and in the run; a hint, not a filter.",
                     "items": {
                       "type": "string",
                       "enum": [
@@ -262,17 +322,20 @@
                         "command_output",
                         "file",
                         "photo",
-                        "video"
+                        "video",
+                        "link",
+                        "text"
                       ]
                     }
                   },
                   "results": {
                     "type": "object",
-                    "description": "Environment-keyed evidence results (e.g., { staging: [...], production: [...] })",
+                    "description": "Evidence already collected, written here by hand and embedded in generated manuals, keyed by environment name (e.g., { staging: [...], production: [...] }). A run never writes to it; evidence recorded during a run goes to the run's report.md.",
                     "additionalProperties": {
                       "type": "array",
                       "items": {
                         "type": "object",
+                        "additionalProperties": false,
                         "required": ["type"],
                         "properties": {
                           "type": {
@@ -283,7 +346,9 @@
                               "command_output",
                               "file",
                               "photo",
-                              "video"
+                              "video",
+                              "link",
+                              "text"
                             ]
                           },
                           "file": {
@@ -292,7 +357,7 @@
                           },
                           "content": {
                             "type": "string",
-                            "description": "Inline content (for text-based evidence)"
+                            "description": "Inline content: the text itself, or the URL when type is link"
                           },
                           "description": {
                             "type": "string",
@@ -309,24 +374,31 @@
                 }
               },
               "continue_on_error": {
+                "description": "Shown in `generate docs`. Used only by `run --auto-approve`, which marks steps complete without running them; the interactive run ignores it.",
                 "type": "boolean"
               },
               "needs": {
+                "description": "Earlier steps this one depends on, by name or `id` (top-level steps; in a `uses:` file, that file's steps first). Before the step starts, a run walks each need that has not completed in this run first (asked once; `y` starts without it), then comes back; a completed need is never run again. `validate` errors on a name that matches no step, a later step, a cycle, or a step `when:` leaves out of an environment this step runs in. The global rollback undoes in reverse dependency order.",
                 "type": "array",
                 "items": {
                   "type": "string"
                 }
               },
               "sub_steps": {
+                "description": "Nested steps. The parent becomes a section heading; each sub-step is numbered under it (`2.1`, `2.2`).",
                 "type": "array",
                 "items": {
                   "$ref": "#/properties/steps/items"
                 }
               },
               "manual_override": {
+                "deprecated": true,
+                "description": "DEPRECATED - nothing reads it (lint `compat/unused-field`). Remove it.",
                 "type": "boolean"
               },
               "manual_instructions": {
+                "deprecated": true,
+                "description": "DEPRECATED - not shown anywhere (lint `compat/unused-field`). Put the text in `instruction:`.",
                 "type": "string"
               },
               "ticket": {
@@ -359,6 +431,9 @@
               "reviewer": {
                 "type": "string",
                 "description": "Reviewer/buddy who monitors and verifies the PIC's work"
+              },
+              "confirm": {
+                "$ref": "#/definitions/confirm"
               },
               "session": {
                 "type": "string",
@@ -468,14 +543,25 @@
                 "additionalProperties": false,
                 "description": "Step-level rendering and substitution options"
               },
-              "when": {
+              "groups": {
                 "type": "array",
-                "items": {
-                  "type": "string",
-                  "minLength": 1
-                },
+                "items": { "type": "string", "minLength": 1 },
                 "minItems": 1,
-                "description": "Conditional rendering: only show this step for specified environments"
+                "description": "Only include this step for these groups (declared in the top-level `groups:`). Omit to include it for every group."
+              },
+              "when": {
+                "description": "Conditional rendering: only show this step for specified environments. One environment may be written as a plain name (`when: production`).",
+                "oneOf": [
+                  {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "minLength": 1
+                    },
+                    "minItems": 1
+                  },
+                  { "type": "string", "minLength": 1 }
+                ]
               },
               "variants": {
                 "type": "object",
@@ -500,6 +586,7 @@
                     "continue_on_error": { "type": "boolean" },
                     "pic": { "type": "string" },
                     "reviewer": { "type": "string" },
+                    "confirm": { "$ref": "#/definitions/confirm" },
                     "ticket": {
                       "$ref": "#/properties/steps/items/oneOf/1/properties/ticket"
                     },
@@ -525,13 +612,16 @@
                 "oneOf": [
                   {
                     "type": "array",
-                    "items": { "$ref": "#/definitions/rollbackStep" },
+                    "items": { "$ref": "#/definitions/rollbackEntry" },
                     "description": "Rollback steps (preferred format)"
                   },
-                  { "$ref": "#/definitions/rollbackStep" }
+                  { "$ref": "#/definitions/rollbackStep" },
+                  { "$ref": "#/definitions/bareCommand" }
                 ]
               },
               "retry": {
+                "deprecated": true,
+                "description": "DEPRECATED - does nothing: samaritan never re-runs a command (lint `compat/unused-field`). To poll until a check passes, use `expect.retry`.",
                 "type": "object",
                 "properties": {
                   "attempts": {
@@ -543,6 +633,7 @@
                     "minimum": 0
                   },
                   "backoff": {
+                    "description": "DEPRECATED with `retry`: not used.",
                     "type": "string",
                     "enum": ["linear", "exponential"]
                   }
@@ -550,17 +641,27 @@
               },
               "approval": {
                 "type": "object",
+                "description": "Read by `validate` (`required`) and by the run's approval bar (`allow_skip`). Other keys are linted by `compat/unused-field`.",
                 "properties": {
+                  "allow_skip": {
+                    "description": "Let the operator skip this `type: approval` step with `s`. Default false: an approval is a gate, so it is approved or rejected (reject stops the run); skipping is refused unless this is true. The report shows a skipped approval as skipped, never as approved.",
+                    "type": "boolean"
+                  },
                   "required": {
+                    "description": "Read only by `validate`, which warns when an `emergency: true` operation sets it. The approval prompt in a run comes from `type: approval`, not from this.",
                     "type": "boolean"
                   },
                   "approvers": {
+                    "deprecated": true,
+                    "description": "DEPRECATED - not shown or enforced. Name the approver in `reviewer:` or the `instruction:`.",
                     "type": "array",
                     "items": {
                       "type": "string"
                     }
                   },
                   "timeout": {
+                    "deprecated": true,
+                    "description": "DEPRECATED - not enforced. Say the deadline in the `instruction:`.",
                     "type": "string"
                   }
                 }
@@ -569,7 +670,8 @@
             "not": {
               "required": ["command", "script"]
             }
-          }
+          },
+          { "$ref": "#/definitions/bareCommand" }
         ]
       }
     },
@@ -596,7 +698,7 @@
         "steps": {
           "type": "array",
           "description": "Explicit rollback steps, run in the order given",
-          "items": { "$ref": "#/definitions/rollbackStep" }
+          "items": { "$ref": "#/definitions/rollbackEntry" }
         }
       }
     },
@@ -626,6 +728,42 @@
     }
   },
   "definitions": {
+    "bareCommand": {
+      "type": "string",
+      "pattern": "\\S",
+      "description": "A step written as just its command: a `manual` step named after the command's first line. `- kubectl get pods` is the same as `- { name: kubectl get pods, type: manual, command: kubectl get pods }`."
+    },
+    "rollbackEntry": {
+      "description": "A rollback step, or its command alone (shorthand for `{ command: <command> }`).",
+      "oneOf": [
+        { "$ref": "#/definitions/rollbackStep" },
+        { "$ref": "#/definitions/bareCommand" }
+      ]
+    },
+    "confirm": {
+      "description": "A gate the operator satisfies outside the attached pane (a dashboard, a browser check, another operator's terminal). `run` asks the question before the step can be marked done and records who confirmed, when, and the result they typed; the report shows it as CONFIRMED. A plain string is the question with an optional result.",
+      "oneOf": [
+        { "type": "string", "minLength": 1 },
+        {
+          "type": "object",
+          "required": ["prompt"],
+          "additionalProperties": false,
+          "properties": {
+            "prompt": {
+              "type": "string",
+              "minLength": 1,
+              "description": "The yes/no question the operator answers, e.g. \"Error rate below 1% on the dashboard?\""
+            },
+            "result": {
+              "type": "string",
+              "enum": ["optional", "required"],
+              "default": "optional",
+              "description": "`required`: the step cannot be confirmed without a typed or pasted result (what the operator saw)."
+            }
+          }
+        }
+      ]
+    },
     "foreach": {
       "description": "Loop/matrix support for repeatable steps",
       "oneOf": [
@@ -685,12 +823,15 @@
       "description": "A rollback step IS a normal step (structurally). It accepts the full step field surface — `name`/`type` are optional, `sub_steps` nest rollbackSteps, and `foreach`/`matrix` expand at parse time just like a normal step. Kept at full parity with the normal-step definition by the guardrail test tests/schemas/rollback-parity.test.ts.",
       "properties": {
         "id": {
+          "description": "A stable name for the rollback step.",
           "type": "string"
         },
         "name": {
+          "description": "Shown as the rollback step's title; optional.",
           "type": "string"
         },
         "type": {
+          "description": "Optional; any value. Rollback steps are offered to the operator the same way whatever it says.",
           "type": "string"
         },
         "phase": {
@@ -699,13 +840,17 @@
           "description": "Execution phase of the step"
         },
         "if": {
-          "type": "string",
-          "description": "Condition for conditional steps"
+          "$ref": "#/properties/steps/items/oneOf/1/properties/if"
+        },
+        "ask_if": {
+          "$ref": "#/properties/steps/items/oneOf/1/properties/ask_if"
         },
         "description": {
+          "description": "One line shown with the rollback step.",
           "type": "string"
         },
         "command": {
+          "description": "The rollback command, `${VAR}` resolved. Shown and pasted by `[p]`; samaritan never runs it itself.",
           "type": "string"
         },
         "script": {
@@ -713,6 +858,7 @@
           "description": "Path to an external shell script whose content is embedded in the manual"
         },
         "instruction": {
+          "description": "What the operator does, as Markdown; for rollback steps without a command.",
           "type": "string"
         },
         "timeout": {
@@ -724,6 +870,7 @@
           "minimum": 0
         },
         "env": {
+          "description": "DEPRECATED - not passed to the command and not shown (lint `compat/unused-field`).",
           "type": "object"
         },
         "uses": {
@@ -750,18 +897,23 @@
           "type": "string",
           "description": "Reviewer/buddy who verifies this rollback step"
         },
+        "confirm": {
+          "$ref": "#/definitions/confirm"
+        },
         "continue_on_error": {
+          "description": "Not used by the interactive run.",
           "type": "boolean"
         },
         "needs": {
+          "description": "Entries of the same rollback list this entry depends on, by name or `id`. Walked first when they have not completed in this rollback, as for a step. Never a forward step: a rollback may run before the forward flow reached it, so import a shared derivation with `uses:` instead.",
           "type": "array",
           "items": { "type": "string" }
         },
         "manual_override": {
-          "type": "boolean"
+          "$ref": "#/properties/steps/items/oneOf/1/properties/manual_override"
         },
         "manual_instructions": {
-          "type": "string"
+          "$ref": "#/properties/steps/items/oneOf/1/properties/manual_instructions"
         },
         "section_heading": {
           "type": "boolean",
@@ -781,6 +933,9 @@
         },
         "when": {
           "$ref": "#/properties/steps/items/oneOf/1/properties/when"
+        },
+        "groups": {
+          "$ref": "#/properties/steps/items/oneOf/1/properties/groups"
         },
         "variants": {
           "$ref": "#/properties/steps/items/oneOf/1/properties/variants"
@@ -812,7 +967,7 @@
         "sub_steps": {
           "type": "array",
           "description": "Nested rollback sub-steps, rendered recursively under this step",
-          "items": { "$ref": "#/definitions/rollbackStep" }
+          "items": { "$ref": "#/definitions/rollbackEntry" }
         },
         "options": {
           "$ref": "#/properties/steps/items/oneOf/1/properties/options"
@@ -827,23 +982,74 @@
       "type": "object",
       "description": "Rule-based assertion config for verify output",
       "properties": {
-        "contains": { "type": "string" },
-        "not_contains": { "type": "string" },
-        "equals": { "type": "string" },
-        "matches": { "type": "string" },
-        "not_empty": { "type": "boolean" },
-        "any_line_contains": { "type": "string" },
-        "no_line_contains": { "type": "string" },
-        "all_lines_match": { "type": "string" },
-        "any_line_matches": { "type": "string" },
-        "no_line_matches": { "type": "string" },
-        "line_count": { "type": "number", "minimum": 0 },
-        "line_count_gte": { "type": "number", "minimum": 0 },
-        "numeric_gte": { "type": "number" },
-        "numeric_lte": { "type": "number" },
-        "jsonpath": { "type": "string" },
-        "equals_captured": { "type": "string" },
+        "contains": {
+          "description": "The output contains this text.",
+          "type": "string"
+        },
+        "not_contains": {
+          "description": "The output does not contain this text.",
+          "type": "string"
+        },
+        "equals": {
+          "description": "The output, trimmed, is exactly this. With `jsonpath`, the value at that path is.",
+          "type": "string"
+        },
+        "matches": {
+          "description": "The output matches this regular expression anywhere (JavaScript syntax, no flags).",
+          "type": "string"
+        },
+        "not_empty": {
+          "description": "`true`: the output, trimmed, is not empty. `false` is no check.",
+          "type": "boolean"
+        },
+        "any_line_contains": {
+          "description": "At least one non-empty line contains this text.",
+          "type": "string"
+        },
+        "no_line_contains": {
+          "description": "No non-empty line contains this text.",
+          "type": "string"
+        },
+        "all_lines_match": {
+          "description": "Every non-empty line matches this regular expression.",
+          "type": "string"
+        },
+        "any_line_matches": {
+          "description": "At least one non-empty line matches this regular expression.",
+          "type": "string"
+        },
+        "no_line_matches": {
+          "description": "No non-empty line matches this regular expression.",
+          "type": "string"
+        },
+        "line_count": {
+          "description": "The output has exactly this many non-empty lines.",
+          "type": "number",
+          "minimum": 0
+        },
+        "line_count_gte": {
+          "description": "The output has at least this many non-empty lines.",
+          "type": "number",
+          "minimum": 0
+        },
+        "numeric_gte": {
+          "description": "The first number in the output is at least this.",
+          "type": "number"
+        },
+        "numeric_lte": {
+          "description": "The first number in the output is at most this.",
+          "type": "number"
+        },
+        "jsonpath": {
+          "description": "The output parses as JSON and has a value at this path (`$.items[0].status`). With `equals`, that value must equal it.",
+          "type": "string"
+        },
+        "equals_captured": {
+          "description": "The output, trimmed, equals the value an earlier step captured under this name (`capture:`).",
+          "type": "string"
+        },
         "retry": {
+          "description": "Poll: when the check fails, wait `interval`, capture again and re-check, up to `max` times.",
           "type": "object",
           "required": ["interval", "max"],
           "properties": {

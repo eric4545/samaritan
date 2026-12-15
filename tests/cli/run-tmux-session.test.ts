@@ -46,16 +46,16 @@ describe('assertTmuxSessionResolvable (run/resume fail fast)', () => {
 describe('prepareFlatOperation applies run.default_session', () => {
   it('after the variants.<env> merge, so a variant rollback gets it too', async () => {
     // Regression: applying the default to the authored steps BEFORE the
-    // variant merge left `variants.sbx.rollback` entries without a session.
+    // variant merge left `variants.staging.rollback` entries without a session.
     const authored = await parseFixture('tmuxSessionName');
     authored.steps[0].variants = {
-      sbx: { rollback: [{ command: 'undo-sbx' }] },
+      staging: { rollback: [{ command: 'undo-staging' }] },
     };
-    const { execOperation } = prepareFlatOperation(authored, 'sbx');
+    const { execOperation } = prepareFlatOperation(authored, 'staging');
     const [first] = execOperation.steps;
     assert.strictEqual(first.session, 'work');
     assert.deepStrictEqual(first.rollback, [
-      { command: 'undo-sbx', session: 'work' },
+      { command: 'undo-staging', session: 'work' },
     ]);
     assert.strictEqual(execOperation.rollback?.steps[0].session, 'work');
   });

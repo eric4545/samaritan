@@ -1,6 +1,7 @@
 import { existsSync } from 'node:fs';
 import type { RollbackRecord, StepRecord } from '../models/step-record';
-import { renderReport } from './report-generator';
+import { type ReportOptions, renderReport } from './report-generator';
+import { type RecordedStep, recordedStepList } from './resume-state';
 import { foldEvents, readEvents, type SessionEvent } from './session-log';
 import { candidateRunLogPaths, loadSession } from './session-persistence';
 
@@ -8,6 +9,9 @@ import { candidateRunLogPaths, loadSession } from './session-persistence';
 interface SessionFold {
   sessionId: string;
   operationFile: string;
+  group?: string;
+  environment?: string;
+  stepList?: RecordedStep[];
   operator: string;
   events: SessionEvent[];
   steps: StepRecord[];
@@ -64,6 +68,9 @@ function loadSessionFold(sessionId: string): SessionFold {
   return {
     sessionId,
     operationFile: session.operation_file,
+    group: session.group,
+    environment: session.environment,
+    stepList: recordedStepList(events),
     operator: session.operator || 'unknown',
     events,
     steps,
@@ -107,13 +114,61 @@ export function mergeStepRecords(
 }
 
 /**
+ * Refuse to merge runs of different runbooks from one file. Steps are merged
+ * by INDEX, and the step list depends on the group (`--group` drops other
+ * groups' steps) — two groups merged would pair unrelated steps and report
+ * them as one complete run. Environments differ in variables and `when:`
+ * steps, so their evidence must not be blended either.
+ */
+export function assertSameRunbook(
+  folds: Array<{
+    sessionId: string;
+    group?: string;
+    environment?: string;
+    /** `session_start.steps`; absent in logs written before it existed. */
+    stepList?: RecordedStep[];
+  }>,
+): void {
+  const axes = [
+    ['group', 'groups'],
+    ['environment', 'environments'],
+  ] as const;
+  for (const [key, plural] of axes) {
+    if (new Set(folds.map((f) => f[key] ?? '')).size <= 1) continue;
+    const detail = folds
+      .map((f) => `${f.sessionId} (${f[key] ?? `no ${key}`})`)
+      .join(', ');
+    throw new Error(
+      `Cannot merge sessions from different ${plural}: ${detail}. Merge the sessions of one ${key} at a time.`,
+    );
+  }
+  // The same file edited between two runs: compare the step names each run
+  // recorded (runs from before step lists were recorded are not checked).
+  const listed = folds.filter((f) => f.stepList);
+  const shapes = new Set(
+    listed.map((f) => JSON.stringify(f.stepList?.map((s) => s.name))),
+  );
+  if (shapes.size > 1) {
+    const detail = listed
+      .map((f) => `${f.sessionId} (${f.stepList?.length} steps)`)
+      .join(', ');
+    throw new Error(
+      `Cannot merge runs of different versions of the runbook: ${detail}. Their steps are not at the same positions.`,
+    );
+  }
+}
+
+/**
  * Build a merged Markdown report from several saved sessions of the same
  * operation. Validates that every session ran the same operation, folds each
  * run, merges per-step by completeness (attributing `executed_by`), and renders
  * with the shared `renderReport` — the header/duration come from the combined,
  * timestamp-sorted event stream while the per-step body comes from the merge.
  */
-export function mergeSessions(sessionIds: string[]): string {
+export function mergeSessions(
+  sessionIds: string[],
+  options: ReportOptions = {},
+): string {
   if (sessionIds.length < 2) {
     throw new Error('report merge requires at least two session IDs.');
   }
@@ -130,6 +185,8 @@ export function mergeSessions(sessionIds: string[]): string {
     );
   }
 
+  assertSameRunbook(folds);
+
   const steps = mergeStepRecords(folds);
   const rollbacks = folds.flatMap((f) => f.rollbacks);
 
@@ -139,5 +196,5 @@ export function mergeSessions(sessionIds: string[]): string {
     .flatMap((f) => f.events)
     .sort((a, b) => (a.ts < b.ts ? -1 : a.ts > b.ts ? 1 : 0));
 
-  return renderReport(events, { steps, rollbacks });
+  return renderReport(events, { steps, rollbacks }, undefined, options);
 }

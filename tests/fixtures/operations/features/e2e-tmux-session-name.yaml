@@ -18,7 +18,7 @@ run:
   default_session: work
 
 environments:
-  - name: sbx
+  - name: staging
     description: Sandbox environment
     variables:
       TAG: v1

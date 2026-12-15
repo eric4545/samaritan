@@ -20,7 +20,7 @@ function render(events: SessionEvent[], runDir?: string): string {
 
 describe('renderReport — terminal-noise cleaning', () => {
   it('strips ANSI/OSC escape sequences from auto-captured verify evidence', () => {
-    const noisy = `${ESC}[7mPERSONAL_TO="a@b.com"${ESC}[27m${ESC}[K\nMAIL_BODY_ROWS=2`;
+    const noisy = `${ESC}[7mPERSONAL_TO="a@example.com"${ESC}[27m${ESC}[K\nMAIL_BODY_ROWS=2`;
     const md = render([
       ev({ type: 'session_start', op: 'op.yaml' }),
       ev({ type: 'step_start', step: 0, name: 'Send mail' }),
@@ -36,7 +36,10 @@ describe('renderReport — terminal-noise cleaning', () => {
     ]);
     assert.ok(!md.includes(ESC), 'no raw escape bytes remain');
     assert.ok(!md.includes('[27m'), 'no SGR toggles remain');
-    assert.ok(md.includes('PERSONAL_TO="a@b.com"'), 'readable text preserved');
+    assert.ok(
+      md.includes('PERSONAL_TO="a@example.com"'),
+      'readable text preserved',
+    );
     assert.ok(md.includes('MAIL_BODY_ROWS=2'));
   });
 
@@ -99,8 +102,8 @@ describe('renderReport — steps-completed count', () => {
     assert.ok(md.includes('Steps completed: 2/5'), `expected 2/5, got:\n${md}`);
     // …and the report says WHERE it stopped, both in the summary…
     assert.ok(
-      md.includes('- Aborted at step 3: C in progress'),
-      `expected an "Aborted at step 3" summary line, got:\n${md}`,
+      md.includes('- Aborted at Step 3: C in progress'),
+      `expected an "Aborted at Step 3" summary line, got:\n${md}`,
     );
     // …and on the in-progress step's heading.
     assert.ok(
@@ -117,6 +120,24 @@ describe('renderReport — steps-completed count', () => {
       !md.includes('## Step 1: A 🛑'),
       'completed steps must not carry the abort marker',
     );
+  });
+
+  it('numbers steps as the manual does; old logs fall back to the position', () => {
+    const md = render([
+      ev({ type: 'session_start', op: 'op.yaml', total_steps: 3 }),
+      ev({ type: 'step_start', step: 0, label: '1', name: 'Deploy' }),
+      ev({ type: 'step_complete', step: 0 }),
+      ev({ type: 'step_start', step: 1, label: '1.1', name: 'Upload' }),
+      ev({ type: 'rollback_start', step: 1, triggered_by: 'operator' }),
+      ev({ type: 'rollback_complete', step: 1, status: 'completed' }),
+      ev({ type: 'step_start', step: 2, name: 'Old log step' }),
+      ev({ type: 'session_end', status: 'cancelled' }),
+    ]);
+    assert.ok(md.includes('## Step 1.1: Upload'), md);
+    assert.ok(!md.includes('## Step 2: Upload'), md);
+    assert.ok(md.includes('### Rollback for Step 1.1'), md);
+    assert.ok(md.includes('## Step 3: Old log step'), md);
+    assert.ok(md.includes('- Aborted at Step 3: Old log step'), md);
   });
 
   it('does not flag any stop point for a cleanly completed run', () => {
@@ -481,5 +502,193 @@ describe('renderReport — rollback events are honest', () => {
       md,
     );
     assert.ok(!md.includes('success'), md);
+  });
+});
+
+describe('renderReport — [y] Enter sent from samaritan', () => {
+  it('says samaritan pressed Enter, for a step and a rollback entry', () => {
+    const md = render([
+      ev({ type: 'session_start', op: 'op.yaml' }),
+      ev({ type: 'step_start', step: 0, name: 'Deploy' }),
+      ev({ type: 'command_displayed', session: 'w', command: 'echo deploy' }),
+      ev({ type: 'user_input', action: 'enter_sent', command: 'echo deploy' }),
+      ev({ type: 'rollback_start', step: 0, context: 'rollback' }),
+      ev({
+        type: 'command_displayed',
+        session: 'w',
+        command: 'echo undo',
+        context: 'rollback',
+      }),
+      ev({ type: 'user_input', action: 'send_to_pane', context: 'rollback' }),
+      ev({ type: 'user_input', action: 'enter_sent', context: 'rollback' }),
+      ev({
+        type: 'rollback_step',
+        step: 0,
+        context: 'rollback',
+        index: 0,
+        outcome: 'executed',
+      }),
+      ev({ type: 'session_end', status: 'cancelled' }),
+    ]);
+    assert.ok(
+      md.includes(
+        '**Command (run by operator)**: `echo deploy` — ⏎ Enter sent from samaritan `[y]`',
+      ),
+      md,
+    );
+    assert.ok(
+      md.includes(
+        '`echo undo` (pasted into pane, Enter sent from samaritan `[y]`)',
+      ),
+      md,
+    );
+  });
+});
+
+describe('renderReport — run identity', () => {
+  it('names the operation, environment and group of the run', () => {
+    const md = render([
+      ev({
+        type: 'session_start',
+        op: 'op.yaml',
+        operation: 'Service Deployment (web-server)',
+        environment: 'staging',
+        group: 'web-server',
+      }),
+      ev({ type: 'step_start', step: 0, name: 'Deploy' }),
+      ev({ type: 'step_complete', step: 0 }),
+      ev({ type: 'session_end', status: 'completed' }),
+    ]);
+    assert.ok(md.includes('- Operation: Service Deployment (web-server)'));
+    assert.ok(md.includes('- Environment: staging'));
+    assert.ok(md.includes('- Group: web-server'));
+  });
+
+  it('omits the group line for an operation without groups', () => {
+    const md = render([
+      ev({
+        type: 'session_start',
+        op: 'op.yaml',
+        operation: 'Service Deployment',
+        environment: 'staging',
+      }),
+      ev({ type: 'session_end', status: 'completed' }),
+    ]);
+    assert.ok(md.includes('- Environment: staging'));
+    assert.ok(!md.includes('- Group:'));
+  });
+
+  it('renders a log written before the identity fields existed', () => {
+    const md = render([
+      ev({ type: 'session_start', op: 'op.yaml' }),
+      ev({ type: 'session_end', status: 'completed' }),
+    ]);
+    assert.ok(!md.includes('- Operation:'));
+    assert.ok(!md.includes('- Environment:'));
+  });
+});
+
+describe('renderReport — status of a resumed run', () => {
+  // Each segment (the run, then every `resume`) ends with its own
+  // `session_end`. The report used the FIRST one, so a run aborted, resumed
+  // and finished read "cancelled" whenever a step was skipped (the
+  // all-completed promotion hid it otherwise). Seen in a real tmux walk.
+  it('takes the status from the last segment', () => {
+    const md = render([
+      ev({ type: 'session_start', op: 'op.yaml', total_steps: 2 }),
+      ev({ type: 'step_start', step: 0, name: 'Deploy web-server' }),
+      ev({ type: 'step_complete', step: 0 }),
+      ev({ type: 'step_start', step: 1, name: 'Announce' }),
+      ev({ type: 'session_end', status: 'cancelled' }),
+      ev({ type: 'session_start', op: 'op.yaml', total_steps: 2 }),
+      ev({ type: 'step_start', step: 1, name: 'Announce' }),
+      ev({ type: 'step_skip', step: 1, name: 'Announce' }),
+      ev({ type: 'session_end', status: 'completed' }),
+    ]);
+    assert.match(md, /Status: ✅ completed/);
+    assert.ok(!md.includes('Aborted at'), md);
+  });
+
+  it('a run aborted again after a resume still reads cancelled', () => {
+    const md = render([
+      ev({ type: 'session_start', op: 'op.yaml', total_steps: 2 }),
+      ev({ type: 'step_start', step: 0, name: 'Deploy web-server' }),
+      ev({ type: 'session_end', status: 'cancelled' }),
+      ev({ type: 'session_start', op: 'op.yaml', total_steps: 2 }),
+      ev({ type: 'step_start', step: 0, name: 'Deploy web-server' }),
+      ev({ type: 'session_end', status: 'cancelled' }),
+    ]);
+    assert.match(md, /Status: 🛑 cancelled/);
+    assert.match(md, /Aborted at Step 1: Deploy web-server/);
+  });
+});
+
+describe('renderReport — approvals that stop the run', () => {
+  const rejected = [
+    ev({ type: 'session_start', op: 'op.yaml', total_steps: 2 }),
+    ev({ type: 'step_start', step: 0, label: '1', name: 'Change window' }),
+    ev({ type: 'user_input', action: 'rejected', step: 0, actor: 'alice' }),
+    ev({ type: 'run_stopped', reason: 'approval_rejected', step: 0 }),
+    ev({ type: 'session_end', status: 'cancelled' }),
+  ];
+
+  it('says where the run stopped and why', () => {
+    const md = render(rejected);
+    assert.match(
+      md,
+      /^- Stopped at Step 1: Change window — approval rejected$/m,
+    );
+    assert.match(md, /\| 1 \| Change window \| ⛔ rejected — run stopped \|/);
+    assert.doesNotMatch(md, /Aborted at/);
+  });
+
+  it('a later segment aborted with q reads aborted, not rejected', () => {
+    const md = render([
+      ...rejected,
+      ev({ type: 'session_start', op: 'op.yaml', total_steps: 2 }),
+      ev({ type: 'step_start', step: 0, label: '1', name: 'Change window' }),
+      ev({ type: 'user_input', action: 'approved', step: 0, actor: 'alice' }),
+      ev({ type: 'step_complete', step: 0 }),
+      ev({ type: 'step_start', step: 1, label: '2', name: 'Deploy' }),
+      ev({ type: 'session_end', status: 'cancelled' }),
+    ]);
+    assert.match(md, /^- Aborted at Step 2: Deploy$/m);
+    assert.doesNotMatch(md, /approval rejected/);
+  });
+
+  it("a rollback entry's multi-line evidence stays inside its fence", () => {
+    const md = render([
+      ev({ type: 'session_start', op: 'op.yaml' }),
+      ev({ type: 'step_start', step: 0, label: '1', name: 'Deploy' }),
+      ev({ type: 'rollback_start', step: 0, context: 'rollback' }),
+      ev({
+        type: 'step_start',
+        step: 0,
+        index: 0,
+        context: 'rollback',
+        label: '1',
+        name: 'Collect',
+        command: 'bash collect.sh',
+      }),
+      ev({
+        type: 'evidence_captured',
+        step: 0,
+        index: 0,
+        context: 'rollback',
+        evidence_type: 'command_output',
+        content: 'line one\nline two',
+      }),
+      ev({ type: 'step_complete', step: 0, index: 0, context: 'rollback' }),
+      ev({
+        type: 'rollback_complete',
+        step: 0,
+        context: 'rollback',
+        status: 'completed',
+      }),
+    ]);
+    assert.match(
+      md,
+      /- ✅ run by operator: 1 Collect — `bash collect\.sh`\n\n {2}\*\*Evidence\*\*: command_output\n\n {2}```bash\n {2}line one\n {2}line two\n {2}```/,
+    );
   });
 });
