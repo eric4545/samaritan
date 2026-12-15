@@ -368,7 +368,7 @@ const mutateWithoutVerify: OperationRule = {
       },
     },
     description:
-      '`{ confirm: any | with-result }` (default `any`): `with-result` counts a `confirm` as the check only when it has `result: required`.',
+      '`{ confirm: with-result }` (default `{ confirm: any }`): `with-result` counts a `confirm` as the check only when it has `result: required`.',
   },
   check(ctx) {
     const mode: ConfirmMode =
