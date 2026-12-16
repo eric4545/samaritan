@@ -93,7 +93,7 @@ session, `session_start` and `report.md`; `report merge` refuses mixed groups), 
 expression + `ask_if:` operator question, decided before the command is shown,
 fail-closed, recorded in events/report; `src/lib/condition.ts`), Git metadata, evidence models +
 embedding (`evidence.results`), `schema` export, interactive `run` (sidecar /
-manual / automatic / hybrid), session persistence + `resume`/`sessions`,
+manual / automatic / hybrid), session persistence + `resume`/`sessions` (an edited runbook is reconciled by step name with one confirmation: `runbook_reconciled` event applied by `readEvents`, `src/lib/resume-state.ts`),
 `run --mock`, sidecar `[p]` paste + guarded `[y]` Enter (operator key per
 command, pane-state checked — `src/lib/pane-enter-guard.ts`), auto-capture on verify, retryable verification (`expect.retry`),
 multi-operator `--pic` focus + `report merge`, rollback (step + operation-level,

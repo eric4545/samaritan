@@ -70,13 +70,22 @@ describe('resume: never resume blind', () => {
     const first = JSON.parse(
       readFileSync(join(runDir, 'events.jsonl'), 'utf-8').split('\n')[0],
     );
-    assert.deepEqual(first.steps, [
-      { label: '1', name: 'Step A' },
-      { label: '2', name: 'Step B' },
-    ]);
+    assert.deepEqual(
+      first.steps.map((s: { label: string; name: string }) => ({
+        label: s.label,
+        name: s.name,
+      })),
+      [
+        { label: '1', name: 'Step A' },
+        { label: '2', name: 'Step B' },
+      ],
+    );
+    // A hash of each step's command, so resume can tell a changed command.
+    assert.match(first.steps[0].command_hash, /^[0-9a-f]{12}$/);
+    assert.notEqual(first.steps[0].command_hash, first.steps[1].command_hash);
   });
 
-  it('refuses to resume when a step before the resume point was removed', () => {
+  it('refuses to resume when a step before the resume point was removed and the reconcile is declined', () => {
     // A done, aborted on B; then A is deleted from the file. Resuming at the
     // saved index used to land on C and skip B, which never ran.
     const { file, sessionId } = startRun(
@@ -87,6 +96,8 @@ describe('resume: never resume blind', () => {
 
     const resume = runSequenced(['resume', sessionId], ['q']);
     assert.notEqual(resume.status, 0);
+    assert.match(resume.out, /Recorded steps matched by name/);
+    assert.match(resume.out, /Apply and resume at 1 Step B\? \[y\/N\]/);
     assert.match(resume.out, /The runbook changed since this run started/);
     assert.match(resume.out, /1\s+Step A {2}→ {2}Step B/);
     assert.match(resume.out, /2\s+Step B {2}→ {2}Step C/);
@@ -94,7 +105,7 @@ describe('resume: never resume blind', () => {
     assert.doesNotMatch(resume.out, /\[Step \d/);
   });
 
-  it('refuses when a step was inserted before the resume point', () => {
+  it('refuses when a step was inserted before the resume point and the reconcile is declined', () => {
     const { file, sessionId } = startRun(
       [STEP('Step A'), STEP('Step B'), STEP('Step C')],
       ['', 'q'],
@@ -187,5 +198,108 @@ describe('resume: never resume blind', () => {
     const report = readFileSync(join(runDir, 'report.md'), 'utf-8');
     assert.match(report, /\| 1 \| Step A \| ⏭ skipped \|/);
     assert.match(report, /\| 2 \| Step B \| ✅ completed \|/);
+  });
+
+  it('reconciles by name: a step inserted before the resume point runs first, then back', () => {
+    // A done, aborted on B; then A2 is inserted after A (the fix the run
+    // paused for). The session continues with its recorded progress.
+    const { file, sessionId, runDir } = startRun(
+      [STEP('Step A'), STEP('Step B'), STEP('Step C')],
+      ['', 'q'],
+    );
+    writeFileSync(
+      file,
+      op([STEP('Step A'), STEP('Step A2'), STEP('Step B'), STEP('Step C')]),
+    );
+    const resume = runSequenced(['resume', sessionId], ['y', '', '', '']);
+    assert.equal(resume.status, 0, resume.out);
+    assert.match(resume.out, /1\s+1 Step A\s+→ {2}Step A\s+kept \(completed\)/);
+    assert.match(
+      resume.out,
+      /2\s+—\s+→ {2}Step A2\s+new: runs first, then back/,
+    );
+    assert.match(
+      resume.out,
+      /3\s+2 Step B\s+→ {2}Step B\s+kept \(started, not finished\)/,
+    );
+    assert.match(
+      resume.out,
+      /run the 1 new step\(s\) first, then resume at 3 Step B/,
+    );
+    assert.match(resume.out, /Resuming at Step 2: Step A2/);
+    assert.match(resume.out, /Back at Step 3: Step B/);
+    // One session, one report: nothing stranded.
+    assert.deepEqual(readdirSync(join(runDir, '..')), [sessionId]);
+    const report = readFileSync(join(runDir, 'report.md'), 'utf-8');
+    assert.match(report, /Steps completed: 4\/4/);
+    assert.match(report, /\| 1 \| Step A \| ✅ completed \|/);
+    assert.match(report, /\| 2 \| Step A2 \| ✅ completed \|/);
+    assert.match(report, /\| 3 \| Step B \| ✅ completed \|/);
+    assert.match(report, /## Runbook changed during the run/);
+    assert.match(report, /2 kept, 1 new/);
+    // The log on disk is never rewritten: the mapping is an event.
+    const events = readFileSync(join(runDir, 'events.jsonl'), 'utf-8')
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l));
+    const marker = events.find((e) => e.type === 'runbook_reconciled');
+    assert.deepEqual(marker.map, [0, 2, 3]);
+    assert.equal(events.find((e) => e.type === 'step_start').step, 0);
+    assert.equal(
+      events.filter((e) => e.type === 'step_start')[1].name,
+      'Step B',
+    );
+    assert.equal(events.filter((e) => e.type === 'step_start')[1].step, 1);
+  });
+
+  it('reconciles a removed step: its record stays in the report, apart', () => {
+    const { file, sessionId, runDir } = startRun(
+      [STEP('Step A'), STEP('Step B'), STEP('Step C')],
+      ['', 'q'],
+    );
+    writeFileSync(file, op([STEP('Step B'), STEP('Step C')]));
+    const resume = runSequenced(['resume', sessionId], ['y', '', '']);
+    assert.equal(resume.status, 0, resume.out);
+    assert.match(resume.out, /—\s+1 Step A\s+→ {2}\(not in the runbook\)/);
+    assert.match(resume.out, /Resuming at Step 1: Step B/);
+    const report = readFileSync(join(runDir, 'report.md'), 'utf-8');
+    assert.match(report, /Steps completed: 2\/2/);
+    assert.match(report, /### Recorded step 1: Step A/);
+    assert.doesNotMatch(report, /## Step 1: Step A/);
+  });
+
+  it('an abort before the new step ends resumes on it, without asking again', () => {
+    const { file, sessionId } = startRun(
+      [STEP('Step A'), STEP('Step B')],
+      ['', 'q'],
+    );
+    writeFileSync(file, op([STEP('Step A'), STEP('Step A2'), STEP('Step B')]));
+    runSequenced(['resume', sessionId], ['y', 'q', 'y']);
+    const again = runSequenced(['resume', sessionId], ['q']);
+    assert.doesNotMatch(again.out, /Recorded steps matched by name/);
+    assert.match(again.out, /Resuming at Step 2: Step A2/);
+    assert.match(again.out, /Then back to Step 3: Step B/);
+  });
+
+  it('warns when a kept step has a different command now', () => {
+    const { file, sessionId } = startRun(
+      [STEP('Step A'), STEP('Step B')],
+      ['', 'q'],
+    );
+    writeFileSync(
+      file,
+      op([
+        STEP('Step A0'),
+        '  - name: Step A\n    type: manual\n    command: echo step-a --strict\n',
+        STEP('Step B'),
+      ]),
+    );
+    const resume = runSequenced(['resume', sessionId], ['n']);
+    assert.notEqual(resume.status, 0);
+    assert.match(resume.out, /Step A\s+kept \(completed\), ⚠ command changed/);
+    assert.match(
+      resume.out,
+      /1 recorded step\(s\) kept their name but have a different command now/,
+    );
   });
 });

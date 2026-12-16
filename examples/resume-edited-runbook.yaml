@@ -1,0 +1,52 @@
+name: Update the web-server secret (resume after an edit)
+version: 1.0.0
+description: |
+  Shows how `samaritan resume` continues a run whose runbook was edited
+  while it was stopped. Recorded steps are matched to the file by step
+  name, the mapping is printed, and one confirmation applies it: the same
+  session keeps its progress, outputs and evidence.
+
+  Try it:
+    1. samaritan run examples/resume-edited-runbook.yaml --env staging
+       Complete step 1, then stop on step 2 with q.
+    2. Uncomment the "Drain old pods" step below (the fix the run paused
+       for) and save the file.
+    3. samaritan resume <session-id>
+       The table shows step 1 kept, "Drain old pods" new (it runs first,
+       then the run comes back to "Update secret"). Answer y.
+
+  The report lists the change under "Runbook changed during the run". A
+  recorded step you delete from the file stays in the report, apart.
+
+environments:
+  - name: staging
+    description: Staging cluster
+    variables:
+      NAMESPACE: web
+  - name: production
+    description: Production cluster
+    variables:
+      NAMESPACE: web
+    approval_required: true
+
+steps:
+  - name: Check current pods
+    type: manual
+    command: kubectl get pods -n ${NAMESPACE} -l app=web-server
+
+  # - name: Drain old pods
+  #   type: manual
+  #   command: kubectl rollout restart deployment/web-server -n ${NAMESPACE}
+
+  - name: Update secret
+    type: manual
+    command: kubectl create secret generic web-server-db --from-literal=password=example -n ${NAMESPACE} --dry-run=client -o yaml | kubectl apply -f -
+    rollback:
+      - name: Restore previous secret
+        command: kubectl rollout undo deployment/web-server -n ${NAMESPACE}
+
+  - name: Verify pods are ready
+    type: manual
+    command: kubectl rollout status deployment/web-server -n ${NAMESPACE}
+    expect:
+      contains: successfully rolled out

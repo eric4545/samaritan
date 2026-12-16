@@ -480,12 +480,23 @@ saves its attached pane (`--attach`/`[t]`) as the stable pane id (`%3`) in
   `pendingReturns` reads the last `return_stack`; resume starts on that step
   (`Then back to Step 3: … (it needs this step).`) and comes back. The steps
   in between keep their recorded status.
-- `session_start` records the flat step list (`steps: [{label, name}]`).
-  `resume` refuses (exit 1) when a recorded step, or the step it resumes at,
-  is no longer at the same position (a step added/removed/reordered at or
-  before it), lists them and prints a `run … --from-step "<step>"` to start
-  over. Changes to steps not reached yet, or to commands, are accepted.
-  `report merge` refuses runs of two step lists for the same reason.
+- `session_start` records the flat step list (`steps: [{label, name,
+  command_hash?}]`). When a recorded step, or the step it resumes at, is no
+  longer at the same position (a step added/removed/reordered at or before
+  it), `resume` reconciles by step NAME (k-th same-named step ↔ k-th; no
+  fuzzy match): prints `Step | Recorded → Now | Disposition` (`kept`,
+  `kept …, ⚠ command changed` via `command_hash`, `new: runs first, then
+  back` for a new step before the resume point, `new`/`pending`, `not in
+  the runbook now`) and asks `[y/N]` once. `y`: emits `runbook_reconciled`
+  (`map` recorded→now index, removed recorded steps get negative ids;
+  `steps`; `counts`; `return_stack` for the new-steps detour), re-keys the
+  session's evidence/approval `step_id`s and continues the SAME session.
+  `readEvents` applies every reconcile (`applyRunbookReconciles`), so fold,
+  resume, report and merge see one numbering; the file is never rewritten.
+  The report adds `## Runbook changed during the run` and lists removed
+  steps as `### Recorded step …`. Anything but `y`, or a log without a step
+  list: refuses (exit 1) as before with the `run … --from-step` hint.
+  `report merge` still refuses runs of two step lists.
 - The step the run stopped on prints a recap (`↻ This step was started
   before the run stopped`: pasted / Enter sent from samaritan / verify) and
   records it as a step note (`user_input` `resumed_after_abort`).
