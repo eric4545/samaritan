@@ -579,6 +579,14 @@ All notable changes to this project are documented here. This project follows
 
 ### Fixed
 
+- **A prompt that shows the directory no longer looks busy after a `cd`.**
+  The busy-pane guard compared the cursor row with the prompt row letter for
+  letter, so with a prompt like `[staging|alice@web-01:repo-a]$` every step
+  that changed directory made the next `[!]`/`[p]` ask `Paste anyway?` on an
+  idle pane, and every wait ended in the 3s quiet fallback with "may still be
+  running". The row now counts as the prompt when it has the prompt's shape
+  (same ending, same start, cursor at its end). When the question does ask,
+  it prints the two rows it compared.
 - **A stray `↵` no longer completes a step whose command was never sent.**
   The sidecar's "nothing pasted or run" question counted any pane output as
   proof the step ran, so while an earlier step's command was still printing,

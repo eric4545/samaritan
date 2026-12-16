@@ -1735,6 +1735,21 @@ class OperationRunner {
       }
       return where === undefined || run.where === where;
     };
+    /** The rows `stillRunning` compared, for its "not back" warning. */
+    const busyRowsLine = (
+      promptRow: string | undefined,
+      now: PaneState | undefined,
+    ): string => {
+      const show = (row: string | undefined): string =>
+        row === undefined ? '(unknown)' : JSON.stringify(row.trimEnd());
+      const program =
+        now &&
+        lastRun?.watch.shell &&
+        now.currentCommand !== lastRun.watch.shell
+          ? `, running ${now.currentCommand} (was ${lastRun.watch.shell})`
+          : '';
+      return `       Cursor row: ${show(now?.cursorLine)}${program}; prompt before the paste: ${show(promptRow)}`;
+    };
     // The p → y → ↵ legend prints once per run (sidecarFlowLegend).
     let flowLegendShown = false;
     // `resume`: the interrupted step's recap prints once, not on [b] back.
@@ -4419,6 +4434,13 @@ class OperationRunner {
             if (stillRunning(backend, sessionName)) {
               console.log(
                 `    ⏳ ${backend.describeTarget(sessionName)} is not back at its prompt: the last command may still be running, and a paste would go to it.`,
+              );
+              // What the guard compared, so a false alarm is visible.
+              console.log(
+                busyRowsLine(
+                  lastRun?.watch.promptRow,
+                  backend.paneState?.(sessionName),
+                ),
               );
               if (!(await askDefaultNo('    Paste anyway? [y/N]: '))) {
                 console.log(

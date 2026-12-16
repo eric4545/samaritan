@@ -145,8 +145,14 @@ describe('commandFinished — after [y], when to auto-verify', () => {
     );
   });
 
-  it('falls back to 3s of quiet when the prompt is not recognised (e.g. cd changed it)', () => {
-    const now = at('work:/tmp$');
+  it('a prompt that a cd changed is still the prompt (no 3s fallback)', () => {
+    const w = { ...watch, promptRow: '[staging|alice@web-01:repo-a]$ ' };
+    const now = at('[staging|alice@web-01:repo-b]$', { cursorX: 31 });
+    assert.strictEqual(commandFinished(w, now, 150, 400), 'prompt');
+  });
+
+  it('falls back to 3s of quiet when the prompt is not recognised', () => {
+    const now = at('remote session closed.', { cursorX: 22 });
     assert.strictEqual(commandFinished(watch, now, 150, 2000), 'running');
     assert.strictEqual(commandFinished(watch, now, 150, 3000), 'quiet');
   });
@@ -185,6 +191,75 @@ describe('paneLooksBusy — a failed verify while the command still runs', () =>
         pane({ cursorLine: '[12:00:39] $ ' }),
       ),
       false,
+    );
+  });
+
+  // A prompt that shows the directory is a different row after every `cd`:
+  // the literal comparison asked "Paste anyway?" before every paste of a run
+  // on an idle pane.
+  it('not busy: back at a prompt whose directory changed (cd)', () => {
+    const dirRef = {
+      promptRow: '[staging|alice@web-01:repo-a]$ ',
+      shell: 'ssh',
+    };
+    const back = (cursorLine: string) =>
+      pane({
+        currentCommand: 'ssh',
+        cursorLine,
+        cursorX: cursorLine.length + 1,
+      });
+    assert.strictEqual(
+      paneLooksBusy(dirRef, back('[staging|alice@web-01:repo-b]$')),
+      false,
+    );
+    // From the home directory (`~` is part of the directory, not the end).
+    assert.strictEqual(
+      paneLooksBusy(
+        { promptRow: '[staging|alice@web-01:~]$ ', shell: 'ssh' },
+        back('[staging|alice@web-01:tmp]$'),
+      ),
+      false,
+    );
+    assert.strictEqual(
+      paneLooksBusy(
+        { promptRow: '(main) ~/repo-a % ', shell: 'zsh' },
+        pane({
+          currentCommand: 'zsh',
+          cursorLine: '(feature-x) ~/repo-b %',
+          cursorX: 23,
+        }),
+      ),
+      false,
+    );
+  });
+
+  it('busy: an output row or a script question is not the prompt', () => {
+    const dirRef = {
+      promptRow: '[staging|alice@web-01:repo-a]$ ',
+      shell: 'ssh',
+    };
+    const row = (cursorLine: string, cursorX = cursorLine.length) =>
+      pane({ currentCommand: 'ssh', cursorLine, cursorX });
+    // Waiting with no output: a blank row under the echoed command.
+    assert.strictEqual(paneLooksBusy(dirRef, row('')), true);
+    // A progress row, a script's own question.
+    assert.strictEqual(
+      paneLooksBusy(dirRef, row('Receiving objects:  45%')),
+      true,
+    );
+    assert.strictEqual(paneLooksBusy(dirRef, row('Is it OK? [y/n]')), true);
+    // Same shape but the cursor is not waiting at its end (still printing).
+    assert.strictEqual(
+      paneLooksBusy(dirRef, row('[staging|alice@web-01:repo-b]$', 3)),
+      true,
+    );
+    // A bare `$ ` prompt has no body to vary: it must match exactly.
+    assert.strictEqual(
+      paneLooksBusy(
+        { promptRow: '$ ', shell: 'bash' },
+        pane({ cursorLine: 'cost: 5$', cursorX: 8 }),
+      ),
+      true,
     );
   });
 

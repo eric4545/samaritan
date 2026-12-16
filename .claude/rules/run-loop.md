@@ -604,7 +604,14 @@ use `TmuxDriver.quit()` (q, wait for THIS question, y), never a bare
 printable key answers; `undefined` = stdin closed) backs all of these.
 `lastRun` (loop-level `{backend, sessionName, watch, where}`, set by
 `pressArmedEnter`) + `stillRunning(backend, session, where?)`
-(`paneLooksBusy(watch, paneState)`, forgets `lastRun` once not busy):
+(`paneLooksBusy(watch, paneState)`, forgets `lastRun` once not busy). "Back at
+the prompt" is `promptRowMatches(promptRow, now)`: equal after digit/space
+normalizing, OR the prompt's SHAPE (same ending from its first closing bracket
+or prompt char, `]$`/`$`/`%`/`❯`; a common first char; ≤ 2×max(len, 40);
+cursorX at the row's end). A literal compare never matched again after a `cd`
+with a directory-bearing prompt: every `[p]` asked and every wait ended in the
+3s quiet fallback. The ask prints `busyRowsLine` (cursor row + reference row).
+e2e "a prompt that shows the directory". Then:
 `pasteStepCommand` asks `Paste anyway?` (closed stdin = no paste): a stray
 `!` pasted the next command INTO a waiting `read` and pressed Enter (seen in
 real tmux: `got=<command text>`). The step bar asks `Mark done anyway?` /

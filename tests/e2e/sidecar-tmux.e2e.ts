@@ -3050,4 +3050,36 @@ describe('sidecar e2e (real tmux)', () => {
       }
     },
   );
+
+  it(
+    'a prompt that shows the directory: after a cd the pane is back at its prompt, [!] does not ask',
+    { skip, timeout: 120_000 },
+    async () => {
+      const ws = workspace('e2e-prompt-cd.yaml');
+      const d = TmuxDriver.create({ split: true });
+      try {
+        const work = d.work as string;
+        d.type("PS1='[staging|alice@web-01:\\W]$ '; cd ~; clear", work);
+        await d.waitFor(']$', { pane: work, timeoutMs: 10_000 });
+        d.type(launch(ws.dir, `run ${ws.op} --env staging --attach ${work}`));
+        await d.waitFor('! paste + run', { timeoutMs: 40_000 });
+        d.key('!');
+        await d.waitFor('Verify passed', { timeoutMs: 20_000 });
+        d.enter();
+        await d.waitFor('[Step 2 · 2/2]', { timeoutMs: 15_000 });
+        await sleep(ENTER_DEBOUNCE_MS + 100);
+        d.key('!');
+        await d.waitFor(/Verify passed[\s\S]*Verify passed/, {
+          timeoutMs: 20_000,
+        });
+        const screen = d.capture();
+        assert.ok(!screen.includes('Paste anyway?'), screen);
+        assert.ok(!screen.includes('may still be running'), screen);
+        assert.strictEqual((screen.match(/✔ {2}Finished\./g) ?? []).length, 2);
+      } finally {
+        d.kill();
+        ws.cleanup();
+      }
+    },
+  );
 });
