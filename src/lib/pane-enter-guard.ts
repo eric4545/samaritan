@@ -130,6 +130,46 @@ function normalizePromptRow(row: string): string {
   return row.trim().replace(/\d/g, '0').replace(/\s+/g, ' ');
 }
 
+/** Characters a shell prompt ends with (`$`, `#`, zsh `%`, `>`, `❯`, …). */
+const PROMPT_END = /[$#%>❯»λ]/;
+
+/** Length of the common prefix of two strings. */
+function commonPrefix(a: string, b: string): number {
+  let i = 0;
+  while (i < a.length && i < b.length && a[i] === b[i]) i++;
+  return i;
+}
+
+/**
+ * Is the cursor row the shell prompt `promptRow` was, allowing for what a
+ * command changes in it? Equal (digits and spacing normalized: clocks, exit
+ * codes) is a match. A prompt that shows the directory, branch or venv
+ * (`[staging|alice@host:repo-a]$ `) is a different row after every `cd`, so
+ * a literal comparison never saw the pane back at its prompt again: every
+ * `[p]` asked "Paste anyway?" and every wait ended in the quiet fallback.
+ * Otherwise the row must have the prompt's SHAPE: the same ending (`]$`,
+ * containing a prompt character), the same start, no longer than the prompt
+ * could plausibly grow, and the cursor waiting at its end. An output row
+ * rarely does all four; a command waiting with no output leaves the cursor
+ * on a blank row.
+ */
+export function promptRowMatches(promptRow: string, now: PaneState): boolean {
+  const ref = normalizePromptRow(promptRow);
+  const row = normalizePromptRow(now.cursorLine);
+  if (!ref || !row) return false;
+  if (row === ref) return true;
+  // The ending from its first closing bracket or prompt character: `]$` of
+  // `…:~]$`, `$` of `host:~$` (a `~` or `/` there is the directory).
+  const tail = /[^\p{L}\p{N}]+$/u.exec(ref)?.[0] ?? '';
+  const from = tail.search(/[)\]}$#%>❯»λ]/);
+  const end = from === -1 ? '' : tail.slice(from);
+  if (!PROMPT_END.test(end) || !row.endsWith(end)) return false;
+  const body = ref.length - end.length;
+  if (body === 0 || commonPrefix(ref, row) === 0) return false;
+  if (row.length > 2 * Math.max(ref.length, 40)) return false;
+  return now.cursorX >= now.cursorLine.trimEnd().length;
+}
+
 /** What the pane looked like right before a `[p]` paste: its bare prompt. */
 export interface PromptReference {
   /** The cursor row before the paste — the bare shell prompt. */
@@ -145,8 +185,10 @@ export interface PromptReference {
  * front and prints nothing for 30s — `commandFinished`'s quiet fallback then
  * reports it done mid-flight, and a verify sees partial output. This tells
  * the operator so instead of calling a healthy command a failure. False when
- * there is no reference or no pane state (cannot tell). A command that
- * changes the prompt (`cd`) also reads as busy, so callers word it as "may".
+ * there is no reference or no pane state (cannot tell). A prompt that a
+ * command changed (`cd` into another directory) still counts as the prompt
+ * (`promptRowMatches`); one it changed beyond recognition reads as busy, so
+ * callers word it as "may".
  */
 export function paneLooksBusy(
   ref: PromptReference | undefined,
@@ -155,9 +197,7 @@ export function paneLooksBusy(
   if (!ref || !now) return false;
   if (ref.shell && now.currentCommand !== ref.shell) return true;
   if (!ref.promptRow?.trim()) return false;
-  return (
-    normalizePromptRow(now.cursorLine) !== normalizePromptRow(ref.promptRow)
-  );
+  return !promptRowMatches(ref.promptRow, now);
 }
 
 /** Quiet time that confirms a finish when the prompt row matches. */
@@ -170,8 +210,9 @@ export const FINISH_FALLBACK_QUIET_MS = 3000;
  *
  * - `running` — no output since Enter yet, output still arriving, or a
  *   different program is in the foreground (a silent `kubectl rollout status`).
- * - `prompt` — quiet for `FINISH_QUIET_MS` AND the cursor is back on the same
- *   bare prompt the pane showed before the paste (digits normalized).
+ * - `prompt` — quiet for `FINISH_QUIET_MS` AND the cursor is back on the
+ *   bare prompt the pane showed before the paste (`promptRowMatches`: digits
+ *   normalized, a changed directory allowed).
  * - `quiet` — the prompt is not recognised, but the shell is in the foreground
  *   and the pane has been quiet for `FINISH_FALLBACK_QUIET_MS`.
  * - `gone` — the pane state can't be read any more.
@@ -186,10 +227,7 @@ export function commandFinished(
   if (offsetNow <= watch.offsetAtEnter || quietMs < FINISH_QUIET_MS)
     return 'running';
   if (now.currentCommand !== watch.shell) return 'running';
-  if (
-    watch.promptRow?.trim() &&
-    normalizePromptRow(now.cursorLine) === normalizePromptRow(watch.promptRow)
-  )
+  if (watch.promptRow?.trim() && promptRowMatches(watch.promptRow, now))
     return 'prompt';
   return quietMs >= FINISH_FALLBACK_QUIET_MS ? 'quiet' : 'running';
 }

@@ -1,0 +1,25 @@
+name: E2E Prompt Cd
+version: 1.0.0
+description: >-
+  Fixture for the busy-pane guard on a prompt that shows the directory. Each
+  step cds somewhere else, so the prompt row changes after every command. The
+  pane is idle at its prompt between steps: [!] must paste without asking,
+  and the wait must see the prompt, not fall back to the quiet timer.
+
+environments:
+  - name: staging
+    description: Staging environment
+    variables: {}
+
+steps:
+  - name: Fetch web-server repo
+    type: automatic
+    command: cd /tmp && echo CD_ONE_OK
+    expect:
+      contains: CD_ONE_OK
+
+  - name: Fetch api-gateway repo
+    type: automatic
+    command: cd / && echo CD_TWO_OK
+    expect:
+      contains: CD_TWO_OK
