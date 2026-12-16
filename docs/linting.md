@@ -428,6 +428,68 @@ lint:
 `examples/lint/review-checks/` has an operation that passes all of these
 under its `samaritan.config.yaml`, and lists how to break it for each rule.
 
+### Checks that pass for the wrong reason
+
+Four checks for steps that look verified but are not, or that need input
+the run does not record. `examples/lint/weak-checks/` passes all four under
+its `samaritan.config.yaml`, and says the one-line change that breaks each.
+
+| Rule | Reports | Passes |
+| --- | --- | --- |
+| `vars/shell-assigned` (on) | `SNAP_ID=$(./snapshot.sh create)`, then `./snapshot.sh wait ${SNAP_ID}` | `$SNAP_ID` (the shell's value), `REGION=eu-west-1 ./sync.sh` (a prefix assignment for that command only), `export REGION=${REGION}` |
+| `shell/interactive-prompt` (on) | `read -p "Continue? " ans`, `read -s PW`, the same inside `bash -c '…'`, a team tool listed under `prompts` | stdin from a pipe, a file or a here-string (`<<< yes`), a plain `read -r line` |
+| `expect/common-word` (opt-in) | `contains: active`, `any_line_contains: Ready`, `expect: ok` | an id or a whole status line, `equals`, `matches`, `not_contains`, a word the command itself prints (that is `expect/token-from-command`) |
+| `flow/mutate-without-verify` with `{ confirm: with-result }` | `kubectl apply` checked only by `confirm: "Did it apply?"` | a confirm with `result: required`, an `expect`, required evidence |
+
+**`${NAME}` is SAMARITAN's, `$NAME` is the shell's.** SAMARITAN puts a
+value in every `${NAME}` before the command reaches the pane: the declared
+one, or the one `run` asks for at the start. A value the shell assigns in an
+earlier step never gets there, on every run, not only after a `resume`
+(`run --dry-run` prints the command with the declared value in place).
+`vars/shell-assigned` names the step that assigns it. Write `$NAME` to use
+the shell's value, and remember that it lives in that shell only: another
+pane or a `resume` in a new shell starts without it. For an undeclared
+`${NAME}` it replaces `vars/undefined`, whose advice (declare it) would not
+help.
+
+**A prompt the sidecar cannot answer.** In sidecar mode the operator's keys
+go to the sidecar, and `[y]` sends the command: the answer to a script's own
+`Continue? [y/n]` has to be typed in the pane, and the run does not record
+it. `shell/interactive-prompt` reports what lint can see in the step's
+`command` (prompts inside a `script:` file are shellcheck's). Teach it your
+own tools with `prompts` in [`tools`](#teaching-lint-about-a-tool-tools):
+
+```yaml
+lint:
+  tools:
+    - binaries: [web-deploy.sh]
+      prompts: [{ without_option: --yes }]   # asks "Proceed? [y/N]" without --yes
+```
+
+**One common word.** `contains: active` is a substring check, so it also
+passes on `inactive` and on `not active`. `expect/common-word` is opt-in
+(a warning under `samaritan:strict` and `samaritan:all`). It ships a short
+list (`active`, `available`, `complete`, `created`, `deleted`, `enabled`,
+`error`, `ok`, `ready`, `running`, `success`, `valid` and their opposites);
+`words` adds yours and `allow` takes built-in ones out:
+
+```yaml
+lint:
+  rules:
+    expect/common-word: [warn, { words: [Healthy], allow: [ok] }]
+```
+
+**A bare `confirm`.** By default `flow/mutate-without-verify` counts any
+`confirm` as the check on a change. With `{ confirm: with-result }` it
+counts one only when it has `result: required`: a bare confirm records that
+someone answered, not what the change did.
+
+```yaml
+lint:
+  rules:
+    flow/mutate-without-verify: [warn, { confirm: with-result }]
+```
+
 ## Tiers: how sure a rule is
 
 Config can change a rule's severity, never its tier.
@@ -917,6 +979,7 @@ lint:
 | `kind_aliases` | Kind spellings folded to one (`dep: deployment`). |
 | `read_back_exempt` | Mutating verbs that need no read-back. |
 | `secret_reads` / `hides_input` | Verbs that print a secret's value, and verbs that consume their input without printing it (`shell/secret-printed`). |
+| `prompts` | Verbs that stop for an answer typed on the terminal (`shell/interactive-prompt`), such as `{ without_option: --yes }`. Not reported when stdin is a pipe, a file or a here-string. Built in for `read -p` and `read -s`. |
 | `shows_content` | Verbs that print the content of the files they name (`shell/secret-printed` checks those paths). The files are the command's `resources` of kind `path`. |
 | `outcomes` | The status a change leaves its resource in (`expect/verb-token`): `family` (entries compared with each other; default the profile), `verb`, `tokens` (whole words, case sensitive). A team entry without `family` is compared only with the profile's other entries without one. |
 | `known_options` / `global_options` | Complete option lists per invocation (`verb`, `options`), and options every listed invocation also takes (`cmd/unknown-option`). They do not change how options parse: an option that takes a value still goes in `value_options`. |

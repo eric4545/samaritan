@@ -10,6 +10,7 @@ import {
 } from '../deprecated-verify';
 import { lintEvidenceResults } from '../evidence-lint';
 import {
+  COMMON_EXPECT_WORDS,
   formatExpectMatchFinding,
   formatExpectShellVarFinding,
   lintExpectMatches,
@@ -28,7 +29,7 @@ import {
   formatDuplicateStepId,
 } from '../step-walk';
 import { editDistance } from './classify';
-import type { RuleSetting } from './config';
+import { type RuleSetting, STRING_LIST } from './config';
 import {
   expectStrings,
   type OperationRule,
@@ -218,6 +219,47 @@ function parsePath(text: string): (string | number)[] {
 
 const LEGACY_BUILTINS = ['DATE', 'TIME', 'USER', 'environment'];
 
+/** Programs that set shell variables from `NAME=value` operands. */
+const DECLARE_BUILTINS = new Set([
+  'export',
+  'declare',
+  'typeset',
+  'local',
+  'readonly',
+]);
+
+/**
+ * Shell variables a step's command sets for the shell itself: `NAME=…` on
+ * its own (`NAME=$(…)`) and `export|declare|local|readonly NAME=…`. A prefix
+ * assignment (`NAME=1 cmd`) only reaches that one command and is left out,
+ * and so is `NAME=${NAME}`, which copies SAMARITAN's value into the shell.
+ */
+export function shellAssignedNames(info: StepInfo): Set<string> {
+  const names = new Set<string>();
+  const add = (name: string, value: string) => {
+    if (value !== `\${${name}}`) names.add(name);
+  };
+  for (const cmd of info.commands) {
+    if (cmd.executable === '')
+      for (const a of cmd.assignments) add(a.name, a.value);
+    if (DECLARE_BUILTINS.has(cmd.executable))
+      for (const word of cmd.operands) {
+        const m = /^([A-Za-z_]\w*)=(.*)$/s.exec(word);
+        if (m) add(m[1], m[2]);
+      }
+  }
+  return names;
+}
+
+/** `${NAME}` references SAMARITAN fills in a step (command, instruction, expect). */
+function stepTemplateRefs(info: StepInfo): Set<string> {
+  return new Set([
+    ...templateRefs(info.step.command),
+    ...templateRefs(info.step.instruction),
+    ...expectStrings(info.step.expect).flatMap(templateRefs),
+  ]);
+}
+
 export const EXISTING_RULES: OperationRule[] = [
   existing(
     'steps/duplicate-id',
@@ -291,6 +333,51 @@ export const EXISTING_RULES: OperationRule[] = [
         formatExpectMatchFinding,
         'expect',
       ),
+  ),
+  existing(
+    'expect/common-word',
+    3,
+    'off',
+    'A `contains` / `any_line_contains` (or `expect: <word>`) that is one common status word (`active`, `ready`, `ok`, `error`, …): a substring check also matches `inactive` or `not ready`. Option `words` adds words, `allow` removes built-in ones.',
+    (ctx) => {
+      const opts =
+        (ctx.options[0] as
+          | { words?: string[]; allow?: string[] }
+          | undefined) ?? {};
+      const allow = new Set((opts.allow ?? []).map((w) => w.toLowerCase()));
+      const commonWords = new Set(
+        [...COMMON_EXPECT_WORDS, ...(opts.words ?? [])]
+          .map((w) => w.toLowerCase())
+          .filter((w) => !allow.has(w)),
+      );
+      return perStep(
+        ctx,
+        (op) =>
+          lintExpectMatches(op, { commonWords }).filter(
+            (f) => f.kind === 'common-word',
+          ),
+        formatExpectMatchFinding,
+        'expect',
+      );
+    },
+    {
+      presetSeverity: 'warning',
+      strictSeverity: 'warning',
+      inValidate: undefined,
+      options: {
+        schema: {
+          type: 'array',
+          maxItems: 1,
+          items: {
+            type: 'object',
+            additionalProperties: false,
+            properties: { words: STRING_LIST, allow: STRING_LIST },
+          },
+        },
+        description:
+          '`{ words: [<word>, …], allow: [<word>, …] }`: `words` adds to the built-in list, `allow` takes words out of it (case-insensitive).',
+      },
+    },
   ),
   depsRule('cycle', 1, 'error', 'Steps whose `needs` form a cycle.'),
   depsRule('self-ref', 1, 'error', 'A step that `needs` itself.'),
@@ -389,17 +476,17 @@ export const EXISTING_RULES: OperationRule[] = [
     'A `${NAME}` that no environment, `common_variables`, group, step `variables`, built-in or `capture:` defines.',
     (ctx) => {
       const captured = capturedVariableNames(ctx.all.map((i) => i.step));
+      // A name a command assigns is `vars/shell-assigned`'s to report.
+      const shellAssigned = new Set(
+        ctx.all.flatMap((i) => [...shellAssignedNames(i)]),
+      );
       const hits: RuleHit[] = [];
       for (const info of ctx.all) {
-        const names = new Set([
-          ...templateRefs(info.step.command),
-          ...templateRefs(info.step.instruction),
-          ...expectStrings(info.step.expect).flatMap(templateRefs),
-        ]);
-        for (const name of names) {
+        for (const name of stepTemplateRefs(info)) {
           if (
             info.declaredVariables.has(name) ||
             captured.has(name) ||
+            shellAssigned.has(name) ||
             LEGACY_BUILTINS.includes(name)
           )
             continue;
@@ -411,6 +498,36 @@ export const EXISTING_RULES: OperationRule[] = [
       }
       return hits;
     },
+  ),
+  existing(
+    'vars/shell-assigned',
+    2,
+    'warning',
+    "A `${NAME}` where a step's command sets `NAME` in the shell (`NAME=$(…)`, `export NAME=…`). SAMARITAN puts its own value in `${NAME}` (the declared one, or the one `run` asks for) before the shell sees the command, so the value the shell assigned is never used. `$NAME` reads the shell variable.",
+    (ctx) => {
+      const setBy = new Map<string, StepInfo>();
+      for (const info of ctx.all)
+        for (const name of shellAssignedNames(info))
+          if (!setBy.has(name)) setBy.set(name, info);
+      const hits: RuleHit[] = [];
+      for (const info of ctx.all) {
+        for (const name of stepTemplateRefs(info)) {
+          const source = setBy.get(name);
+          if (!source) continue;
+          const where =
+            source === info ? 'this step' : `step "${source.stepName}"`;
+          const value = info.declaredVariables.has(name)
+            ? 'its declared value'
+            : 'the value `run` asks for at the start';
+          hits.push({
+            message: `${stepAt(info)}: \`\${${name}}\` is filled in by SAMARITAN (${value}) before the shell runs the command, so the \`${name}=…\` in ${where} never reaches it. Write \`$${name}\` to read the shell variable (it lives only in that shell: another pane or a \`resume\` in a new shell loses it), or drop the assignment and give the value as a variable (\`--var ${name}=…\`).`,
+            step: info.step,
+          });
+        }
+      }
+      return hits;
+    },
+    { inValidate: 'warning' },
   ),
   existing(
     'vars/shadows-builtin',

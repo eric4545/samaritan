@@ -1,0 +1,22 @@
+# Checks that pass for the wrong reason, or need input the run does not
+# record. `vars/shell-assigned` and `shell/interactive-prompt` are on by
+# default; the two below are opt-in.
+#
+#   samaritan lint examples/lint/weak-checks/snapshot-web-volume.yaml
+
+lint:
+  rules:
+    # A one-word `contains` (`active`, `ready`, `ok`, …) also matches
+    # `inactive` or `not ready`. This team's tool prints `Healthy`; `ok`
+    # is fine for its health endpoint, which prints only that.
+    expect/common-word: [warn, { words: [Healthy], allow: [ok] }]
+
+    # A state change checked only by a bare `confirm` records that someone
+    # answered, not what the change did: ask for `result: required`.
+    flow/mutate-without-verify: [warn, { confirm: with-result }]
+
+  tools:
+    # Our deploy script asks "Proceed? [y/N]" unless given --yes.
+    - binaries: [web-deploy.sh]
+      value_options: [--env]
+      prompts: [{ without_option: --yes }]

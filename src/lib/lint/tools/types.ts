@@ -204,6 +204,13 @@ export interface ToolProfile {
    */
   hidesInput?: Verb[];
   /**
+   * Invocations that stop and wait for an answer typed on the terminal
+   * (`read -p`, `terraform apply` without `-auto-approve`):
+   * `shell/interactive-prompt`. Not reported when stdin is redirected or
+   * piped.
+   */
+  prompts?: Verb[];
+  /**
    * Invocations that print the content of the files they name (`cat`,
    * `head`): `shell/secret-printed` checks those names against its secret
    * path patterns. The files are the command's `resources` of kind `path`.

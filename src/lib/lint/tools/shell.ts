@@ -215,6 +215,22 @@ export const SET: ToolProfile = {
   spec: { valueOptions: ['-o'], combineShort: true },
 };
 
+/**
+ * The `read` builtin. `-p` prints a prompt and `-s` reads without echo
+ * (a password): both wait for a person at the terminal. A bare `read`
+ * (`while read -r line`) usually reads a file or a pipe and is left out.
+ */
+export const READ: ToolProfile = {
+  id: 'read',
+  binaries: ['read'],
+  verbDepth: 0,
+  spec: {
+    valueOptions: ['-p', '-a', '-d', '-i', '-n', '-N', '-t', '-u'],
+    combineShort: true,
+  },
+  prompts: [{ option: '-p' }, { option: '-s' }],
+};
+
 export const SHELLS: ToolProfile = {
   id: 'shells',
   binaries: ['bash', 'sh', 'zsh', 'dash'],
