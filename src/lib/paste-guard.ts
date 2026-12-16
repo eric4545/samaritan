@@ -1,4 +1,5 @@
 import type { CaptureBackend } from './capture-backend';
+import type { PaneState } from './pane-enter-guard';
 import { normalizePasteText } from './tmux-session';
 
 /**
@@ -23,6 +24,12 @@ export interface PendingPaste {
   where: string;
   /** Its name, for the "still has the paste from …" warning. */
   name: string;
+  /**
+   * The pane right after the paste settled. When known, "still un-run" means
+   * the pane is still exactly as the paste left it, not that some later row
+   * happens to end with the command's last line.
+   */
+  landed?: PaneState;
 }
 
 /**
@@ -46,13 +53,45 @@ export function pasteStillOnInputLine(
   return cursor.length >= MIN_WRAPPED_TAIL && last.endsWith(cursor);
 }
 
+/**
+ * Whether the pane is still exactly as the paste left it: the paste landed on
+ * the input line, and the cursor is on the same absolute row of the same pane,
+ * with the same text, in front of the same program. Matching the cursor line
+ * by its END alone false-locked: once the command ran, any output row (a
+ * `\r` progress line, a `top` process row) that ended with the paste's last
+ * line (`done`, `top`) read as "still un-run" for as long as it stayed there.
+ * Enter moves the cursor to a new row; Ctrl+U or an edit changes the text.
+ * Either way the paste is no longer pending.
+ */
+export function pasteUnchangedSinceLanding(
+  landed: PaneState | undefined,
+  now: PaneState | undefined,
+  command: string,
+): boolean {
+  if (!landed || !now) return false;
+  if (!pasteStillOnInputLine(landed.cursorLine, command)) return false;
+  return (
+    now.paneId === landed.paneId &&
+    !now.dead &&
+    now.currentCommand === landed.currentCommand &&
+    now.historySize + now.cursorY === landed.historySize + landed.cursorY &&
+    now.cursorLine === landed.cursorLine
+  );
+}
+
 /** The paste when it is still un-run on its pane, else undefined. */
 export function unrunPaste(
   paste: PendingPaste | undefined,
 ): PendingPaste | undefined {
   if (!paste?.backend.hasTarget(paste.sessionName)) return undefined;
-  const cursor = paste.backend.promptLine?.(paste.sessionName);
-  return pasteStillOnInputLine(cursor, paste.command) ? paste : undefined;
+  const { backend, sessionName, command, landed } = paste;
+  if (landed && backend.paneState) {
+    const now = backend.paneState(sessionName);
+    return pasteUnchangedSinceLanding(landed, now, command) ? paste : undefined;
+  }
+  // No snapshot (a backend without pane state): the cursor line alone.
+  const cursor = backend.promptLine?.(sessionName);
+  return pasteStillOnInputLine(cursor, command) ? paste : undefined;
 }
 
 /** One-line preview of a pasted command for warnings. */

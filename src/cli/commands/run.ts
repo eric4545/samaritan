@@ -26,6 +26,7 @@ import {
 } from '../../lib/abort-confirm';
 import {
   cleanTerminalOutput,
+  commandEchoedIn,
   renderExpectDescription,
   sliceFromLastCommandEcho,
   sliceFromPaneLine,
@@ -1403,12 +1404,19 @@ class OperationRunner {
     // readline (terminal mode) echoes and edits the line itself, which needs
     // raw mode. The single-key readers leave the terminal cooked, where the
     // kernel echoed the answer too: every typed answer showed up twice.
+    // When the last Enter was acted on (a bare ↵ at a bar, or the Enter that
+    // submitted a typed answer), for the double-Enter debounce: a second
+    // Enter within ENTER_DEBOUNCE_MS must not act on whatever rendered next.
+    let lastBareEnterAt = 0;
     const question = (prompt: string): Promise<string> =>
       new Promise((resolve) => {
         const tty = !!process.stdin.isTTY;
         if (tty) process.stdin.setRawMode(true);
         rl.question(prompt, (answer) => {
-          if (tty) process.stdin.setRawMode(false);
+          if (tty) {
+            process.stdin.setRawMode(false);
+            lastBareEnterAt = Date.now();
+          }
           resolve(answer);
         });
       });
@@ -1492,9 +1500,6 @@ class OperationRunner {
       '!',
     ]);
 
-    // When the last bare Enter was acted on, for the double-Enter debounce.
-    let lastBareEnterAt = 0;
-
     // `immediate` = keys that fire on press without Enter (default: the action
     // bar's); `prompt` = what to print before reading.
     const readActionKey = (
@@ -1532,11 +1537,13 @@ class OperationRunner {
         // `v⏎` vanished while a slower one meant "done" (#116). Stay attached
         // until the chunk has been emitted, discarding the type-ahead, and
         // clean up before the caller's continuation runs.
-        const finish = (value: string) => {
+        const finish = (value: string, byEnter = false) => {
           settled = true;
-          // Only CONSECUTIVE Enters count as a double press: any other key
-          // (r, then a rollback choice, …) means the operator moved on.
-          if (value !== '') lastBareEnterAt = 0;
+          // Only CONSECUTIVE Enters count as a double press: a key that acts
+          // on press (r, then a rollback choice, …) means the operator moved
+          // on. Text submitted with Enter (notes) ends with an Enter, so the
+          // next one within the window is a double press too.
+          if (value !== '') lastBareEnterAt = byEnter ? Date.now() : 0;
           process.stdout.write('\n');
           queueMicrotask(cleanup);
           resolve(value);
@@ -1570,7 +1577,7 @@ class OperationRunner {
               }
               lastBareEnterAt = now;
             }
-            finish(buffer);
+            finish(buffer, true);
             return;
           }
           if (key?.name === 'backspace' && buffer.length > 0) {
@@ -1636,10 +1643,13 @@ class OperationRunner {
           process.stdin.setRawMode(false);
           rl.resume();
         };
-        const finish = (value: string | undefined) => {
+        const finish = (value: string | undefined, byEnter = false) => {
           settled = true;
           if (pendingEnter) clearTimeout(pendingEnter);
-          lastBareEnterAt = 0;
+          // An answer submitted with Enter: one more Enter pressed while
+          // finishing it must not land undebounced on the next bar (it
+          // completed the next step). Esc, Ctrl+D, Ctrl+V are not Enters.
+          lastBareEnterAt = byEnter ? Date.now() : 0;
           process.stdout.write('\n');
           queueMicrotask(cleanup);
           resolve(value);
@@ -1660,7 +1670,7 @@ class OperationRunner {
               return;
             case 'enter':
               pendingEnter = setTimeout(
-                () => finish(buffer.text),
+                () => finish(buffer.text, true),
                 PASTE_BURST_MS,
               );
               return;
@@ -2057,21 +2067,26 @@ class OperationRunner {
       }
       return last;
     };
-    /** After a [p] paste: snapshot the pane and arm [y]. True when armed. */
+    /**
+     * After a [p] paste: snapshot the pane once the paste settled (`landed`,
+     * what the un-run-paste guard compares against) and arm [y].
+     */
     const armAfterPaste = async (
       backend: CaptureBackend,
       sessionName: string,
       command: string,
       where: string,
       beforePaste: PaneState | undefined,
-    ): Promise<boolean> => {
+    ): Promise<{ armed: boolean; landed?: PaneState }> => {
       armedEnter = undefined;
-      if (!backend.paneState || !backend.sendEnter) return false;
+      if (!backend.paneState) return { armed: false };
       const offset = await waitForPaneQuiet(backend, sessionName);
-      const armed = armEnter(command, backend.paneState(sessionName), offset);
+      const landed = backend.paneState(sessionName);
+      if (!backend.sendEnter) return { armed: false, landed };
+      const armed = armEnter(command, landed, offset);
       if ('reason' in armed) {
         console.log(`    ℹ️  [y] not offered: ${armed.reason}.`);
-        return false;
+        return { armed: false, landed };
       }
       armedEnter = {
         ...armed,
@@ -2080,7 +2095,7 @@ class OperationRunner {
         backend,
         promptRow: beforePaste?.cursorLine,
       };
-      return true;
+      return { armed: true, landed };
     };
     const isArmedAt = (where: string): boolean => armedEnter?.where === where;
     /** The attached pane `[p]` would paste into, or undefined when none. */
@@ -4417,13 +4432,14 @@ class OperationRunner {
             // Anchor [v] to this paste: only output after it counts.
             recordPasteAnchor(backend, sessionName, beforePaste);
             backend.pasteCommand(sessionName, runnableCommand);
-            lastPaste = {
+            const pending: PendingPaste = {
               backend,
               sessionName,
               command: runnableCommand,
               where: site.where,
               name: step.name,
             };
+            lastPaste = pending;
             // Recorded as a user_input breadcrumb (not command_sent): sidecar
             // never executes, so folding it into the step's command list would
             // render a misleading duplicate "Command sent" row in the report.
@@ -4435,13 +4451,14 @@ class OperationRunner {
               command: runnableCommand,
               actor: state.context.operator,
             });
-            const armed = await armAfterPaste(
+            const { armed, landed } = await armAfterPaste(
               backend,
               sessionName,
               runnableCommand,
               site.where,
               beforePaste,
             );
+            pending.landed = landed;
             const target = backend.describeTarget(sessionName);
             if (purpose !== 'paste')
               console.log(
@@ -4501,10 +4518,13 @@ class OperationRunner {
                   captureRef.backend?.paneState?.(sessionName),
                 ),
             );
-          // Stray-Enter guard: ↵ on a sidecar step whose pane shows nothing
-          // pasted and nothing run since the step started (typically the
+          // Stray-Enter guard: ↵ on a sidecar step whose command was neither
+          // pasted nor seen in the pane since the step started (typically the
           // second Enter after a verify PASS landing on the NEXT step). A
-          // command typed by hand produces output, so it never asks.
+          // command typed by hand is echoed, so it never asks. Other output
+          // is no proof: an earlier step's command still printing (a rollout,
+          // a polling loop) used to let a stray ↵ complete this step, or a
+          // rollback entry, with nothing sent.
           // `resume`: this step's command ran before the run stopped and its
           // output, still in the pane, passed its expect (see below).
           let verifiedBeforeStop = false;
@@ -4518,11 +4538,20 @@ class OperationRunner {
               !backend?.hasTarget(sessionName)
             )
               return true;
+            if (verifyResults.get(site.key) === true) return true;
             const output = captureSinceStepStart();
-            if (output === undefined || output.trim()) return true;
+            if (
+              output === undefined ||
+              commandEchoedIn(output, runnableCommand)
+            )
+              return true;
             console.log(
               `\n    ⚠️  Nothing was pasted or run in ${backend.describeTarget(sessionName)} since this step started.`,
             );
+            if (output.trim())
+              console.log(
+                "    The pane printed output since, but not this step's command: an earlier command may still be running.",
+              );
             if (!(await confirmKey('    Mark done anyway? [y / n=go back]: ')))
               return false;
             logger.emit({

@@ -1,0 +1,23 @@
+name: E2E Paste Guard Loop
+version: 1.0.0
+description: >-
+  Fixture for the un-run paste guard's false lock. Step 1's command ends with
+  the short line `done` and, once run, keeps a progress row ending in `done`
+  under the cursor. That row must not read as "the paste is still un-run".
+
+environments:
+  - name: staging
+    description: Staging environment
+    variables: {}
+
+steps:
+  - name: Sync web-server
+    type: automatic
+    command: |
+      for i in $(seq 1 30); do
+        printf '\rLOOP_SYNC %s/30 done' "$i"; sleep 1
+      done
+
+  - name: Scale web-server
+    type: automatic
+    command: echo LOOP_SCALED

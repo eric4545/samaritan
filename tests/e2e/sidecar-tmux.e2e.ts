@@ -2935,4 +2935,119 @@ describe('sidecar e2e (real tmux)', () => {
       }
     },
   );
+
+  it(
+    'busy pane: ↵ on a rollback entry with nothing sent asks, even while an earlier command prints',
+    { skip, timeout: 120_000 },
+    async () => {
+      const ws = workspace('e2e-busy-nothing-run.yaml');
+      const d = TmuxDriver.create({ split: true });
+      try {
+        const work = d.work as string;
+        d.type(launch(ws.dir, `run ${ws.op} --env staging --attach ${work}`));
+        await d.waitFor('p paste', { timeoutMs: 40_000 });
+        // Step 1: paste, run it in the pane by hand, ↵ done. It keeps printing.
+        d.key('p');
+        await d.waitFor('Pasted into', { timeoutMs: 15_000 });
+        d.enter(work);
+        await d.waitFor('BUSY_TICK 2', { pane: work, timeoutMs: 15_000 });
+        d.enter();
+        await d.waitFor('Scale web-server', { timeoutMs: 15_000 });
+        await sleep(ENTER_DEBOUNCE_MS + 100);
+        // Step 2: [r] → its rollback entry. Nothing is pasted there.
+        d.key('r');
+        await d.waitFor("Run this step's rollback?", { timeoutMs: 15_000 });
+        d.key('y');
+        await d.waitFor('[↩ Rollback 1 · 1/1]', { timeoutMs: 15_000 });
+        await sleep(ENTER_DEBOUNCE_MS + 100);
+        d.enter();
+        await d.waitFor('Nothing was pasted or run', { timeoutMs: 15_000 });
+        await d.waitFor("but not this step's command", { timeoutMs: 5_000 });
+        d.key('n');
+        await sleep(500);
+        const events = readFileSync(
+          findFile(ws.dir, 'events.jsonl') as string,
+          'utf8',
+        );
+        assert.ok(
+          !events.includes('"type":"rollback_step"'),
+          'a stray ↵ must not record the rollback entry as executed',
+        );
+        assert.ok(!d.capture(work).includes('BUSY_ROLLED_BACK'));
+      } finally {
+        d.kill();
+        ws.cleanup();
+      }
+    },
+  );
+
+  it(
+    'paste guard: a run command whose output row ends with its last line does not lock [p]',
+    { skip, timeout: 120_000 },
+    async () => {
+      const ws = workspace('e2e-paste-guard-loop.yaml');
+      const d = TmuxDriver.create({ split: true });
+      try {
+        const work = d.work as string;
+        d.type(launch(ws.dir, `run ${ws.op} --env staging --attach ${work}`));
+        await d.waitFor('p paste', { timeoutMs: 40_000 });
+        d.key('p');
+        await d.waitFor('Pasted into', { timeoutMs: 15_000 });
+        // Run it by hand: the cursor row is now `LOOP_SYNC n/30 done`.
+        d.enter(work);
+        await d.waitFor('LOOP_SYNC 2/30 done', {
+          pane: work,
+          timeoutMs: 15_000,
+        });
+        d.enter();
+        await d.waitFor('[Step 2 · 2/2]', { timeoutMs: 15_000 });
+        assert.ok(
+          !d.capture().includes('was not run'),
+          'the paste ran: ↵ must not ask about an un-run paste',
+        );
+        await sleep(ENTER_DEBOUNCE_MS + 100);
+        d.key('p');
+        await d.waitFor('Pasted into', { timeoutMs: 15_000 });
+        assert.ok(!d.capture().includes('Nothing pasted.'), d.capture());
+      } finally {
+        d.kill();
+        ws.cleanup();
+      }
+    },
+  );
+
+  it(
+    'a second Enter right after a typed answer is debounced on the next bar',
+    { skip, timeout: 120_000 },
+    async () => {
+      const ws = workspace('e2e-confirm.yaml');
+      const d = TmuxDriver.create({ split: true });
+      try {
+        const work = d.work as string;
+        d.type(launch(ws.dir, `run ${ws.op} --env staging --attach ${work}`));
+        await d.waitFor('Confirm before done', { timeoutMs: 40_000 });
+        d.enter();
+        await d.waitFor('Confirmed? [y / n=not yet]');
+        d.key('y');
+        await d.waitFor('Result (required: what you saw)');
+        // The answer's Enter, then one more pressed while finishing it.
+        d.type('rate 0.3 over 5 minutes');
+        await sleep(120);
+        d.enter();
+        await d.waitFor('Enter ignored: pressed twice', { timeoutMs: 15_000 });
+        assert.ok(
+          !d.capture().includes('Operation completed'),
+          'the stray Enter must not complete step 2',
+        );
+        await sleep(ENTER_DEBOUNCE_MS + 100);
+        d.enter();
+        await d.waitFor('Operation completed successfully', {
+          timeoutMs: 20_000,
+        });
+      } finally {
+        d.kill();
+        ws.cleanup();
+      }
+    },
+  );
 });

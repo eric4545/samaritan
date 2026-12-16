@@ -153,6 +153,25 @@ export function stripCommandEcho(output: string, command?: string): string {
 }
 
 /**
+ * Whether a pane capture echoes `command` (its first non-empty line, spaces
+ * collapsed), i.e. it was pasted or typed in that pane. Any other output is
+ * no proof the command ran: a command from an earlier step that is still
+ * printing (a rollout, a polling loop) fills the pane without this one ever
+ * being entered.
+ */
+export function commandEchoedIn(raw: string, command: string): boolean {
+  const collapse = (s: string): string => s.trim().replace(/\s+/g, ' ');
+  const first = command
+    .split('\n')
+    .map(collapse)
+    .find((line) => line.length > 0);
+  if (!first) return false;
+  return cleanTerminalOutput(raw)
+    .split('\n')
+    .some((line) => collapse(line).includes(first));
+}
+
+/**
  * From a pane's scrollback (`capture-pane -S -N`), return the text starting
  * at the LAST line that echoes `command` (its first non-empty line, matched
  * with `endsWith` like `stripCommandEcho`) — i.e. the most recent run of the

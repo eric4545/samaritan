@@ -124,8 +124,11 @@ when slow. `finish()` now sets `settled` (the handler ignores the rest of the
 chunk), `queueMicrotask(cleanup)` BEFORE `resolve()` (cleanup runs before the
 caller's continuation, so a following `question()` sees cooked mode). A bare
 Enter within `ENTER_DEBOUNCE_MS` (400) of the last acted-on bare Enter
-(`lastBareEnterAt`, reset to 0 by any other resolved key: only CONSECUTIVE
-Enters are a double press, e.g. `↵ r 1⏎ s ↵` in 300 ms is not) is ignored with a visible `Enter ignored: pressed twice`
+(`lastBareEnterAt`, reset to 0 by any key that acts on press: only CONSECUTIVE
+Enters are a double press, e.g. `↵ r 1⏎ s ↵` in 300 ms is not; STAMPED by the
+Enter that submits typed text: bar notes, `readMultiline`, TTY `question()`.
+Resetting it there let one extra Enter after a typed `confirm:` result complete
+the next step undebounced) is ignored with a visible `Enter ignored: pressed twice`
 line, never silently. Debounced from the previous ENTER, not from step render:
 scripted drivers (and e2e tests) press ↵ as soon as a new step's box shows.
 TTY path only; piped stdin (`question()`) is unchanged. e2e: "Enter after [v]".
@@ -221,9 +224,16 @@ skip as an unfinished step and no `Steps skipped` line.
 across step changes. The NEXT `[p]` used to append to it (`echo hello-becho
 hello-c`) and `↵` marked a never-run step done. `lastPaste` (loop-level, set by
 forward AND rollback `[p]`) + `unrunPaste()` (`src/lib/paste-guard.ts`): the
-paste is un-run while `backend.promptLine()` (cursor line) still ends with the
-command's last line (`pasteStillOnInputLine`; a wrapped long line matches by a
-≥16-char tail; an unreadable cursor line never blocks). Then:
+paste is un-run while the pane is still as the paste left it
+(`pasteUnchangedSinceLanding`): `armAfterPaste` snapshots `PaneState` once the
+paste settles (`PendingPaste.landed`); the paste must have landed on the input
+line (`pasteStillOnInputLine` on THAT snapshot: ends with the command's last
+line, or a ≥16-char wrapped tail), then same pane, same program, same absolute
+row (`historySize + cursorY`) and same row text. Comparing the LIVE cursor line
+by `endsWith` false-locked: a run command's `\r` progress row (`… done`) or a
+`top` row ended with the last line, and every later `[p]` was refused. No
+snapshot (backend without `paneState`) falls back to the cursor line;
+an unreadable pane never blocks. Then:
 `blockedByUnrunPaste()` refuses `[p]` (`Nothing pasted.`), never sends keys to
 clear it (paste stays the ONLY write); `confirmDoneWithUnrunPaste(step,
 context)` asks `Mark done anyway?` on `↵` for THAT step's/rollback entry's own
@@ -241,10 +251,14 @@ through to "done" — `[v]` on a no-expect step marked it complete.
 `unavailableKeyMessage(key, barContext)` (`src/lib/step-actions.ts`, pure)
 prints why and the bar `continue`s. Only `↵`/free-text notes complete.
 `confirmDoneWithNothingRun()` (sidecar, runnable command, pane attached, NO
-`captureRef.pasteAnchor` this step, `captureSinceStepStart()` empty) makes a
+`captureRef.pasteAnchor` this step, no passed `[v]` for the site, and
+`commandEchoedIn(captureSinceStepStart(), runnableCommand)` false) makes a
 bare `↵` ask `Mark done anyway? [y / n=go back]`; `y` →
 `user_input`/`done_without_run` → ⚠️ step note in `foldEvents`. A command
-typed by hand produces output, so it never asks. e2e (2nd half of "failed
+typed by hand is echoed, so it never asks. ANY output used to count as "ran":
+an earlier step's command still printing let a stray `↵` complete a step or a
+rollback entry (`rollback_step outcome: executed`) with nothing sent. e2e:
+"busy pane: ↵ on a rollback entry". e2e (2nd half of "failed
 verify: y=re-run").
 
 ### `[b]`/`[j]` picker input
