@@ -23,6 +23,8 @@ export type EventType =
   | 'rollback_complete'
   // The run stopped by a decision (an approval rejected), not by `q`.
   | 'run_stopped'
+  // `resume` re-addressed the run to an edited runbook (steps matched by name).
+  | 'runbook_reconciled'
   | 'session_end'
   | 'iterm2_pane_opened'
   | 'assert_result';

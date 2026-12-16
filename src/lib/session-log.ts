@@ -19,7 +19,9 @@ export interface SessionEvent {
 /**
  * Read a JSONL event log into an array of parsed events. Malformed trailing
  * lines (e.g. a partially-written line from a crashed process) are skipped
- * rather than throwing. Returns `[]` if the file doesn't exist.
+ * rather than throwing. Returns `[]` if the file doesn't exist. Events
+ * written before a `runbook_reconciled` come back re-addressed to the step
+ * list it recorded (`applyRunbookReconciles`).
  */
 export function readEvents(jsonlPath: string): SessionEvent[] {
   let content: string;
@@ -37,7 +39,7 @@ export function readEvents(jsonlPath: string): SessionEvent[] {
       // skip malformed line
     }
   }
-  return events;
+  return applyRunbookReconciles(events);
 }
 
 /** The manual's step number a `step_start`/`step_skip` event carries, if any. */
@@ -55,6 +57,8 @@ function stepLabelOf(event: SessionEvent): string | undefined {
 export function foldEvents(events: SessionEvent[]): {
   steps: StepRecord[];
   rollbacks: RollbackRecord[];
+  /** Recorded steps an edited runbook no longer has (`runbook_reconciled`). */
+  removed?: StepRecord[];
 } {
   const stepsByIndex = new Map<number, StepRecord>();
   const rollbacks: RollbackRecord[] = [];
@@ -358,8 +362,102 @@ export function foldEvents(events: SessionEvent[]): {
     }
   }
 
-  const steps = [...stepsByIndex.values()].sort((a, b) => a.index - b.index);
-  return { steps, rollbacks };
+  const all = [...stepsByIndex.values()].sort((a, b) => a.index - b.index);
+  // A negative index is a step `resume` found gone from an edited runbook
+  // (`runbook_reconciled`): not a step of this runbook, kept apart.
+  const steps = all.filter((s) => s.index >= 0);
+  const removed = all.filter((s) => s.index < 0);
+  return { steps, rollbacks, ...(removed.length > 0 ? { removed } : {}) };
+}
+
+/**
+ * Re-address the events written before each `runbook_reconciled` to the
+ * step list it reconciled the run to, so every reader (fold, resume, report,
+ * report merge) sees one consistent step numbering. Rewrites the step index
+ * of an event (`step`, a `needs_goto` `target`, `return_stack` frames) and a
+ * forward step's `label`, through every later reconcile in turn; a step that
+ * is gone gets the negative id the reconcile gave it. Pure: the log on disk
+ * is never rewritten (it stays the audit trail); events without a reconcile
+ * are returned as they are.
+ */
+export function applyRunbookReconciles(events: SessionEvent[]): SessionEvent[] {
+  const markers = events.flatMap((e, k) =>
+    e.type === 'runbook_reconciled' && Array.isArray(e.map) ? [k] : [],
+  );
+  if (markers.length === 0) return events;
+
+  // The step list the latest reconcile (or a later session_start) recorded:
+  // where a re-addressed step's label comes from.
+  let labels: unknown[] = [];
+  for (let k = events.length - 1; k >= 0; k--) {
+    const e = events[k];
+    if (
+      (e.type === 'session_start' || e.type === 'runbook_reconciled') &&
+      Array.isArray(e.steps)
+    ) {
+      labels = (e.steps as Array<{ label?: unknown }>).map((s) => s?.label);
+      break;
+    }
+  }
+
+  const out = [...events];
+  // Walk back: an event before several reconciles goes through each of them,
+  // the earliest first.
+  let through: Array<(number | null)[]> = [];
+  for (let k = events.length - 1; k >= 0; k--) {
+    const e = events[k];
+    const isMarker = markers.includes(k);
+    if (through.length === 0) {
+      if (isMarker) through = [e.map as (number | null)[]];
+      continue;
+    }
+    const move = (index: number): number | null => {
+      let at: number | null = index;
+      for (const map of through) {
+        if (at === null || at < 0) break;
+        at = at < map.length ? (map[at] ?? null) : null;
+      }
+      return at;
+    };
+    const next: SessionEvent = { ...e };
+    let changed = false;
+    if (typeof e.step === 'number') {
+      const at = move(e.step);
+      if (at !== null) {
+        next.step = at;
+        changed = true;
+        const label = labels[at];
+        if (at >= 0 && !e.context && 'label' in e && typeof label === 'string')
+          next.label = label;
+      }
+    }
+    if (e.action === 'needs_goto' && typeof e.target === 'number') {
+      const at = move(e.target);
+      if (at !== null) {
+        next.target = at;
+        changed = true;
+      }
+    }
+    if (Array.isArray(e.return_stack)) {
+      next.return_stack = (
+        e.return_stack as Array<{ to?: unknown; revisiting?: unknown }>
+      ).flatMap((f) => {
+        if (typeof f?.to !== 'number' || typeof f.revisiting !== 'number')
+          return [];
+        const to = move(f.to);
+        const revisiting = move(f.revisiting);
+        return to !== null && to >= 0 && revisiting !== null && revisiting >= 0
+          ? [{ ...f, to, revisiting }]
+          : [];
+      });
+      changed = true;
+    }
+    if (changed) out[k] = next;
+    // A reconcile's own return stack is already in its step list; only the
+    // reconciles after it move it. Events before it go through it too.
+    if (isMarker) through = [e.map as (number | null)[], ...through];
+  }
+  return out;
 }
 
 /** Step-loop events that, with a `context`, belong to a rollback entry. */

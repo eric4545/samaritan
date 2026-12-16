@@ -74,7 +74,11 @@ export function generateReport(
  */
 export function renderReport(
   events: SessionEvent[],
-  folded: { steps: StepRecord[]; rollbacks: RollbackRecord[] },
+  folded: {
+    steps: StepRecord[];
+    rollbacks: RollbackRecord[];
+    removed?: StepRecord[];
+  },
   runDir?: string,
   options: ReportOptions = {},
 ): string {
@@ -131,7 +135,14 @@ export function renderReport(
   const stepsCompleted = steps.filter((s) => s.status === 'completed').length;
   const stepsSkipped = steps.filter((s) => s.status === 'skipped').length;
 
-  const rawTotal = sessionStart?.total_steps;
+  // The latest segment's count: a resume that reconciled an edited runbook
+  // walks a different number of steps than the run started with.
+  const latestStart = [...events]
+    .reverse()
+    .find(
+      (e) => e.type === 'session_start' && typeof e.total_steps === 'number',
+    );
+  const rawTotal = (latestStart ?? sessionStart)?.total_steps;
   const hasDeclaredTotal = typeof rawTotal === 'number';
   const declaredTotal = typeof rawTotal === 'number' ? rawTotal : 0;
   const totalSteps = Math.max(declaredTotal, steps.length);
@@ -265,6 +276,11 @@ export function renderReport(
   for (const step of steps) {
     lines.push(...renderStep(step, redact, href, marks, embedImage));
   }
+  lines.push(
+    ...renderRunbookChanges(events, folded.removed ?? [], (step) =>
+      renderStep(step, redact, href, marks, embedImage),
+    ),
+  );
 
   // Approval Trail — aggregates every step-level approve/reject decision so
   // the change-management gate is auditable in one place.
@@ -425,6 +441,52 @@ const ROLLBACK_OUTCOMES: Record<string, string> = {
  * `step_start`), so the report reads like the run and the manual. Logs from
  * before it was recorded only have the flat position.
  */
+/**
+ * When `resume` reconciled the run to an edited runbook: each reconcile (who,
+ * when, what it did to the recorded steps), then the recorded steps that are
+ * no longer in the file, with everything recorded on them.
+ */
+function renderRunbookChanges(
+  events: SessionEvent[],
+  removed: StepRecord[],
+  render: (step: StepRecord) => string[],
+): string[] {
+  const reconciles = events.filter((e) => e.type === 'runbook_reconciled');
+  if (reconciles.length === 0 && removed.length === 0) return [];
+  const lines = ['## Runbook changed during the run', ''];
+  for (const e of reconciles) {
+    const counts = (e.counts ?? {}) as Record<string, number>;
+    const parts = (
+      [
+        ['kept', 'kept'],
+        ['changed', 'kept with a changed command'],
+        ['new', 'new'],
+        ['removed', 'no longer in the runbook'],
+      ] as const
+    )
+      .filter(([k]) => counts[k])
+      .map(([k, what]) => `${counts[k]} ${what}`);
+    lines.push(
+      `- ${formatTs(e.ts)}: resumed on an edited runbook, recorded steps matched by name${e.actor ? ` (applied by ${e.actor})` : ''}${parts.length ? `: ${parts.join(', ')}` : ''}.`,
+    );
+  }
+  lines.push('');
+  if (removed.length > 0) {
+    lines.push(
+      'Recorded before the change, these steps are no longer in the runbook. Their record is kept as it was:',
+      '',
+    );
+    for (const step of removed) {
+      lines.push(
+        ...render(step).map((l) =>
+          l.startsWith('## Step ') ? `### Recorded step ${l.slice(8)}` : l,
+        ),
+      );
+    }
+  }
+  return lines;
+}
+
 function stepNumber(step: { index: number; label?: string }): string {
   return step.label ?? String(step.index + 1);
 }

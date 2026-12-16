@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import {
   copyFileSync,
   existsSync,
@@ -105,13 +105,17 @@ import {
 } from '../../lib/report-generator';
 import {
   type InterruptedStepRecap,
+  insertedDetour,
   interruptedStepRecap,
   pendingReturns,
+  type ReconcileRow,
   type RecordedStep,
   type ReturnFrame,
   type RunbookMismatch,
+  type RunbookReconcile,
   recapLines,
   recapNote,
+  reconcileRunbook,
   recordedStatusOf,
   runbookMismatches,
 } from '../../lib/resume-state';
@@ -134,6 +138,7 @@ import {
   getSessionEvidenceDir,
   listSavedSessions,
   resolveSessionIdPrefix,
+  saveSession,
 } from '../../lib/session-persistence';
 import { SessionState } from '../../lib/session-state';
 import {
@@ -414,7 +419,109 @@ function readRunEvents(operationFile: string, sessionId: string) {
 
 /** The flat step list as a run shows it, recorded on `session_start`. */
 function recordedStepsOf(flatSteps: FlatStep[]): RecordedStep[] {
-  return flatSteps.map((f) => ({ label: f.label, name: f.step.name }));
+  return flatSteps.map((f) => {
+    const what = [f.step.command, f.step.script].filter(Boolean).join('\n');
+    return {
+      label: f.label,
+      name: f.step.name,
+      ...(what
+        ? {
+            command_hash: createHash('sha256')
+              .update(what)
+              .digest('hex')
+              .slice(0, 12),
+          }
+        : {}),
+    };
+  });
+}
+
+/** What the reconciliation table says about one step. */
+function reconcileDispositionText(
+  row: ReconcileRow,
+  resumeAt: number,
+  inserted: readonly number[],
+): string {
+  const recorded = row.status
+    ? ` (${row.status === 'pending' ? 'started, not finished' : row.status})`
+    : '';
+  switch (row.disposition) {
+    case 'kept':
+      return `kept${recorded}`;
+    case 'changed':
+      return `kept${recorded}, ⚠ command changed since it was recorded`;
+    case 'removed':
+      return `not in the runbook now${recorded}: its record stays in the report`;
+    case 'new':
+      return row.now !== undefined && inserted.includes(row.now)
+        ? 'new: runs first, then back'
+        : row.now !== undefined && row.now < resumeAt
+          ? 'new: left out of this environment'
+          : 'new';
+    default:
+      return 'pending';
+  }
+}
+
+/** The table `resume` prints before it applies a reconciliation. */
+function reconcileTable(rec: RunbookReconcile): string[] {
+  const cells = rec.rows.map((r) => [
+    r.nowLabel ?? (r.now !== undefined ? String(r.now + 1) : '—'),
+    r.recordedName
+      ? `${r.recordedLabel ?? String((r.recorded ?? 0) + 1)} ${r.recordedName}`
+      : '—',
+    r.nowName ?? '(not in the runbook)',
+    reconcileDispositionText(r, rec.resumeAt, rec.inserted),
+  ]);
+  const head = ['Step', 'Recorded', 'Now', 'Disposition'];
+  const width = (c: number) =>
+    Math.max(head[c].length, ...cells.map((row) => row[c].length));
+  const line = (row: string[]) =>
+    `    ${row[0].padEnd(width(0))}  ${row[1].padEnd(width(1))}  →  ${row[2].padEnd(width(2))}  ${row[3]}`.trimEnd();
+  return [line(head), ...cells.map(line)];
+}
+
+/**
+ * Re-key what the session JSON stores per step (evidence, approvals) from
+ * the recorded step indices to the reconciled ones, so the step now at an
+ * index never sees another step's evidence. Rollback keys and step `id`s are
+ * not indices and stay as they are.
+ */
+function rekeySessionSteps(
+  sessionId: string,
+  map: (number | null)[],
+  at: { index: number; label?: string },
+): void {
+  const session = sessionManager.getSession(sessionId);
+  if (!session) return;
+  // Where the run is now, in the edited runbook: an abort before the next
+  // step ends must not resume at the old index.
+  session.current_step_index = at.index;
+  session.current_step_label = at.label;
+  const rekey = (key: string): string => {
+    if (!/^\d+$/.test(key)) return key;
+    const at = map[Number(key)];
+    return at === null || at === undefined ? key : String(at);
+  };
+  for (const e of session.evidence ?? []) e.step_id = rekey(e.step_id);
+  for (const a of session.approvals ?? []) a.step_id = rekey(a.step_id);
+  saveSession(session);
+}
+
+/** One line from stdin (`''` when it closes first), for a yes/no gate. */
+async function askOnce(prompt: string): Promise<string> {
+  const rl = createReadlineInterface({
+    input: process.stdin,
+    output: process.stdout,
+  });
+  try {
+    return await new Promise<string>((resolve) => {
+      rl.once('close', () => resolve(''));
+      rl.question(prompt, resolve);
+    });
+  } finally {
+    rl.close();
+  }
 }
 
 /** Why `resume` refuses a runbook edited under a run, and what to do. */
@@ -1041,8 +1148,8 @@ class OperationRunner {
     // when the runbook was edited so that a recorded step, or the step to
     // resume at, now sits at another position (a real run skipped a step
     // that never ran). Checked before anything is attached or spawned.
-    const priorEvents = readRunEvents(session.operation_file, session.id);
-    const startIndex =
+    let priorEvents = readRunEvents(session.operation_file, session.id);
+    let startIndex =
       options.fromStep !== undefined
         ? resolveFromStep(options.fromStep, flatSteps)
         : session.current_step_index;
@@ -1051,16 +1158,103 @@ class OperationRunner {
       recordedStepsOf(flatSteps),
       startIndex,
     );
+    // Steps inserted before the resume point: run first, then back.
+    let insertedFirst: ReturnFrame[] = [];
+    let insertedSkipped = new Set<number>();
     if (mismatches.length > 0) {
-      throw new Error(
-        runbookChangedMessage(
-          mismatches,
-          session.operation_file,
-          session.environment,
-          session.group,
-          mismatches.find((m) => m.index === startIndex)?.recorded ??
-            flatSteps[startIndex]?.step.name,
-        ),
+      const refusal = () =>
+        new Error(
+          runbookChangedMessage(
+            mismatches,
+            session.operation_file as string,
+            session.environment,
+            session.group,
+            mismatches.find((m) => m.index === startIndex)?.recorded ??
+              flatSteps[startIndex]?.step.name,
+          ),
+        );
+      // Re-address the run to the edited file by step name, with one
+      // confirmation. The log on disk is never rewritten: a
+      // `runbook_reconciled` event records the mapping, and every reader
+      // applies it (`applyRunbookReconciles`).
+      const rec = reconcileRunbook(
+        priorEvents,
+        recordedStepsOf(flatSteps),
+        session.current_step_index,
+        new Set(envFilteredIndices(flatSteps)),
+      );
+      if (!rec) throw refusal();
+      const resumeAt =
+        options.fromStep !== undefined ? startIndex : rec.resumeAt;
+      const inserted = options.fromStep !== undefined ? [] : rec.inserted;
+      const changed = rec.rows.filter((r) => r.disposition === 'changed');
+      console.log(
+        '\n⚠️  The runbook changed since this run started. Recorded steps matched by name:\n',
+      );
+      for (const line of reconcileTable({ ...rec, resumeAt, inserted }))
+        console.log(line);
+      console.log('');
+      if (changed.length > 0)
+        console.log(
+          `⚠️  ${changed.length} recorded step(s) kept their name but have a different command now. What the run recorded for them was for the old command; applying keeps them done.`,
+        );
+      const at = flatSteps[resumeAt];
+      const where = at ? `${at.label} ${at.step.name}` : 'the end';
+      const answer = await askOnce(
+        inserted.length > 0
+          ? `Apply, run the ${inserted.length} new step(s) first, then resume at ${where}? [y/N] `
+          : `Apply and resume at ${where}? [y/N] `,
+      );
+      if (!/^y(es)?$/i.test(answer.trim())) throw refusal();
+
+      const counts: Record<string, number> = {};
+      for (const r of rec.rows)
+        counts[r.disposition] = (counts[r.disposition] ?? 0) + 1;
+      insertedFirst = insertedDetour(inserted, resumeAt);
+      startIndex = inserted[0] ?? resumeAt;
+      createEventLogger(session.id, session.operation_file).emit({
+        type: 'runbook_reconciled',
+        actor: context.operator,
+        map: rec.map,
+        steps: recordedStepsOf(flatSteps),
+        counts,
+        resume_at: resumeAt,
+        ...(inserted.length > 0 ? { inserted } : {}),
+        ...(changed.length > 0
+          ? { changed: changed.map((r) => r.now as number) }
+          : {}),
+        // The new steps still to run first: a run aborted before they are
+        // done resumes on them and still comes back (`pendingReturns`).
+        ...(insertedFirst.length > 0
+          ? {
+              return_stack: [
+                ...pendingReturns(priorEvents, session.current_step_index).map(
+                  (f) => ({
+                    ...f,
+                    to: rec.map[f.to] ?? -1,
+                    revisiting: rec.map[f.revisiting] ?? -1,
+                  }),
+                ),
+                ...insertedFirst,
+              ].filter((f) => f.to >= 0 && f.revisiting >= 0),
+            }
+          : {}),
+      });
+      rekeySessionSteps(session.id, rec.map, {
+        index: startIndex,
+        label: flatSteps[startIndex]?.label,
+      });
+      priorEvents = readRunEvents(session.operation_file, session.id);
+      // `--from-step` past a new step: it never ran, so it is not done.
+      if (options.fromStep !== undefined)
+        insertedSkipped = new Set(
+          rec.rows
+            .filter((r) => r.disposition === 'new' && r.now !== undefined)
+            .map((r) => r.now as number)
+            .filter((n) => n < startIndex),
+        );
+      console.log(
+        `✅ Applied. The run continues with its recorded progress and evidence.`,
       );
     }
 
@@ -1099,10 +1293,15 @@ class OperationRunner {
       options.fromStep === undefined
         ? pendingReturns(priorEvents, startIndex)
         : [];
-    executor.resumeFromIndex(startIndex, recordedStatusOf(priorEvents), {
-      recordedUpTo: Math.max(startIndex, ...returns.map((f) => f.to)),
-      pending: returns.map((f) => f.revisiting),
-    });
+    const recorded = recordedStatusOf(priorEvents);
+    executor.resumeFromIndex(
+      startIndex,
+      (i) => (insertedSkipped.has(i) ? 'skipped' : recorded(i)),
+      {
+        recordedUpTo: Math.max(startIndex, ...returns.map((f) => f.to)),
+        pending: returns.map((f) => f.revisiting),
+      },
+    );
     const waitingFor = returns.at(-1);
     if (waitingFor && waitingFor.revisiting === startIndex)
       console.log(
@@ -4067,7 +4266,9 @@ class OperationRunner {
           returnFrame && i === returnFrame.revisiting
             ? returnFrame.needs
               ? `    Next     : back to ${ref(returnFrame.to)} (it needs this step)`
-              : `    Next     : back to ${ref(returnFrame.to)} (re-running this step only)`
+              : returnFrame.inserted
+                ? `    Next     : back to ${ref(returnFrame.to)} (new in the runbook since the run started)`
+                : `    Next     : back to ${ref(returnFrame.to)} (re-running this step only)`
             : position.next
               ? `    Next     : ${position.next} (${position.remaining} remaining)`
               : '    Next     : — last step',

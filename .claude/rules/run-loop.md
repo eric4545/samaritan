@@ -818,11 +818,28 @@ either location). `resumeSession` order matters: parse → `prepareFlatOperation
   (`{label, name}`, names resolved). `runbookMismatches(events, now, i)`
   compares, by resolved name, every index with a fold record plus the resume
   index (from the recorded list when it never started). Any mismatch →
-  `runbookChangedMessage` thrown (exit 1). Steps after the resume point and
-  never reached may change. Events are append-only and keyed by index, so a
-  remap is impossible: refuse, never shift (the original bug resumed on a
-  different step and silently skipped one). `report merge`
-  (`assertSameRunbook`) compares `stepList` the same way.
+  a reconcile, never a silent shift (the original bug resumed on a
+  different step and silently skipped one): `reconcileRunbook` matches by
+  resolved name + occurrence (no fuzzy match), `reconcileTable` prints
+  `Step | Recorded → Now | Disposition`, one `askOnce` `[y/N]`. Not `y`, or
+  no recorded step list → `runbookChangedMessage` thrown (exit 1) as before.
+  `y` → append `runbook_reconciled {map, steps, counts, resume_at,
+  inserted?, changed?, return_stack?}` (never rewrite the log),
+  `rekeySessionSteps` (numeric evidence/approval `step_id`s +
+  `current_step_index`), re-read events. `readEvents` →
+  `applyRunbookReconciles` rewrites `step`, `needs_goto.target`,
+  `return_stack` (and a forward event's `label`) of every earlier event
+  through each later map; removed recorded steps get NEGATIVE ids and
+  `foldEvents` returns them as `removed` (report: `## Runbook changed during
+  the run`, `### Recorded step …`), never in `steps` / counts. New steps
+  before the resume point run first via `insertedDetour` frames
+  (`inserted: true`, header `Next : back to … (new in the runbook …)`);
+  the marker's `return_stack` is read by `pendingReturns`, so an abort on
+  one resumes there. `command_hash` (sha256/12 of command + script) on
+  `session_start.steps` drives `kept …, ⚠ command changed`. Steps after the
+  resume point and never reached may change freely. `report merge`
+  (`assertSameRunbook`) still refuses two step lists. Tests:
+  `tests/lib/runbook-reconcile.test.ts`, `tests/cli/resume-safety.test.ts`.
 - **Recap:** `interruptedStepRecap(events, i)` = everything recorded for the
   step since it last ended (`step_complete`/`step_skip`/`step_failed`), not
   only the latest attempt (an Enter from an earlier aborted attempt still

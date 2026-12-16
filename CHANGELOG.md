@@ -7,6 +7,20 @@ All notable changes to this project are documented here. This project follows
 
 ### Added
 
+- **`resume` continues a run whose runbook was edited under it.** From a
+  feature request, checked against the code first: an edit before the step
+  the run stopped on made `resume` refuse, and both ways out lost something
+  (the fix in the file, or the session's progress and evidence). `resume`
+  now matches the recorded steps to the file by step name, prints
+  `Step | Recorded → Now | Disposition` (`kept`, `kept …, ⚠ command
+  changed`, `new: runs first, then back`, `pending`, `not in the runbook
+  now`) and asks once. `y` continues the same session: new steps added
+  before the resume point run first, removed steps keep their record in the
+  report under "Runbook changed during the run". The log is never
+  rewritten: a `runbook_reconciled` event holds the mapping and every reader
+  applies it. Anything but `y` refuses as before. `session_start.steps`
+  gains `command_hash`. Example: `examples/resume-edited-runbook.yaml`.
+
 - **Lint: checks that pass for the wrong reason.** From four feature
   requests, each checked against the code with a probe file first.
   Example: `examples/lint/weak-checks/`.

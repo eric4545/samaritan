@@ -12,6 +12,12 @@ import { foldEvents, type SessionEvent } from './session-log';
 export interface RecordedStep {
   label?: string;
   name: string;
+  /**
+   * A short hash of the step's command / script as the run would show it,
+   * so `resume` can tell a step that kept its name but got another command.
+   * Absent in logs written before it existed, and on a step with neither.
+   */
+  command_hash?: string;
 }
 
 /**
@@ -27,13 +33,19 @@ export function recordedStatusOf(
   return (index) => byIndex.get(index);
 }
 
-/** The step list of the latest `session_start` that recorded one. */
+/**
+ * The step list of the latest `session_start` (or `runbook_reconciled`, which
+ * re-addressed the run to an edited runbook) that recorded one.
+ */
 export function recordedStepList(
   events: SessionEvent[],
 ): RecordedStep[] | undefined {
   for (let k = events.length - 1; k >= 0; k--) {
     const e = events[k];
-    if (e.type === 'session_start' && Array.isArray(e.steps)) {
+    if (
+      (e.type === 'session_start' || e.type === 'runbook_reconciled') &&
+      Array.isArray(e.steps)
+    ) {
       return e.steps as RecordedStep[];
     }
   }
@@ -223,6 +235,11 @@ export interface ReturnFrame {
   revisiting: number;
   /** Set when `revisiting` is a prerequisite of `to` (its `needs`). */
   needs?: boolean;
+  /**
+   * Set when `revisiting` is a step added to the runbook before the resume
+   * point, run first by a `resume` that reconciled the edited file.
+   */
+  inserted?: boolean;
 }
 
 /** Navigation events that record the return stack they leave behind. */
@@ -249,8 +266,15 @@ export function pendingReturns(
 ): ReturnFrame[] {
   for (let k = events.length - 1; k >= 0; k--) {
     const e = events[k];
-    if (e.type !== 'user_input' || e.context) continue;
-    if (!RETURN_STACK_ACTIONS.has(e.action as string)) continue;
+    if (e.context) continue;
+    // `resume` that reconciled an edited runbook and runs its new steps first.
+    const reconciled =
+      e.type === 'runbook_reconciled' && Array.isArray(e.return_stack);
+    if (
+      !reconciled &&
+      (e.type !== 'user_input' || !RETURN_STACK_ACTIONS.has(e.action as string))
+    )
+      continue;
     if (!Array.isArray(e.return_stack)) return [];
     return (e.return_stack as unknown[]).flatMap((f) => {
       const frame = f as Partial<ReturnFrame>;
@@ -263,10 +287,194 @@ export function pendingReturns(
               to: frame.to,
               revisiting: frame.revisiting,
               ...(frame.needs ? { needs: true } : {}),
+              ...(frame.inserted ? { inserted: true } : {}),
             },
           ]
         : [];
     });
   }
   return [];
+}
+
+/** What `resume` does with one step when it reconciles an edited runbook. */
+export type ReconcileDisposition =
+  /** Recorded, still in the file under the same name: keeps its record. */
+  | 'kept'
+  /** Kept, but its command is not the one the run recorded it with. */
+  | 'changed'
+  /** In the file now, not in the recorded list: pending, never done. */
+  | 'new'
+  /** In both lists, never reached by the run: still pending. */
+  | 'pending'
+  /** Recorded, gone from the file: its record stays, listed apart. */
+  | 'removed';
+
+/** One line of the reconciliation table `resume` prints before applying it. */
+export interface ReconcileRow {
+  disposition: ReconcileDisposition;
+  /** Index in the runbook as it is now; absent for a removed step. */
+  now?: number;
+  nowLabel?: string;
+  nowName?: string;
+  /** Index in the recorded step list; absent for a new step. */
+  recorded?: number;
+  recordedLabel?: string;
+  recordedName?: string;
+  /** What the run recorded for it, if it reached it. */
+  status?: StepRecord['status'];
+}
+
+/** A run re-addressed to an edited runbook, matched by step name. */
+export interface RunbookReconcile {
+  /**
+   * Recorded index → index now. A recorded step that is gone gets a negative
+   * id (unique across every reconcile of the run) so its events stay
+   * together and fold into a record of their own; a step the run never
+   * reached that is gone maps to `null`.
+   */
+  map: (number | null)[];
+  /** The runbook as it is now, in order, with the removed steps in place. */
+  rows: ReconcileRow[];
+  /** The step to resume at, in the runbook as it is now. */
+  resumeAt: number;
+  /**
+   * New steps before `resumeAt` (not left out by `when:`): they never ran,
+   * so the run takes them first, in order, then comes back to `resumeAt`.
+   */
+  inserted: number[];
+}
+
+/** `name` + its occurrence number: two steps may share a name. */
+function nameKeys(list: RecordedStep[]): string[] {
+  const seen = new Map<string, number>();
+  return list.map((s) => {
+    const n = (seen.get(s.name) ?? 0) + 1;
+    seen.set(s.name, n);
+    return `${s.name}\u0000${n}`;
+  });
+}
+
+/**
+ * Match a run's recorded steps to the runbook as it is now, by step NAME
+ * (the k-th step called X matches the k-th step called X), for `resume`
+ * after the file was edited under the run. No fuzzy matching: a renamed
+ * step is a removed one plus a new one. `undefined` when the log has no
+ * recorded step list to match against (a log older than the field).
+ *
+ * `resumeIndex` is in the recorded list (the session's saved position);
+ * `excluded` are the indices now that `when:` leaves out of this run.
+ */
+export function reconcileRunbook(
+  events: SessionEvent[],
+  current: RecordedStep[],
+  resumeIndex: number,
+  excluded: ReadonlySet<number> = new Set(),
+): RunbookReconcile | undefined {
+  const recorded = recordedStepList(events);
+  if (!recorded) return undefined;
+
+  const records = new Map(foldEvents(events).steps.map((s) => [s.index, s]));
+  const nowByKey = new Map(nameKeys(current).map((k, i) => [k, i] as const));
+  const recordedKeys = nameKeys(recorded);
+
+  // Removed ids continue below the ones an earlier reconcile handed out.
+  let nextRemoved =
+    -1 -
+    events
+      .filter((e) => e.type === 'runbook_reconciled' && Array.isArray(e.map))
+      .flatMap((e) => e.map as unknown[])
+      .filter((v) => typeof v === 'number' && v < 0).length;
+
+  const map: (number | null)[] = recordedKeys.map((key, k) => {
+    const now = nowByKey.get(key);
+    if (now !== undefined) return now;
+    return records.has(k) ? nextRemoved-- : null;
+  });
+  const fromNow = new Map<number, number>();
+  map.forEach((now, k) => {
+    if (now !== null && now >= 0) fromNow.set(now, k);
+  });
+
+  const rows: ReconcileRow[] = current.map((step, now) => {
+    const k = fromNow.get(now);
+    const base = { now, nowLabel: step.label, nowName: step.name };
+    if (k === undefined) return { ...base, disposition: 'new' };
+    const rec = records.get(k);
+    const was = recorded[k];
+    const disposition: ReconcileDisposition = !rec
+      ? 'pending'
+      : was.command_hash &&
+          step.command_hash &&
+          was.command_hash !== step.command_hash
+        ? 'changed'
+        : 'kept';
+    return {
+      ...base,
+      disposition,
+      recorded: k,
+      recordedLabel: was.label,
+      recordedName: was.name,
+      ...(rec ? { status: rec.status } : {}),
+    };
+  });
+  // A removed step goes right after the step recorded before it.
+  map.forEach((now, k) => {
+    if (now === null || now >= 0) return;
+    const row: ReconcileRow = {
+      disposition: 'removed',
+      recorded: k,
+      recordedLabel: recorded[k].label,
+      recordedName: recorded[k].name,
+      status: records.get(k)?.status,
+    };
+    let at = 0;
+    rows.forEach((r, i) => {
+      if (r.recorded !== undefined && r.recorded < k) at = i + 1;
+    });
+    rows.splice(at, 0, row);
+  });
+
+  // The step the run stopped on, or the first recorded step after it that
+  // is still in the file; else the step after the last one still recorded.
+  const resumeAt = (() => {
+    for (let k = resumeIndex; k < map.length; k++) {
+      const now = map[k];
+      if (now !== null && now >= 0) return now;
+    }
+    const kept = [...fromNow.keys()];
+    const after = kept.length > 0 ? Math.max(...kept) + 1 : 0;
+    return Math.min(after, Math.max(0, current.length - 1));
+  })();
+  const inserted = rows
+    .filter(
+      (r) =>
+        r.disposition === 'new' &&
+        r.now !== undefined &&
+        r.now < resumeAt &&
+        !excluded.has(r.now),
+    )
+    .map((r) => r.now as number);
+
+  return { map, rows, resumeAt, inserted };
+}
+
+/**
+ * The return stack that runs the inserted steps first, in order, and then
+ * comes back to `resumeAt` (the same frames a `needs` detour leaves). The
+ * innermost frame is last: the loop starts on `inserted[0]`.
+ */
+export function insertedDetour(
+  inserted: number[],
+  resumeAt: number,
+): ReturnFrame[] {
+  const order = [...inserted].sort((a, b) => a - b);
+  const frames: ReturnFrame[] = [];
+  for (let j = order.length - 1; j >= 0; j--) {
+    frames.push({
+      to: order[j + 1] ?? resumeAt,
+      revisiting: order[j],
+      inserted: true,
+    });
+  }
+  return frames;
 }

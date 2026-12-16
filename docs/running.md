@@ -560,16 +560,29 @@ A step can be stopped halfway: the command was sent, the run stopped before you 
 
 - **Earlier steps keep the status they ended with.** A step you skipped stays skipped, so a later step that `needs` it still offers to run it first (`⛓ This step needs: Step 1: Step A (skipped)`). A rolled-back step stays not done. Steps `resume --from-step` jumps over without a record count as done.
 - **Stopped while a prerequisite ran?** The run resumes on the prerequisite (`▶️ Resuming at Step 1: …` / `Then back to Step 3: … (it needs this step).`) and comes back to the step that needed it once it is done. The same holds for a step you were re-running with `[b]` → re-run only. `resume --from-step` starts over at the step you name instead.
-- **An edited runbook is refused when it moved recorded steps.** Events address steps by position. If a step was added, removed or reordered at or before the step the run stopped on, resuming would mark the wrong steps done or skip one that never ran, so `resume` stops and lists them:
+- **An edited runbook is reconciled by step name, with one confirmation.** Events address steps by position, so a step added, removed or reordered at or before the step the run stopped on would make the recorded progress point at the wrong steps. Instead of resuming blind, `resume` matches the recorded steps to the file as it is now by step **name** (the second step called `Check` matches the second step called `Check`; a renamed step counts as removed plus new), prints the result and asks once:
 
   ```text
-  ❌ Resume failed: The runbook changed since this run started: steps it already recorded are no longer at the same position.
-      Step   Recorded  →  Now
-      1      Check replicas  →  Scale web-server
-      2      Scale web-server  →  Check health
+  ⚠️  The runbook changed since this run started. Recorded steps matched by name:
+
+      Step  Recorded            →  Now                   Disposition
+      1     1 Check replicas    →  Check replicas        kept (completed)
+      2     —                   →  Drain old pods        new: runs first, then back
+      3     2 Scale web-server  →  Scale web-server      kept (started, not finished)
+      4     3 Check health      →  Check health          pending
+
+  Apply, run the 1 new step(s) first, then resume at 3 Scale web-server? [y/N]
   ```
 
-  Restore the file as it was when the run started, or start a new run at the step you need (`samaritan run <file> --env <env> --from-step "<step>"`, which the message prints). Edits to steps the run has not reached yet, and to commands, are fine. `report merge` refuses runs of two versions of a file for the same reason.
+  | Disposition | Meaning |
+  |---|---|
+  | `kept` | Recorded, still in the file: keeps its status, outputs and evidence. |
+  | `kept …, ⚠ command changed` | Same name, different command or script than the run recorded. A warning line repeats it above the question: answering `y` keeps the old outcome. |
+  | `new: runs first, then back` | Added before the step the run stopped on. It never ran, so the run takes it first (`s` skips it), then comes back to that step. |
+  | `new` / `pending` | After the resume point: run in order like any other step. |
+  | `not in the runbook now` | Recorded, then removed from the file. Its record stays in the report under **Runbook changed during the run**. It never blocks the resume. |
+
+  `y` continues the same session: one report, nothing left behind. Anything else stops, as before, with the two other options (restore the file, or `samaritan run <file> --env <env> --from-step "<step>"` for a new run). Nothing in `events.jsonl` is rewritten: a `runbook_reconciled` event records the mapping and every reader (`resume`, `report`, `report merge`, `sessions`) applies it. `resume --from-step` resolves the step against the edited file, and a new step before it is counted as skipped, never done. `report merge` still refuses runs of two versions of a file: merge sessions that ran the same version. Try it with `examples/resume-edited-runbook.yaml`.
 - **The step the run stopped on shows what was done on it.**
 
   ```text
