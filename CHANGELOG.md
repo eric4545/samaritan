@@ -617,7 +617,7 @@ All notable changes to this project are documented here. This project follows
   variables, its own adding to them or winning, once for every consumer.
   A parent's `variants.<env>.variables` reach its sub-steps in that
   environment. A parent's broken chain is still reported once, on the
-  parent. Example `examples/substep-variables.yaml`; docs
+  parent. Example `examples/top-level-variables.yaml`; docs
   [Environments & variables](docs/environments.md).
 - **A rollback entry's own `variables:` resolve in the manuals.** Every
   format (Markdown multi-env and `--env`, ADF, Confluence) printed an

@@ -179,7 +179,7 @@ steps:
   sub-steps in that env. A rollback entry's own `variables:` sit on top of
   its owning step's; its sub-steps see both; an aggregated (folded) entry
   keeps its step's. Same scope in validate, lint, every manual format and
-  the run. Example: `examples/substep-variables.yaml`.
+  the run. Example: `examples/top-level-variables.yaml`.
 - A value may reference another variable in ANY layer (common, group, env,
   `step.variables`, `with:` incl. with → with, a reusable file's own
   `common_variables`, `foreach` values), e.g.

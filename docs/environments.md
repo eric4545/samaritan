@@ -136,7 +136,7 @@ steps:
 
 A rollback entry is a step too. Its own `variables:` sit on top of its owning step's, and its sub-steps see both. With `aggregate_step_rollbacks`, a folded entry takes its step's variables with it into the Rollback Plan.
 
-The same scope applies everywhere a value is shown: `validate` (a parent's variable counts as defined for its sub-steps), `lint`, every `generate manual --resolve-vars` format, and `run` (the heading, the command shown and pasted, `[v]`, `[r]`/`[g]`, the events, `report.md` and `resume`). See `examples/substep-variables.yaml`.
+The same scope applies everywhere a value is shown: `validate` (a parent's variable counts as defined for its sub-steps), `lint`, every `generate manual --resolve-vars` format, and `run` (the heading, the command shown and pasted, `[v]`, `[r]`/`[g]`, the events, `report.md` and `resume`). See `examples/top-level-variables.yaml`.
 
 ## Variables that reference other variables
 
