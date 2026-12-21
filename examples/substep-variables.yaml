@@ -1,0 +1,68 @@
+# A sub-step is a step inside another one: it sees its parent's
+# `variables:`, and its own `variables:` add to them or win.
+#
+#   samaritan generate manual examples/substep-variables.yaml --env staging --resolve-vars
+#   samaritan run examples/substep-variables.yaml --env production --mock
+#
+# Scope, innermost wins: the sub-step's own variables, then its parent's
+# (and each ancestor's), then the environment's, then `common_variables`.
+# A parent's `variants.<env>.variables` reach its sub-steps in that
+# environment too. A rollback entry is a step: its own `variables:` sit on
+# top of its owning step's, and its sub-steps see both.
+name: Rotate a node pool
+version: 1.0.0
+description: Drain and check one node at a time, with the node set once on the parent
+author: sre-team
+category: maintenance
+
+environments:
+  - name: staging
+    description: Staging cluster
+    variables:
+      APP: web-server
+      NAMESPACE: web-staging
+  - name: production
+    description: Production cluster
+    approval_required: true
+    validation_required: true
+    variables:
+      APP: web-server
+      NAMESPACE: web-production
+
+steps:
+  - name: Rotate ${NODE} for ${APP}
+    instruction: Rotate one node of the ${APP} pool
+    variables:
+      NODE: node-1
+      PORT: "8080"
+    variants:
+      production:
+        variables:
+          NODE: node-2
+    sub_steps:
+      - name: Cordon ${NODE}
+        command: echo kubectl cordon ${NODE}
+        rollback:
+          - name: Uncordon ${NODE}
+            command: echo kubectl uncordon ${NODE}
+      - name: Drain ${NODE}
+        command: echo kubectl drain ${NODE} --namespace ${NAMESPACE}
+      - name: Checks on ${NODE}
+        instruction: Check the node before moving on
+        sub_steps:
+          - name: Health on ${PORT}
+            command: echo curl -fsS http://${NODE}:${PORT}/healthz
+          - name: Metrics on ${PORT}
+            variables:
+              PORT: "9090"
+            command: echo curl -fsS http://${NODE}:${PORT}/metrics
+
+rollback:
+  steps:
+    - name: Restore the ${POOL} pool
+      variables:
+        POOL: blue
+      command: echo kubectl scale deployment/${APP}-${POOL} --replicas=3
+      sub_steps:
+        - name: Point traffic at ${POOL}
+          command: echo kubectl patch service/${APP} -p '{"spec":{"selector":{"pool":"${POOL}"}}}'

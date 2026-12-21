@@ -1,0 +1,30 @@
+name: Rollback entry variables
+version: 1.0.0
+description: A rollback entry is a step - its own variables resolve, under its owner's
+environments:
+  - name: staging
+    description: Staging
+    variables:
+      APP: web-server
+steps:
+  - name: Deploy
+    command: echo deploy
+    variables:
+      OWNER: step-var
+    rollback:
+      - name: Undo ${OWNER} ${OWN}
+        variables:
+          OWN: entry-var
+        command: echo undo ${OWNER} ${OWN}
+        sub_steps:
+          - name: Nested ${OWN}
+            command: echo nested ${OWNER} ${OWN}
+rollback:
+  steps:
+    - name: Restore ${POOL}
+      variables:
+        POOL: blue
+      command: echo restore ${POOL}
+      sub_steps:
+        - name: Point at ${POOL}
+          command: echo point ${POOL}

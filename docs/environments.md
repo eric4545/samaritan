@@ -107,6 +107,37 @@ environments:
 See `examples/reuse-envs-a.yaml`, `examples/reuse-envs-b.yaml`, and
 `examples/environments/shared-app-envs.yaml`.
 
+## Step variables and sub-steps
+
+A step's `variables:` hold for that step and for everything inside it. A sub-step is a step inside another one: it sees its parent's variables (and each ancestor's), and its own `variables:` add to them or override them. The innermost value wins:
+
+| Layer (inner wins) | Example |
+|---|---|
+| the sub-step's own `variables:` | `PORT: "9090"` on one check |
+| its parent's, then each ancestor's `variables:` | `NODE: node-1`, `PORT: "8080"` on the step that holds the checks |
+| the parent's `variants.<env>.variables` (in that environment) | `NODE: node-2` in `production` |
+| the environment's `variables:` | `NAMESPACE: web-production` |
+| `common_variables:` | `APP: web-server` |
+
+```yaml
+steps:
+  - name: Rotate ${NODE}
+    variables: { NODE: node-1, PORT: "8080" }
+    variants:
+      production:
+        variables: { NODE: node-2 }
+    sub_steps:
+      - name: Drain ${NODE}                 # node-1; node-2 in production
+        command: kubectl drain ${NODE}
+      - name: Metrics on ${PORT}            # 9090: its own value wins
+        variables: { PORT: "9090" }
+        command: curl -fsS http://${NODE}:${PORT}/metrics
+```
+
+A rollback entry is a step too. Its own `variables:` sit on top of its owning step's, and its sub-steps see both. With `aggregate_step_rollbacks`, a folded entry takes its step's variables with it into the Rollback Plan.
+
+The same scope applies everywhere a value is shown: `validate` (a parent's variable counts as defined for its sub-steps), `lint`, every `generate manual --resolve-vars` format, and `run` (the heading, the command shown and pasted, `[v]`, `[r]`/`[g]`, the events, `report.md` and `resume`). See `examples/substep-variables.yaml`.
+
 ## Variables that reference other variables
 
 A variable's value may use `${OTHER}`. The chain is followed to the end, however many hops, in any layer and whatever order the variables were declared in:

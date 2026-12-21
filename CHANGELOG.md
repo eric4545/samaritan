@@ -609,6 +609,23 @@ All notable changes to this project are documented here. This project follows
 
 ### Fixed
 
+- **A sub-step sees its parent's `variables:`.** A sub-step is a step
+  inside another one, but its `${NODE}` stayed literal in every manual
+  format and in the run (heading, command shown and pasted, `report.md`),
+  and `validate` called it undefined, while lint already resolved it. Now
+  the parser gives each sub-step its parent's (and each ancestor's)
+  variables, its own adding to them or winning, once for every consumer.
+  A parent's `variants.<env>.variables` reach its sub-steps in that
+  environment. A parent's broken chain is still reported once, on the
+  parent. Example `examples/substep-variables.yaml`; docs
+  [Environments & variables](docs/environments.md).
+- **A rollback entry's own `variables:` resolve in the manuals.** Every
+  format (Markdown multi-env and `--env`, ADF, Confluence) printed an
+  entry's own `${POOL}` literally, and the inline `↳` label of a nested
+  entry kept its raw name, while the run resolved both. With
+  `aggregate_step_rollbacks`, a folded entry also lost its step's variables,
+  in the Rollback Plan and in the run's `[g]`.
+
 - **Sub-steps get what top-level steps get.** A field that works on a
   top-level step was skipped on a sub-step, one consumer at a time
   (sub-step `needs` above was one). A new test walks every step field of

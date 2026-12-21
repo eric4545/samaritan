@@ -300,7 +300,7 @@
               },
               "variables": {
                 "type": "object",
-                "description": "Step-scoped variables that override environment and common variables"
+                "description": "Variables for this step and everything inside it: they override environment and common variables. A sub-step also sees its parent's (and each ancestor's) variables; its own add to them or win. A rollback entry's own variables sit on top of its step's."
               },
               "evidence": {
                 "type": "object",
@@ -883,7 +883,7 @@
         },
         "variables": {
           "type": "object",
-          "description": "Step-scoped variables that override environment and common variables"
+          "description": "Variables for this step and everything inside it: they override environment and common variables. A sub-step also sees its parent's (and each ancestor's) variables; its own add to them or win. A rollback entry's own variables sit on top of its step's."
         },
         "session": {
           "type": "string",

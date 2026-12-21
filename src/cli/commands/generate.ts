@@ -1863,7 +1863,7 @@ ${filteredOperation.rollback.conditions?.length ? `*Conditions*: ${filteredOpera
             displayInstruction = substituteVariables(
               displayInstruction,
               env.variables || {},
-              {},
+              rollbackStep.variables ?? {},
             );
           }
 
@@ -1879,7 +1879,7 @@ ${filteredOperation.rollback.conditions?.length ? `*Conditions*: ${filteredOpera
             displayCommand = substituteVariables(
               displayCommand,
               env.variables || {},
-              {},
+              rollbackStep.variables ?? {},
             );
           }
 
@@ -1924,7 +1924,7 @@ ${filteredOperation.rollback.conditions?.length ? `*Conditions*: ${filteredOpera
               ? substituteExpectVars(
                   rollbackStep.expect,
                   env.variables || {},
-                  {},
+                  rollbackStep.variables ?? {},
                 )
               : rollbackStep.expect;
           const parts = renderExpectParts(resolvedExpect, 'confluence');
@@ -1936,7 +1936,13 @@ ${filteredOperation.rollback.conditions?.length ? `*Conditions*: ${filteredOpera
         }
 
         const rollbackConditions = conditionManualTexts(rollbackStep, (t) =>
-          resolveVars ? substituteVariables(t, env.variables || {}, {}) : t,
+          resolveVars
+            ? substituteVariables(
+                t,
+                env.variables || {},
+                rollbackStep.variables ?? {},
+              )
+            : t,
         );
         for (const line of [
           rollbackConditions.condition,
@@ -1946,7 +1952,13 @@ ${filteredOperation.rollback.conditions?.length ? `*Conditions*: ${filteredOpera
             cellContent += `${cellContent ? '\n' : ''}(?) ${escapeConfluenceMacros(line)}`;
         }
         const rollbackConfirm = confirmLine(rollbackStep.confirm, (t) =>
-          resolveVars ? substituteVariables(t, env.variables || {}, {}) : t,
+          resolveVars
+            ? substituteVariables(
+                t,
+                env.variables || {},
+                rollbackStep.variables ?? {},
+              )
+            : t,
         );
         if (rollbackConfirm) {
           cellContent += `${cellContent ? '\n' : ''}* [ ] ${escapeConfluenceMacros(rollbackConfirm)}`;
@@ -2083,6 +2095,8 @@ function renderInlineRollback(
     // keeping its siblings' numbers).
     const rb = authored;
     if (!rollbackAppliesToEnv(rb, env.name)) return bare ? '' : '-';
+    // The entry's own `variables:` over its owner's (a rollback entry is a step).
+    const scopeVars = { ...stepVariables, ...rb.variables };
     let cellContent = '';
 
     const substituteVars = rb?.options?.substitute_vars ?? true;
@@ -2094,7 +2108,7 @@ function renderInlineRollback(
         displayInstruction = substituteVariables(
           displayInstruction,
           env.variables || {},
-          stepVariables,
+          scopeVars,
         );
       }
       const trimmed = displayInstruction.replace(/\s+$/, '');
@@ -2107,7 +2121,7 @@ function renderInlineRollback(
         displayCommand = substituteVariables(
           displayCommand,
           env.variables || {},
-          stepVariables,
+          scopeVars,
         );
       }
       const trimmedCommand = displayCommand.replace(/\n+$/, '');
@@ -2141,7 +2155,7 @@ function renderInlineRollback(
     if (rb?.expect != null) {
       const resolvedExpect =
         resolveVars && (rb.options?.substitute_vars ?? true)
-          ? substituteExpectVars(rb.expect, env.variables || {}, stepVariables)
+          ? substituteExpectVars(rb.expect, env.variables || {}, scopeVars)
           : rb.expect;
       const parts = renderExpectParts(resolvedExpect, 'confluence');
       if (parts.length > 0) {
@@ -2153,7 +2167,7 @@ function renderInlineRollback(
 
     const rbConditions = conditionManualTexts(rb ?? {}, (t) =>
       resolveVars && (rb.options?.substitute_vars ?? true)
-        ? substituteVariables(t, env.variables || {}, stepVariables)
+        ? substituteVariables(t, env.variables || {}, scopeVars)
         : t,
     );
     for (const line of [rbConditions.condition, rbConditions.ask]) {
@@ -2162,7 +2176,7 @@ function renderInlineRollback(
     }
     const rbConfirm = confirmLine(rb?.confirm, (t) =>
       resolveVars && (rb.options?.substitute_vars ?? true)
-        ? substituteVariables(t, env.variables || {}, stepVariables)
+        ? substituteVariables(t, env.variables || {}, scopeVars)
         : t,
     );
     if (rbConfirm) {
@@ -2194,7 +2208,9 @@ function renderInlineRollback(
       const subContent = buildCell(sub, env, true);
       if (subContent) {
         const sep = cellContent ? '\n' : '';
-        const subName = sub.name ? `: ${sub.name}` : '';
+        const subName = sub.name
+          ? `: ${resolveVars && substituteVars ? substituteVariables(sub.name, env.variables || {}, { ...scopeVars, ...sub.variables }) : sub.name}`
+          : '';
         cellContent += `${sep}*↳ ${i + 1}${subName}*\n${subContent}`;
       }
     });

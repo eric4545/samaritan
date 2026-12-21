@@ -103,7 +103,14 @@ export function buildGlobalRollback(
       const { anchor, heading } = rollbackLinkFor(anchors, step);
       const entries = (step.rollback ?? [])
         .filter(hasRollbackContent)
-        .map((rb) => withProvenance(rb, step.name, anchor, heading));
+        .map((rb) =>
+          withProvenance(
+            underOwner(rb, step.variables),
+            step.name,
+            anchor,
+            heading,
+          ),
+        );
       if (entries.length > 0) groups.push(entries);
       walk(step.sub_steps);
     }
@@ -131,5 +138,25 @@ function withProvenance(
     name: rb.name ? `${prefix}: ${rb.name}` : prefix,
     sourceAnchor: anchor,
     sourceHeading: heading,
+  };
+}
+
+/**
+ * A folded entry leaves its step, so it takes its step's `variables:` along
+ * (its own win), as the run and the inline rollback do with the owner's; its
+ * sub-steps get the merged scope.
+ */
+function underOwner(
+  rb: RollbackStep,
+  owner: Record<string, any> | undefined,
+): RollbackStep {
+  if (!owner || Object.keys(owner).length === 0) return rb;
+  const variables = { ...owner, ...rb.variables };
+  return {
+    ...rb,
+    variables,
+    ...(rb.sub_steps
+      ? { sub_steps: rb.sub_steps.map((s) => underOwner(s, variables)) }
+      : {}),
   };
 }

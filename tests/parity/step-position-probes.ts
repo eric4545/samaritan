@@ -290,7 +290,6 @@ export const PARITY_FIELDS: Record<string, ParityEntry> = {
         title: "a sub-step's command resolves its parent's variables",
         inheritable: { variables: { TARGET: 'cache' } },
         subject: { command: 'echo ${TARGET}' },
-        todo: "undecided: lint and a rollback entry (its owner's variables) resolve a parent's `variables:`, the manuals and the run do not",
       },
     ],
   },

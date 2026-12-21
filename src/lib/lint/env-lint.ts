@@ -1,4 +1,5 @@
 import type { Step } from '../../models/operation';
+import { inheritedVariableNames } from '../../operations/variable-inheritance';
 import { resolveVariableChains } from '../variable-resolver';
 import { STRING_LIST } from './config';
 import type { OperationRule, RuleHit, StepInfo } from './rule-types';
@@ -127,8 +128,10 @@ const foreignReference: OperationRule = {
     for (const info of ctx.all) {
       if (!info.text) continue;
       const text = literalText(info.text);
-      // Step variables written literally run as written too.
-      const stepValues = Object.values((info.step as Step).variables ?? {})
+      // Step variables written literally run as written too: the ones
+      // written on THIS step (a parent's are reported on the parent).
+      const stepValues = Object.entries(ownVariables(info))
+        .map(([, v]) => v)
         .filter((v): v is string => typeof v === 'string')
         .map(literalText)
         .join('\n');
@@ -163,3 +166,29 @@ const foreignReference: OperationRule = {
 };
 
 export const ENV_RULES: readonly OperationRule[] = [foreignReference];
+
+/**
+ * The variables written on this step: a sub-step's `variables` also hold its
+ * parent's (parse time). A variant's info is built by spreading, so the
+ * inherited names come from the base step and the variant entry; a name the
+ * variant itself sets is its own.
+ */
+function ownVariables(info: StepInfo): Record<string, unknown> {
+  const vars = (info.step as Step).variables ?? {};
+  const base = info.base?.step as Step | undefined;
+  const variant =
+    base && info.onlyEnv ? base.variants?.[info.onlyEnv] : undefined;
+  const fromVariant = variant ? inheritedVariableNames(variant) : new Set();
+  const inherited = new Set([
+    ...inheritedVariableNames(base ?? info.step),
+    ...fromVariant,
+  ]);
+  const variantOwn = Object.keys(variant?.variables ?? {}).filter(
+    (k) => !fromVariant.has(k),
+  );
+  return Object.fromEntries(
+    Object.entries(vars).filter(
+      ([k]) => !inherited.has(k) || variantOwn.includes(k),
+    ),
+  );
+}

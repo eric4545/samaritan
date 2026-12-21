@@ -476,6 +476,8 @@ function renderRollbackCellMarkdown(
   // keeping its siblings' numbers).
   const rb = authored;
   if (!rollbackAppliesToEnv(rb, env.name)) return '-';
+  // The entry's own `variables:` over its owner's (a rollback entry is a step).
+  const scopeVars = { ...stepVariables, ...rb.variables };
   let cellContent = '';
 
   const substituteVars = rb.options?.substitute_vars ?? true;
@@ -484,7 +486,7 @@ function renderRollbackCellMarkdown(
   cellContent += renderTableInstruction(
     rb.instruction,
     env.variables,
-    stepVariables,
+    scopeVars,
     resolveVariables,
     substituteVars,
   );
@@ -496,7 +498,7 @@ function renderRollbackCellMarkdown(
       displayCommand = substituteVariables(
         displayCommand,
         env.variables || {},
-        stepVariables,
+        scopeVars,
       );
     }
     // Code span with pipes escaped for the table (backticks get a longer fence)
@@ -534,7 +536,7 @@ function renderRollbackCellMarkdown(
   if (rb.expect != null) {
     const resolvedExpect =
       resolveVariables && substituteVars
-        ? substituteExpectVars(rb.expect, env.variables || {}, stepVariables)
+        ? substituteExpectVars(rb.expect, env.variables || {}, scopeVars)
         : rb.expect;
     const parts = renderExpectParts(resolvedExpect, 'markdown-table');
     if (parts.length > 0) {
@@ -546,7 +548,7 @@ function renderRollbackCellMarkdown(
 
   const rbConditions = conditionManualTexts(rb, (t) =>
     resolveVariables && substituteVars
-      ? substituteVariables(t, env.variables || {}, stepVariables)
+      ? substituteVariables(t, env.variables || {}, scopeVars)
       : t,
   );
   for (const [icon, line] of [
@@ -558,7 +560,7 @@ function renderRollbackCellMarkdown(
   }
   const rbConfirm = confirmLine(rb.confirm, (t) =>
     resolveVariables && substituteVars
-      ? substituteVariables(t, env.variables || {}, stepVariables)
+      ? substituteVariables(t, env.variables || {}, scopeVars)
       : t,
   );
   if (rbConfirm) {
@@ -597,12 +599,14 @@ function renderRollbackCellMarkdown(
         env,
         resolveVariables,
         operationDir,
-        stepVariables,
+        scopeVars,
         true,
       );
       if (subContent && subContent !== '-') {
         const sep = cellContent ? '<br><br>' : '';
-        const subName = sub.name ? `: ${sub.name}` : '';
+        const subName = sub.name
+          ? `: ${resolveVariables && substituteVars ? substituteVariables(sub.name, env.variables || {}, { ...scopeVars, ...sub.variables }) : sub.name}`
+          : '';
         cellContent += `${sep}**↳ ${i + 1}${subName}**<br>${subContent}`;
       }
     });
@@ -2188,6 +2192,8 @@ export function generateSingleEnvManual(
     stepVariables: Record<string, any> = {},
     headingOverride?: string,
   ): void {
+    // The entry's own `variables:` over its owner's (a rollback entry is a step).
+    const scopeVars = { ...stepVariables, ...rb.variables };
     const substituteVars = rb.options?.substitute_vars ?? true;
     const resolve = resolveVariables && substituteVars;
     const hashes = '#'.repeat(Math.min(headingLevel, 6));
@@ -2197,7 +2203,7 @@ export function generateSingleEnvManual(
     const heading =
       headingOverride ??
       (rb.name
-        ? `${label}: ${resolve ? resolveCmd(rb.name, stepVariables) : rb.name}`
+        ? `${label}: ${resolve ? resolveCmd(rb.name, scopeVars) : rb.name}`
         : label);
     lines.push(`${hashes} ${heading}`);
     lines.push('');
@@ -2206,7 +2212,7 @@ export function generateSingleEnvManual(
       lines.push('**Instructions**');
       lines.push('');
       lines.push(
-        resolve ? resolveCmd(rb.instruction, stepVariables) : rb.instruction,
+        resolve ? resolveCmd(rb.instruction, scopeVars) : rb.instruction,
       );
       lines.push('');
     }
@@ -2215,7 +2221,7 @@ export function generateSingleEnvManual(
       lines.push('**Command**');
       lines.push('```bash');
       const cmd = rb.command.trimEnd();
-      lines.push(resolve ? resolveCmd(cmd, stepVariables) : cmd);
+      lines.push(resolve ? resolveCmd(cmd, scopeVars) : cmd);
       lines.push('```');
       lines.push('');
     }
@@ -2239,7 +2245,7 @@ export function generateSingleEnvManual(
 
     if (rb.expect != null) {
       const resolvedExpect = resolve
-        ? substituteExpectVars(rb.expect, envVars, stepVariables)
+        ? substituteExpectVars(rb.expect, envVars, scopeVars)
         : rb.expect;
       const parts = renderExpectParts(resolvedExpect, 'markdown');
       if (parts.length > 0) {
@@ -2250,7 +2256,7 @@ export function generateSingleEnvManual(
     }
 
     const rbConditions = conditionManualTexts(rb, (t) =>
-      resolve ? substituteVariables(t, envVars, stepVariables) : t,
+      resolve ? substituteVariables(t, envVars, scopeVars) : t,
     );
     if (rbConditions.condition) {
       lines.push(`> ${rbConditions.condition}`);
@@ -2261,7 +2267,7 @@ export function generateSingleEnvManual(
       lines.push('');
     }
     const rbConfirm = confirmLine(rb.confirm, (t) =>
-      resolve ? substituteVariables(t, envVars, stepVariables) : t,
+      resolve ? substituteVariables(t, envVars, scopeVars) : t,
     );
     if (rbConfirm) {
       lines.push(`- [ ] ☑️ ${rbConfirm}`);
@@ -2318,7 +2324,7 @@ export function generateSingleEnvManual(
         sub,
         `${label}.${subIndex + 1}`,
         Math.min(headingLevel + 1, 6),
-        stepVariables,
+        scopeVars,
       );
     });
   }

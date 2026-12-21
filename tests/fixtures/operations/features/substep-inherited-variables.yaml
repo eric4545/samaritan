@@ -1,0 +1,43 @@
+name: Sub-step inherited variables
+version: 1.0.0
+description: A sub-step sees its parent's variables; its own add to them or win
+environments:
+  - name: staging
+    description: Staging
+    variables:
+      APP: web-server
+  - name: production
+    description: Production
+    variables:
+      APP: api-gateway
+steps:
+  - name: Rotate ${APP}
+    instruction: Rotate the pool
+    variables:
+      TARGET: node-1
+      PORT: "8080"
+    variants:
+      production:
+        variables:
+          TARGET: node-2
+    sub_steps:
+      - name: Drain ${TARGET}
+        command: echo drain ${TARGET} ${APP}
+        rollback:
+          - name: Undrain ${TARGET}
+            command: echo undrain ${TARGET}
+      - name: Checks on ${TARGET}
+        instruction: Check the node
+        sub_steps:
+          - name: Check ${TARGET} on ${PORT}
+            variables:
+              PORT: "9090"
+            command: echo check ${TARGET} ${PORT}
+rollback:
+  steps:
+    - name: Restore pool
+      variables:
+        POOL: blue
+      sub_steps:
+        - name: Point at ${POOL}
+          command: echo point ${POOL}

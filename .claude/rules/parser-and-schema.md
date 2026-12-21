@@ -235,6 +235,27 @@ Gantt (`--gantt`, `generate schedule`) reads `timelineSteps`
 (`src/lib/step-walk.ts`), which gives each sub-step its top-level step's
 phase: never group a sub-step by its own `phase`.
 
+## A sub-step inherits its parent's `variables:` (parse time)
+
+`inheritStepVariables` / `inheritRollbackVariables`
+(`src/operations/variable-inheritance.ts`), called once in `parseOperation`,
+give every `sub_steps` entry `{...parent's variables, ...its own}` (copies,
+step source kept), every rollback entry's `sub_steps` their entry's, and the
+`sub_steps`/`rollback` of a `variants.<env>` that env's scope. A parent whose
+`variants.<env>.variables` change a value gives each child a
+`variants.<env>.variables` with its whole scope there, so the one variant
+merge (`mergeStepVariant`) resolves it. A rollback entry is NOT given its
+owner's variables at parse time: every consumer lays the owner's (as
+resolved for the env, variant included) under the entry's at use time
+(`rollbackPlan`, the renderers' `{...stepVariables, ...rb.variables}`,
+`underOwner` in `buildGlobalRollback` for folded entries). Copying them in
+would let the base value beat the variant's. `inheritedVariableNames(step)`
+(non-enumerable) lists the inherited names: a check that reports per
+declaration (validate's chain check, `env/foreign-reference`) skips them so
+a parent's variable is reported once, on the parent. Parity probe:
+`variables` (inherited); tests `tests/operations/variable-inheritance.test.ts`,
+`tests/manuals/rollback-entry-variables.test.ts`.
+
 ## Templates (`template:` / `with:`)
 
 `loadTemplateSteps` loads a step-array OR full-operation file; `extractVariables`

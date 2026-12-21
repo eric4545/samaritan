@@ -211,6 +211,10 @@
     "valid": true,
     "errors": 0
   },
+  "examples/substep-variables.yaml": {
+    "valid": true,
+    "errors": 0
+  },
   "examples/tmux-session-name.yaml": {
     "valid": true,
     "errors": 0

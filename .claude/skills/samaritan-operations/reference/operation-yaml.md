@@ -174,6 +174,12 @@ steps:
 - Accepted on steps, sub-steps, `uses:` entries and rollback steps.
 - Variable precedence: `common_variables` < group `variables` < environment
   `variables` < `step.variables`.
+- A sub-step sees its parent's (and each ancestor's) `variables:`; its own
+  add to them or win. A parent's `variants.<env>.variables` reach its
+  sub-steps in that env. A rollback entry's own `variables:` sit on top of
+  its owning step's; its sub-steps see both; an aggregated (folded) entry
+  keeps its step's. Same scope in validate, lint, every manual format and
+  the run. Example: `examples/substep-variables.yaml`.
 - A value may reference another variable in ANY layer (common, group, env,
   `step.variables`, `with:` incl. with → with, a reusable file's own
   `common_variables`, `foreach` values), e.g.

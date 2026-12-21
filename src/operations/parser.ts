@@ -33,6 +33,10 @@ import {
 import { EnvironmentLoader } from './environment-loader';
 import { expandRollbackShorthand, expandStepShorthand } from './shorthand';
 import { copyStepSource, setStepSource } from './step-source';
+import {
+  inheritRollbackVariables,
+  inheritStepVariables,
+} from './variable-inheritance';
 
 interface ImportContext {
   templateFiles: Set<string>; // Prevent circular uses: imports
@@ -1579,7 +1583,9 @@ export async function parseOperation(
       // sub-step `phase` (not used: it runs in its top-level step's phase)
       // from this default.
       for (const step of regularSteps) step.phase ??= 'flight';
-      steps.push(...regularSteps);
+      // A sub-step (and a rollback entry) sees its parent's `variables:`;
+      // its own add to them or win. Once, here, for every consumer.
+      steps.push(...inheritStepVariables(regularSteps));
     } catch (error) {
       if (error instanceof OperationParseError) {
         errors.push(...error.errors);
@@ -1598,10 +1604,12 @@ export async function parseOperation(
   let operationRollbackSteps: RollbackStep[] = [];
   if (rawOperation.rollback && Array.isArray(rawOperation.rollback.steps)) {
     try {
-      operationRollbackSteps = await resolveRollbackReferences(
-        rawOperation.rollback.steps,
-        importContext,
-        commonVariables,
+      operationRollbackSteps = inheritRollbackVariables(
+        await resolveRollbackReferences(
+          rawOperation.rollback.steps,
+          importContext,
+          commonVariables,
+        ),
       );
     } catch (error) {
       if (error instanceof OperationParseError) {

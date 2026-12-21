@@ -42,6 +42,7 @@ import {
 import { resolveVariableChains } from '../../lib/variable-resolver';
 import type { Operation, Step } from '../../models/operation';
 import { parseOperation } from '../../operations/parser';
+import { inheritedVariableNames } from '../../operations/variable-inheritance';
 import {
   formatValidationError,
   type ValidationError,
@@ -439,11 +440,17 @@ export class OperationValidator {
         ['', envVars, Object.keys(envVars)],
       ];
       for (const step of allSteps) {
-        if (step.variables) {
+        // A sub-step's variables include its parent's (parse time); report
+        // each one where it is written, not again on every sub-step.
+        const inherited = inheritedVariableNames(step);
+        const own = Object.keys(step.variables ?? {}).filter(
+          (k) => !inherited.has(k),
+        );
+        if (own.length) {
           scopes.push([
             ` (step "${step.name}")`,
             { ...envVars, ...step.variables },
-            Object.keys(step.variables),
+            own,
           ]);
         }
       }
