@@ -179,6 +179,11 @@ npx @biomejs/biome check .        # lint
   `tests/fixtures/fixtures.ts` (type-safe `FIXTURES` names). Generator-only tests
   use the 2 `Operation` objects in `tests/fixtures/operations.ts`.
 - **TDD, non-negotiable:** RED → GREEN → REFACTOR → LINT → commit tests with code.
+- **A sub-step is a step.** `tests/parity/` runs every schema step field
+  through every consumer at three depths, and fails on an unannotated walk of
+  `operation.steps` in `src/`. A new step field goes in `PARITY_FIELDS`. A
+  loop over the top level alone needs a `// steps-scope: <reason>` comment.
+  See `.claude/rules/feature-surface.md`.
 - Debug/temp files go in `/tmp/` only, never the project root, never committed.
 
 Per-area testing traps (readline multi-prompt gotcha, e2e notes) load from

@@ -369,10 +369,12 @@ export function generateADF(
   }
 
   // Steps grouped by phase, preserving original indices for consistent step numbers
+  // steps-scope: numbers top-level steps; each row renders its own sub_steps
   if (operation.steps && operation.steps.length > 0) {
     // Build step entries with original 1-based numbers, filtering by active environments
     // Every authored step keeps its number; one `when:` leaves out renders
     // as a one-line row (adfOutOfScopeRow) so the gap explains itself.
+    // steps-scope: see above
     const stepEntries = operation.steps.map((step, i) => ({
       step,
       stepNumber: i + 1,
@@ -440,8 +442,9 @@ export function generateADF(
     operation.steps ?? [],
     environmentNames,
   );
-  const stepsWithRollback = scopedSteps.filter(
-    (step) => step.rollback && step.rollback.length > 0,
+  // An entry with nothing to do is not a procedure: no heading for it.
+  const stepsWithRollback = scopedSteps.filter((step) =>
+    (step.rollback ?? []).some(hasRollbackContent),
   );
   if (!aggregateRollbacks && stepsWithRollback.length > 0) {
     content.push(heading({ level: 2 })(text('🔄 Rollback Procedures')));

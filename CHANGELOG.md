@@ -609,6 +609,32 @@ All notable changes to this project are documented here. This project follows
 
 ### Fixed
 
+- **Sub-steps get what top-level steps get.** A field that works on a
+  top-level step was skipped on a sub-step, one consumer at a time
+  (sub-step `needs` above was one). A new test walks every step field of
+  the schema through every consumer at three depths and found these, now
+  fixed:
+  - `validate` checked these on top-level steps only. They now cover the
+    whole tree, and their messages name the step by its manual number
+    (`Step 1.2 (name)`):
+    - duplicate `id` (an error)
+    - required evidence with no types
+    - an empty rollback entry
+    - an undefined `${VAR}`, a variable chain, a shadowed built-in
+    - the strict hard-coded `prod` check
+    - the emergency approval check
+  - `phase` on a sub-step was ignored without a word. A sub-step runs in
+    its top-level step's phase, so `validate` now warns. The parser no
+    longer writes a default `phase` onto sub-steps.
+  - `generate docs` listed top-level steps only and counted only them. It
+    now renders every sub-step (`### 2.1 …`) and counts the whole tree.
+  - `generate manual --run <manifest>`: evidence recorded for a sub-step
+    landed under "Orphaned Evidence". It is now placed under its step.
+  - `validate -v` printed no summary. The root program's `-v` took the
+    flag. It now prints the summary, and `Steps:` counts sub-steps like the
+    run banner: `7 (3 top-level)`.
+  - The Markdown and ADF "Rollback Procedures" section printed an empty
+    heading for a step whose only rollback entry had no content.
 - **A prompt that shows the directory no longer looks busy after a `cd`.**
   The busy-pane guard compared the cursor row with the prompt row letter for
   letter, so with a prompt like `[staging|alice@web-01:repo-a]$` every step

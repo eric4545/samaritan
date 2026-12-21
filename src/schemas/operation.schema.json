@@ -250,7 +250,7 @@
               "phase": {
                 "type": "string",
                 "enum": ["preflight", "flight", "postflight"],
-                "description": "Execution phase of the step"
+                "description": "Execution phase of the step (default `flight`). Top-level steps only: a sub-step runs in its top-level step's phase, and `validate` warns when a sub-step sets one."
               },
               "description": {
                 "description": "One line shown under the step heading in the manuals and in a run.",

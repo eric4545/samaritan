@@ -33,6 +33,7 @@ import { operationNeedsIssues } from '../../lib/step-deps';
 import {
   capturedVariableNames,
   duplicateStepIds,
+  flattenStepTree,
   formatDuplicateStepId,
   walkOperationSteps,
 } from '../../lib/step-walk';
@@ -43,6 +44,15 @@ import {
   formatValidationError,
   type ValidationError,
 } from '../../validation/schema-validator';
+
+/**
+ * `7` or `7 (3 top-level)`: every step of the tree, as the run banner and
+ * `generate docs` count them, plus the top level when sub-steps add to it.
+ */
+export function stepCountLine(steps: Step[]): string {
+  const all = flattenStepTree(steps).steps.length;
+  return all === steps.length ? `${all}` : `${all} (${steps.length} top-level)`;
+}
 
 interface ValidationResult {
   valid: boolean;
@@ -236,7 +246,12 @@ export class OperationValidator {
         );
       }
 
-      if (operation.steps.some((step) => step.approval?.required)) {
+      // Every step of the tree: a sub-step's approval counts the same.
+      if (
+        flattenStepTree(operation.steps).steps.some(
+          (step) => step.approval?.required,
+        )
+      ) {
         result.warnings.push(
           'Emergency operations typically should not require approvals',
         );
@@ -289,6 +304,7 @@ export class OperationValidator {
     result: ValidationResult,
     _options: ValidationOptions,
   ): void {
+    // steps-scope: an empty top level is an empty operation
     if (operation.steps.length === 0) {
       result.errors.push('At least one step must be defined');
       return;
@@ -316,8 +332,12 @@ export class OperationValidator {
       }
     }
 
-    for (let i = 0; i < operation.steps.length; i++) {
-      const step = operation.steps[i];
+    // Every step of the tree, labelled like the manual (`2.1`): a check
+    // that looks at top-level steps only lets a sub-step through unchecked
+    // (tests/parity/step-position-parity.test.ts).
+    const flat = flattenStepTree(operation.steps);
+    flat.steps.forEach((step, k) => {
+      const where = `Step ${flat.labels[k]} (${step.name})`;
 
       // Note: Basic step type validation (command/instruction requirements) is now handled by JSON schema
 
@@ -327,35 +347,39 @@ export class OperationValidator {
         (!step.evidence.types || step.evidence.types.length === 0)
       ) {
         result.warnings.push(
-          `Step ${i + 1} (${step.name}): evidence required but no evidence types specified`,
+          `${where}: evidence required but no evidence types specified`,
         );
       }
 
       // Timeout validation
       if (step.timeout && step.timeout < 0) {
-        result.errors.push(
-          `Step ${i + 1} (${step.name}): timeout cannot be negative`,
-        );
+        result.errors.push(`${where}: timeout cannot be negative`);
       }
 
       // Estimated duration validation
       if (step.estimated_duration && step.estimated_duration < 0) {
-        result.errors.push(
-          `Step ${i + 1} (${step.name}): estimated_duration cannot be negative`,
+        result.errors.push(`${where}: estimated_duration cannot be negative`);
+      }
+
+      // `phase` groups the top-level steps; a sub-step runs in its
+      // top-level step's phase. Say so instead of ignoring it.
+      if (step.phase && flat.labels[k].includes('.')) {
+        result.warnings.push(
+          `${where}: 'phase' is read on top-level steps only; a sub-step runs in the phase of its top-level step. Remove it, or set it on the top-level step`,
         );
       }
 
       // Rollback validation — warn on an entry that gives the operator
       // nothing to do. A grouping entry (sub-steps), a script, an expect or
       // an approval gate is something to do.
-      (step.rollback ?? []).forEach((rb, k) => {
+      (step.rollback ?? []).forEach((rb, r) => {
         if (rb.type !== 'approval' && !hasRollbackContent(rb)) {
           result.warnings.push(
-            `Step ${i + 1} (${step.name}): rollback entry ${k + 1} has no command, script, instruction or sub-steps`,
+            `${where}: rollback entry ${r + 1} has no command, script, instruction or sub-steps`,
           );
         }
       });
-    }
+    });
   }
 
   private validateVariables(
@@ -374,10 +398,12 @@ export class OperationValidator {
     // they need no environment definition.
     const capturedNames = capturedVariableNames(walkOperationSteps(operation));
 
-    // Collect variable references from steps. A step's own `variables:` are
-    // defined for that step, so they are not reported as missing.
+    // Collect variable references from steps, sub-steps included. A step's
+    // own `variables:` are defined for that step, so they are not reported
+    // as missing.
+    const allSteps = flattenStepTree(operation.steps).steps;
     const usedVariables = new Set<string>();
-    for (const step of operation.steps) {
+    for (const step of allSteps) {
       const own = new Set(Object.keys(step.variables ?? {}));
       [step.command, step.instruction, JSON.stringify(step.env || {})]
         .filter(Boolean)
@@ -412,7 +438,7 @@ export class OperationValidator {
       const scopes: Array<[string, Record<string, any>, string[]]> = [
         ['', envVars, Object.keys(envVars)],
       ];
-      for (const step of operation.steps) {
+      for (const step of allSteps) {
         if (step.variables) {
           scopes.push([
             ` (step "${step.name}")`,
@@ -449,7 +475,7 @@ export class OperationValidator {
     for (const envName of Object.keys(operation.variables)) {
       checkShadow(operation.variables[envName]);
     }
-    for (const step of operation.steps) {
+    for (const step of allSteps) {
       checkShadow(step.variables);
     }
     for (const name of shadowed) {
@@ -483,7 +509,7 @@ export class OperationValidator {
     }
 
     // Check for hardcoded values that should be variables
-    for (const step of operation.steps) {
+    for (const step of flattenStepTree(operation.steps).steps) {
       if (
         step.command?.includes('prod') ||
         step.instruction?.includes('prod')
@@ -647,7 +673,13 @@ const validateCommand = new Command('validate')
     '--lint',
     'Lint step commands/scripts with shellcheck (skipped if not installed)',
   )
-  .action(async (file: string, options: ValidationOptions) => {
+  .action(async (file: string, local: ValidationOptions, command: Command) => {
+    // The root program declares `-v, --verbose` too, and Commander gives a
+    // shared flag to the parent: read it with the globals.
+    const options: ValidationOptions = {
+      ...local,
+      verbose: local.verbose ?? command.optsWithGlobals().verbose,
+    };
     const validator = new OperationValidator();
 
     console.log(`🔍 Validating operation: ${file}\n`);
@@ -663,7 +695,7 @@ const validateCommand = new Command('validate')
         console.log(
           `🏗️  Environments: ${result.operation.environments.map((e) => e.name).join(', ')}`,
         );
-        console.log(`🔧 Steps: ${result.operation.steps.length}`);
+        console.log(`🔧 Steps: ${stepCountLine(result.operation.steps)}`);
         console.log('');
       }
 

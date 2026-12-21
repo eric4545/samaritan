@@ -43,26 +43,54 @@ export function stepDisplayName(step: AnyStep): string {
 }
 
 /**
- * Top-level step IDs used by more than one step, each with the 1-based
- * positions of the steps that carry it.
+ * Step IDs used by more than one step anywhere in the tree (sub-steps
+ * included: `--from-step`, `if: steps.<id>…` and `needs` address a step by
+ * its id at any depth), each with the labels of the steps that carry it.
  */
 export function duplicateStepIds(
-  steps: Pick<Step, 'id'>[],
-): { id: string; positions: number[] }[] {
+  steps: Step[],
+): { id: string; positions: string[]; steps: Step[] }[] {
+  const flat = flattenStepTree(steps);
   const byId = new Map<string, number[]>();
-  steps.forEach((step, i) => {
-    if (step.id) byId.set(step.id, [...(byId.get(step.id) ?? []), i + 1]);
+  flat.steps.forEach((step, k) => {
+    if (step.id) byId.set(step.id, [...(byId.get(step.id) ?? []), k]);
   });
   return [...byId]
-    .filter(([, positions]) => positions.length > 1)
-    .map(([id, positions]) => ({ id, positions }));
+    .filter(([, at]) => at.length > 1)
+    .map(([id, at]) => ({
+      id,
+      positions: at.map((k) => flat.labels[k]),
+      steps: at.map((k) => flat.steps[k]),
+    }));
 }
 
 export function formatDuplicateStepId(dup: {
   id: string;
-  positions: number[];
+  positions: string[];
 }): string {
   return `Duplicate step ID: ${dup.id} (steps ${dup.positions.join(', ')})`;
+}
+
+/** A step tree flattened in document order, labelled like the manual. */
+export interface FlatStepTree {
+  steps: Step[];
+  labels: string[];
+}
+
+/** Flatten `steps` and their `sub_steps` (pre-order) with dotted labels. */
+export function flattenStepTree(steps: Step[], prefix = ''): FlatStepTree {
+  const flat: FlatStepTree = { steps: [], labels: [] };
+  steps.forEach((step, i) => {
+    const label = prefix ? `${prefix}.${i + 1}` : `${i + 1}`;
+    flat.steps.push(step);
+    flat.labels.push(label);
+    if (step.sub_steps?.length) {
+      const sub = flattenStepTree(step.sub_steps, label);
+      flat.steps.push(...sub.steps);
+      flat.labels.push(...sub.labels);
+    }
+  });
+  return flat;
 }
 
 /** Every name a `capture:` sets in these steps (defined at run time). */

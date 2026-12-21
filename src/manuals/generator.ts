@@ -113,13 +113,16 @@ function augmentOperationWithRunManifest(
   const runSteps = runManifest.steps ?? {};
   const matchedKeys = new Set<string>();
 
-  const augmentedSteps = operation.steps.map((step) => {
+  // Recursive: a run records evidence for sub-steps too, keyed the same way.
+  const augment = (step: Step): Step => {
+    const subSteps = step.sub_steps?.map(augment);
+    const withSubs = subSteps ? { ...step, sub_steps: subSteps } : step;
     const key = resolveStepKey(step);
     const runStep = runSteps[key];
-    if (!runStep) return step;
+    if (!runStep) return withSubs;
     matchedKeys.add(key);
     return {
-      ...step,
+      ...withSubs,
       evidence: {
         ...step.evidence,
         results: {
@@ -129,7 +132,9 @@ function augmentOperationWithRunManifest(
         },
       },
     };
-  });
+  };
+  // steps-scope: augment() recurses into sub_steps
+  const augmentedSteps = operation.steps.map(augment);
 
   const orphanedKeys = Object.keys(runSteps).filter((k) => !matchedKeys.has(k));
   return { operation: { ...operation, steps: augmentedSteps }, orphanedKeys };
@@ -1628,6 +1633,7 @@ function generateManualContent(
   }
 
   // Group steps by phase and generate sections
+  // steps-scope: numbers top-level steps; each row renders its own sub_steps
   if (operation.steps && operation.steps.length > 0) {
     // Group steps by phase (block-aware: `uses:` blocks stay contiguous, so a
     // reused block's preflight checks render next to the block, not hoisted to
@@ -1635,6 +1641,7 @@ function generateManualContent(
     // Authored numbers (`Step N` = the N-th authored step), the same number
     // `generate manual --env`, Confluence, ADF and the run use. A step `when:`
     // leaves out of every column keeps its number as a one-line row.
+    // steps-scope: see above
     const stepNumbers = new Map(
       operation.steps.map((step, i) => [step, i + 1]),
     );
@@ -1772,8 +1779,9 @@ function generateManualContent(
     operation.steps,
     operation.environments.map((e) => e.name),
   );
-  const stepsWithRollback = scopedSteps.filter(
-    (step) => step.rollback && step.rollback.length > 0,
+  // An entry with nothing to do is not a procedure: no heading for it.
+  const stepsWithRollback = scopedSteps.filter((step) =>
+    (step.rollback ?? []).some(hasRollbackContent),
   );
   if (!aggregateRollbacks && stepsWithRollback.length > 0) {
     markdown += '## 🔄 Rollback Procedures\n\n';

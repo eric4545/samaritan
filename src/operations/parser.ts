@@ -890,9 +890,6 @@ async function resolveStepReferences(
       };
       stampUsesScope(expandedSteps);
       for (const templateStep of expandedSteps) {
-        if (!templateStep.phase) {
-          templateStep.phase = 'flight';
-        }
         templateStep.usesGroup = usesGroup;
         resolvedSteps.push(templateStep);
       }
@@ -907,11 +904,6 @@ async function resolveStepReferences(
           file: importContext.sourceFile,
           path: [...basePath, i],
         });
-
-        // Set default phase if not specified
-        if (!step.phase) {
-          step.phase = 'flight';
-        }
 
         // Expand foreach loops (supports both single var and matrix) via the
         // shared helper — resolves ${VAR} in the foreach block against
@@ -1582,6 +1574,11 @@ export async function parseOperation(
         rawOperation.steps,
         importContext,
       );
+      // `phase` groups the TOP-LEVEL steps (default `flight`). A sub-step
+      // keeps only what its author wrote, so `validate` can tell an authored
+      // sub-step `phase` (not used: it runs in its top-level step's phase)
+      // from this default.
+      for (const step of regularSteps) step.phase ??= 'flight';
       steps.push(...regularSteps);
     } catch (error) {
       if (error instanceof OperationParseError) {

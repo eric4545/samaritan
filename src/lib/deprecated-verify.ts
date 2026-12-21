@@ -68,6 +68,7 @@ export function findDiscardedVerifyKeys(
   if (!document || typeof document !== 'object') return findings;
 
   if (Array.isArray(document.steps)) {
+    // steps-scope: scanStep recurses into sub_steps and rollback
     document.steps.forEach((step: RawNode, i: number) => {
       scanStep(step, `steps[${i}]`, findings);
     });

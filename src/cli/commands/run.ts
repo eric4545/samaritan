@@ -300,7 +300,7 @@ const MAX_PASTED_EVIDENCE_BYTES = 10 * 1024 * 1024;
  */
 export const ENTER_DEBOUNCE_MS = 400;
 
-interface FlatStep {
+export interface FlatStep {
   step: Step;
   /** The name as written in the YAML; `needs` references match this one. */
   authoredName?: string;
@@ -624,7 +624,7 @@ function flattenAndMarkForEnv(
  * it (`Deploy ${APP}`), so the graph matches on the authored name, not the
  * resolved one.
  */
-function depGraphOf(
+export function depGraphOf(
   flat: FlatStep[],
   scope: 'forward' | 'rollback' = 'forward',
 ): StepDepGraph {
@@ -5506,6 +5506,7 @@ class OperationRunner {
     console.log(
       `   Environment: ${environment.name} (${environment.description})`,
     );
+    // steps-scope: `operation` is the flat execOperation (sub-steps included)
     console.log(
       `   Steps: ${operation.steps.length - notForThisEnv}${notForThisEnv > 0 ? ` (${notForThisEnv} only for other environments)` : ''}`,
     );

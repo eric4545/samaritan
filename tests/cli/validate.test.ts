@@ -3,7 +3,8 @@ import { spawnSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { describe, it } from 'node:test';
+import { after, describe, it } from 'node:test';
+import { dump } from 'js-yaml';
 import { isShellcheckAvailable } from '../../src/lib/shell-lint';
 
 const CLI = 'node_modules/.bin/tsx';
@@ -513,4 +514,108 @@ describe('validate run.tmux_session / run.default_session (wiring)', () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+});
+
+describe('validate: a sub-step gets the checks a top-level step gets', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'sam-validate-substep-'));
+  /** Validate `steps`, once at top level and once under a section. */
+  const both = (steps: object[]) =>
+    (['top', 'sub'] as const).map((pos) => {
+      const file = join(
+        dir,
+        `${pos}-${Math.random().toString(36).slice(2)}.yaml`,
+      );
+      const placed =
+        pos === 'top'
+          ? steps
+          : [
+              {
+                name: 'Section',
+                type: 'manual',
+                instruction: 'Group',
+                sub_steps: steps,
+              },
+            ];
+      writeFileSync(
+        file,
+        dump({
+          name: 'Sub-step checks',
+          version: '1.0.0',
+          description: 'One check at two positions',
+          environments: [{ name: 'staging' }],
+          steps: placed,
+        }),
+      );
+      return runCli(['validate', '--strict', file]);
+    });
+
+  it('duplicate ids are an error at any depth, named by step number', () => {
+    const [top, sub] = both([
+      { id: 'same', name: 'A', type: 'manual', instruction: 'a' },
+      { id: 'same', name: 'B', type: 'manual', instruction: 'b' },
+    ]);
+    assert.strictEqual(top.status, 1);
+    assert.match(top.stdout, /Duplicate step ID: same \(steps 1, 2\)/);
+    assert.strictEqual(sub.status, 1, sub.stdout);
+    assert.match(sub.stdout, /Duplicate step ID: same \(steps 1\.1, 1\.2\)/);
+  });
+
+  it('per-step warnings name the sub-step by its number', () => {
+    const [top, sub] = both([
+      {
+        name: 'Capture',
+        type: 'manual',
+        instruction: 'Do it',
+        evidence: { required: true },
+        rollback: [{}],
+      },
+    ]);
+    for (const [out, label] of [
+      [top.stdout, '1'],
+      [sub.stdout, '1.1'],
+    ]) {
+      assert.ok(
+        out.includes(
+          `Step ${label} (Capture): evidence required but no evidence types specified`,
+        ),
+        out,
+      );
+      assert.ok(
+        out.includes(
+          `Step ${label} (Capture): rollback entry 1 has no command, script, instruction or sub-steps`,
+        ),
+        out,
+      );
+    }
+  });
+
+  it('an undefined ${VAR} in a sub-step is reported', () => {
+    for (const r of both([
+      { name: 'Echo', type: 'manual', command: 'echo ${MISSING_VAR}' },
+    ]))
+      assert.match(
+        r.stdout,
+        /Variable 'MISSING_VAR' used in steps but not defined in environment 'staging'/,
+      );
+  });
+
+  it("'phase' on a sub-step is a warning: only top-level steps are grouped by phase", () => {
+    const [top, sub] = both([
+      { name: 'Phased', type: 'manual', instruction: 'x', phase: 'postflight' },
+    ]);
+    assert.ok(!top.stdout.includes("'phase' is read on top-level steps only"));
+    assert.match(
+      sub.stdout,
+      /Step 1\.1 \(Phased\): 'phase' is read on top-level steps only/,
+    );
+    assert.strictEqual(sub.status, 0, 'a warning, not an error');
+  });
+
+  it('-v counts every step, sub-steps included, like the run banner', () => {
+    const r = runCli(['validate', '-v', 'examples/needs-substep.yaml']);
+    assert.strictEqual(r.status, 0, r.stdout);
+    assert.match(r.stdout, /🔧 Steps: 7 \(3 top-level\)/);
+  });
+
+  after(() => rmSync(dir, { recursive: true, force: true }));
 });

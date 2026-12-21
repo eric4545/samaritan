@@ -425,6 +425,8 @@ without `--resolve-vars`. Only env-specific `${VAR}`s stay deferred. See
 Generators group by effective phase via `groupByPhase`. Steps expanded from one
 `uses:`/template block stay contiguous (shared `usesGroup`) rather than being
 hoisted by raw `phase`. See `examples/scoped-preflight.yaml`.
+Only top-level steps have a phase (default `flight`). A sub-step runs in its
+top-level step's phase, and `validate` warns when a sub-step sets `phase`.
 
 ## Sessions (execution engine)
 

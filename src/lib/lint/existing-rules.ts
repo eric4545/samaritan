@@ -103,7 +103,7 @@ const depsRule = (
         .filter((i) => i.kind === kind)
         .map((i) => ({
           message: i.message,
-          step: i.step ?? ctx.operation.steps[i.stepIndex],
+          step: i.step,
           field: 'needs',
         })),
     extra,
@@ -265,11 +265,11 @@ export const EXISTING_RULES: OperationRule[] = [
     'steps/duplicate-id',
     1,
     'error',
-    'Two top-level steps share an `id`.',
+    'Two steps (sub-steps included) share an `id`.',
     (ctx) =>
       duplicateStepIds(ctx.operation.steps).map((d) => ({
         message: formatDuplicateStepId(d),
-        step: ctx.operation.steps[d.positions[1] - 1],
+        step: d.steps[1],
         field: 'id',
       })),
   ),

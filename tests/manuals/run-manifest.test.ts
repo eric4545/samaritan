@@ -1,10 +1,15 @@
 import assert from 'node:assert';
+import { mkdtempSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import {
   generateManualWithMetadata,
   generateSingleEnvManual,
 } from '../../src/manuals/generator';
+import type { Operation } from '../../src/models/operation';
+import type { RunManifest } from '../../src/models/run-manifest';
+import { parseOperation } from '../../src/operations/parser';
 import { parseRunManifest } from '../../src/operations/run-manifest-parser';
 import { parseFixture } from '../fixtures/fixtures';
 
@@ -158,4 +163,95 @@ describe('generateSingleEnvManual with run manifest', () => {
     assert.ok(!md.includes('**Run**:'), 'no run info');
     assert.ok(!md.includes('Orphaned Evidence'), 'no orphaned section');
   });
+});
+
+async function parseOperationText(yaml: string): Promise<Operation> {
+  const file = join(
+    mkdtempSync(join(tmpdir(), 'sam-run-manifest-')),
+    'op.yaml',
+  );
+  writeFileSync(file, yaml);
+  return parseOperation(file);
+}
+
+describe('run manifest evidence keyed to a sub-step', () => {
+  const yaml = `name: Sub-step evidence
+version: 1.0.0
+environments:
+  - name: staging
+steps:
+  - name: Rotate
+    type: manual
+    instruction: Rotate the pool
+    sub_steps:
+      - id: drain-node
+        name: Drain node
+        type: manual
+        instruction: Drain web-server-1
+        sub_steps:
+          - name: Check pods
+            type: manual
+            instruction: List the pods
+`;
+  const run: RunManifest = {
+    id: 'staging-run-1',
+    operation: 'op.yaml',
+    environment: 'staging',
+    status: 'completed',
+    steps: {
+      'drain-node': {
+        evidence: [
+          {
+            type: 'command_output',
+            content: 'node drained',
+            description: 'Drain output for the sub-step',
+          },
+        ],
+      },
+      'check-pods': {
+        evidence: [
+          {
+            type: 'command_output',
+            content: 'pods listed',
+            description: 'Pod list for the sub-sub-step',
+          },
+        ],
+      },
+    },
+  } as RunManifest;
+
+  for (const [label, render] of [
+    [
+      'multi-env',
+      (op: Operation) =>
+        generateManualWithMetadata(
+          op,
+          undefined,
+          undefined,
+          false,
+          false,
+          undefined,
+          run,
+        ),
+    ],
+    [
+      '--env',
+      (op: Operation) =>
+        generateSingleEnvManual(op, 'staging', false, undefined, run),
+    ],
+  ] as const) {
+    it(`${label}: matches the sub-step instead of listing it as orphaned`, async () => {
+      const op = await parseOperationText(yaml);
+      const md = render(op);
+      assert.ok(!md.includes('Orphaned Evidence'), md);
+      assert.ok(
+        md.includes('Drain output for the sub-step'),
+        'sub-step evidence',
+      );
+      assert.ok(
+        md.includes('Pod list for the sub-sub-step'),
+        'sub-sub-step evidence',
+      );
+    });
+  }
 });

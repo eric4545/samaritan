@@ -27,6 +27,24 @@ BOTH `uses:` branches, steps and rollback: one id per enclosing expansion,
 outermost first; `buildStepDepGraph` resolves a `needs` ref inside the
 innermost expansion that holds a match, then outwards, then globally).
 
+## A new step field: register it in the parity test
+
+`tests/parity/step-position-parity.test.ts` reads every step field from
+`operation.schema.json` and fails while one is missing from `PARITY_FIELDS`
+(`tests/parity/step-position-probes.ts`). Give the field a probe: the YAML
+that turns it on, placed by the harness at top level, as a sub-step and as a
+sub-sub-step. Every consumer (validate `--strict`, manual multi-env and
+`--env`, with and without `--resolve-vars`, ADF, `generate docs`, the run
+plan and the run's `needs` graph) must change the same way at all three
+depths. Other entries:
+- `topLevelOnly`: validate must name the field on a sub-step (as `phase`).
+- `exempt`: with the reason.
+- A probe's `layout`: the field shows in a format, but laid out differently
+  by depth.
+- A probe's `todo`: a known gap, in the open.
+
+A top-level-only field is a decision you write down, never an accident.
+
 ## YAML short forms — expanded BEFORE parsing, never after
 
 `src/operations/shorthand.ts` (pure): `expandStepShorthand` (bare command
@@ -211,6 +229,9 @@ routes the whole block into one effective phase (`flight` if any step is flight,
 else `postflight`, else `preflight`). `usesGroup` is Step-only + parser-set (not
 authored, not applied to imported rollback steps). Example
 `examples/scoped-preflight.yaml`; helper tests `tests/lib/phase-grouping.test.ts`.
+Only TOP-LEVEL steps have a phase. The parser defaults `phase: 'flight'` on
+them alone, after `resolveStepReferences`. A sub-step runs in its top-level
+step's phase, and `validate` warns when a sub-step sets `phase`.
 
 ## Templates (`template:` / `with:`)
 

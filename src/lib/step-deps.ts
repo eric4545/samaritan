@@ -1,5 +1,8 @@
 import type { Operation, RollbackStep, Step } from '../models/operation';
 import { shouldRenderStepForEnvironment } from './step-resolution';
+import { flattenStepTree } from './step-walk';
+
+export { type FlatStepTree, flattenStepTree } from './step-walk';
 
 /**
  * Step dependency graph derived from `step.needs` (like GitHub Actions
@@ -37,7 +40,7 @@ export interface DepIssue {
   ref?: string;
   message: string;
   /** The step (or rollback entry) the issue is about, for lint positions. */
-  step?: Step | RollbackStep;
+  step: Step | RollbackStep;
   /** `env-excluded` only: the environment the dependency does not run in. */
   env?: string;
 }
@@ -113,28 +116,6 @@ export function nestedScopes(
         .map((l) => byLabel.get(l))
         .filter((c): c is number => c !== undefined),
   };
-}
-
-/** A step tree flattened in document order, labelled like the manual. */
-export interface FlatStepTree {
-  steps: Step[];
-  labels: string[];
-}
-
-/** Flatten `steps` and their `sub_steps` (pre-order) with dotted labels. */
-export function flattenStepTree(steps: Step[], prefix = ''): FlatStepTree {
-  const flat: FlatStepTree = { steps: [], labels: [] };
-  steps.forEach((step, i) => {
-    const label = prefix ? `${prefix}.${i + 1}` : `${i + 1}`;
-    flat.steps.push(step);
-    flat.labels.push(label);
-    if (step.sub_steps?.length) {
-      const sub = flattenStepTree(step.sub_steps, label);
-      flat.steps.push(...sub.steps);
-      flat.labels.push(...sub.labels);
-    }
-  });
-  return flat;
 }
 
 /** All the tokens a `needs` entry may match for a given step. */
