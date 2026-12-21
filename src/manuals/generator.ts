@@ -41,6 +41,7 @@ import {
   substituteVariables,
 } from '../lib/step-resolution';
 import { isStepInScope, outOfScopeNote } from '../lib/step-scope';
+import { timelineSteps } from '../lib/step-walk';
 import { formatTimelineForDisplay } from '../lib/timeline-format';
 import type {
   Environment,
@@ -311,28 +312,9 @@ function formatEvidenceInfo(
   return result;
 }
 
-/**
- * Recursively collect all steps with timeline information, including nested sub-steps
- */
-function collectAllStepsWithTimeline(steps: Step[]): Step[] {
-  const result: Step[] = [];
-
-  function traverse(step: Step) {
-    if (step.timeline) {
-      result.push(step);
-    }
-    if (step.sub_steps && step.sub_steps.length > 0) {
-      step.sub_steps.forEach(traverse);
-    }
-  }
-
-  steps.forEach(traverse);
-  return result;
-}
-
 function generateGanttChart(operation: Operation): string {
   // Filter steps that have timeline information (including sub-steps)
-  const stepsWithTimeline = collectAllStepsWithTimeline(operation.steps);
+  const stepsWithTimeline = timelineSteps(operation.steps);
 
   if (stepsWithTimeline.length === 0) {
     return '';
@@ -1641,7 +1623,7 @@ function generateManualContent(
     // Authored numbers (`Step N` = the N-th authored step), the same number
     // `generate manual --env`, Confluence, ADF and the run use. A step `when:`
     // leaves out of every column keeps its number as a one-line row.
-    // steps-scope: see above
+    // steps-scope: top-level numbers; each row renders its own sub_steps
     const stepNumbers = new Map(
       operation.steps.map((step, i) => [step, i + 1]),
     );
@@ -2350,6 +2332,7 @@ export function generateSingleEnvManual(
     lines.push('');
   }
 
+  // steps-scope: numbers top-level steps; renderStep renders each one's sub_steps
   const allSteps = workingOperation.steps ?? [];
   // Authored numbers: "Step 6" is the same step in every manual and in the run.
   // A step `when:` leaves out for this environment keeps its number as a

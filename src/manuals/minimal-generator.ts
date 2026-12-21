@@ -126,6 +126,7 @@ export function generateMinimalManual(
     for (const sub of rb.sub_steps ?? []) pushRollback(lines, sub, vars);
   }
 
+  // steps-scope: numbers top-level steps; renderStep recurses into sub_steps
   (operation.steps ?? []).forEach((step, k) => {
     if (shouldRenderStepForEnvironment(step, envName)) {
       renderStep(step, childStepLabel('', k));

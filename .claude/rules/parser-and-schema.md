@@ -38,7 +38,6 @@ sub-sub-step. Every consumer (validate `--strict`, manual multi-env and
 plan and the run's `needs` graph) must change the same way at all three
 depths. Other entries:
 - `topLevelOnly`: validate must name the field on a sub-step (as `phase`).
-- `exempt`: with the reason.
 - A probe's `layout`: the field shows in a format, but laid out differently
   by depth.
 - A probe's `todo`: a known gap, in the open.
@@ -231,7 +230,10 @@ authored, not applied to imported rollback steps). Example
 `examples/scoped-preflight.yaml`; helper tests `tests/lib/phase-grouping.test.ts`.
 Only TOP-LEVEL steps have a phase. The parser defaults `phase: 'flight'` on
 them alone, after `resolveStepReferences`. A sub-step runs in its top-level
-step's phase, and `validate` warns when a sub-step sets `phase`.
+step's phase, and `validate` warns when a sub-step sets `phase`. The
+Gantt (`--gantt`, `generate schedule`) reads `timelineSteps`
+(`src/lib/step-walk.ts`), which gives each sub-step its top-level step's
+phase: never group a sub-step by its own `phase`.
 
 ## Templates (`template:` / `with:`)
 

@@ -149,7 +149,7 @@ export class OperationExecutor {
         retryCount: 0,
       })),
       startTime: new Date(),
-      // steps-scope: flat operation, see above
+      // steps-scope: the run's operation is flat (sub-steps are entries)
       totalSteps: operation.steps.length,
       completedSteps: 0,
       failedSteps: 0,

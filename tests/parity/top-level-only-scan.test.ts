@@ -29,15 +29,29 @@ const LOOKBACK = 3;
 /** The name before `.steps` names an operation (not a flat list, not a step). */
 const OPERATION_RECEIVER = /^(op|doc|document|\w*[oO]peration)$/;
 
+/** `operation.steps`, `op?.steps`, `(operation.steps ?? [])`: group 1 = receiver. */
+const STEPS = String.raw`\b(\w+)\??\.steps\b(?:\s*\?\?\s*\[\s*\]\s*\))?`;
 /**
- * `<receiver>.steps` followed by something that walks, counts or indexes
- * it. `\s*` spans a line break (`operation.steps\n  .map(`).
+ * The shapes that walk, count or index the top level only:
+ *  - a method or index right after it (`\s*` spans a line break:
+ *    `operation.steps\n  .map(`);
+ *  - a `for … of` over it;
+ *  - an alias (`const all = operation.steps ?? []`), walked under another
+ *    name where the receiver no longer says it is an operation.
  */
-const ACCESS =
-  /\b(\w+)\??\.steps\b\s*(\?\.|\.)?\s*(forEach|map|filter|some|every|flatMap|find|findIndex|findLast|reduce|entries|slice|length|\[)/g;
-const FOR_OF = /\bof\s+\(?\s*(?:[\w.?]*\.)?(\w+)\??\.steps\b/g;
+const SHAPES = [
+  new RegExp(
+    `${STEPS}\\s*(?:\\?\\.|\\.)?\\s*(?:forEach|map|filter|some|every|flatMap|find|findIndex|findLast|reduce|entries|slice|length|\\[)`,
+    'g',
+  ),
+  new RegExp(String.raw`\bof\s+\(?\s*(?:[\w.?]*\.)?${STEPS}`, 'g'),
+  new RegExp(
+    String.raw`\b(?:const|let|var)\s+\w+\s*=\s*(?:[\w.?]*\.)?${STEPS.replace(String.raw`\s*\)`, '')}(?:\s*\?\?\s*\[\s*\])?\s*;`,
+    'g',
+  ),
+];
 
-export interface ScanHit {
+interface ScanHit {
   file: string;
   line: number;
   text: string;
@@ -51,8 +65,8 @@ function sourceFiles(dir: string): string[] {
   });
 }
 
-/** Unannotated top-level walks in one file's text. Exported for the mutation check below. */
-export function scanText(file: string, text: string): ScanHit[] {
+/** Unannotated top-level walks in one file's text. */
+function scanText(file: string, text: string): ScanHit[] {
   const lines = text.split('\n');
   const lineOf = (offset: number) => text.slice(0, offset).split('\n').length;
   const hits: ScanHit[] = [];
@@ -64,8 +78,8 @@ export function scanText(file: string, text: string): ScanHit[] {
     if (MARKER.test(window)) return;
     hits.push({ file, line, text: lines[line - 1].trim() });
   };
-  for (const m of text.matchAll(ACCESS)) consider(m[1], m.index ?? 0);
-  for (const m of text.matchAll(FOR_OF)) consider(m[1], m.index ?? 0);
+  for (const shape of SHAPES)
+    for (const m of text.matchAll(shape)) consider(m[1], m.index ?? 0);
   return hits;
 }
 
@@ -96,6 +110,9 @@ describe('top-level-only walks over operation.steps', () => {
       'operation.steps\n  .filter((s) => s.when)',
       'filteredOperation.steps?.find((s) => s.id)',
       'document.steps.forEach((s) => s)',
+      '(operation.steps ?? []).map((s) => s.id)',
+      'const allSteps = workingOperation.steps ?? [];',
+      'const steps = operation.steps;',
     ];
     for (const shape of shapes)
       assert.strictEqual(scanText('x.ts', shape).length, 1, shape);

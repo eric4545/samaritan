@@ -623,16 +623,21 @@ All notable changes to this project are documented here. This project follows
     - an undefined `${VAR}`, a variable chain, a shadowed built-in
     - the strict hard-coded `prod` check
     - the emergency approval check
-  - `phase` on a sub-step was ignored without a word. A sub-step runs in
-    its top-level step's phase, so `validate` now warns. The parser no
-    longer writes a default `phase` onto sub-steps.
+  - `phase` on a sub-step was ignored without a word, except by the
+    Gantt, which drew each sub-step in its own phase (one without `phase`
+    under a preflight step landed in Flight). A sub-step now runs, and is
+    drawn, in its top-level step's phase (`--gantt`, `generate schedule`),
+    and `validate` warns when one sets `phase`. The parser no longer
+    writes a default `phase` onto sub-steps.
   - `generate docs` listed top-level steps only and counted only them. It
     now renders every sub-step (`### 2.1 …`) and counts the whole tree.
   - `generate manual --run <manifest>`: evidence recorded for a sub-step
     landed under "Orphaned Evidence". It is now placed under its step.
-  - `validate -v` printed no summary. The root program's `-v` took the
-    flag. It now prints the summary, and `Steps:` counts sub-steps like the
-    run banner: `7 (3 top-level)`.
+  - `-v` did nothing on `validate`, `run`, `resume` and `qrh`. The root
+    program also declared `-v` (and never read it), so Commander gave it
+    to the root. The root option is gone. `validate -v` prints its summary
+    again, with `Steps:` counting sub-steps like the run banner:
+    `7 (3 top-level)`.
   - The Markdown and ADF "Rollback Procedures" section printed an empty
     heading for a step whose only rollback entry had no content.
 - **A prompt that shows the directory no longer looks busy after a `cd`.**

@@ -3,8 +3,7 @@ import { join } from 'node:path';
 
 /**
  * Registry for `step-position-parity.test.ts`: for EVERY step field of the
- * schema, probes that show what the field does, or an exemption with the
- * reason. Each probe runs as a top-level step, a sub-step and a
+ * schema, probes that show what the field does. Each probe runs as a top-level step, a sub-step and a
  * sub-sub-step; the test asserts every consumer sees the same change.
  *
  * Adding a step field? Add an entry here. Write at least one probe that a
@@ -20,7 +19,11 @@ export interface ParityProbe {
   subject: Record<string, unknown>;
   /** Fields of `Subject` in the run WITHOUT the probe (default: none). */
   baseline?: Record<string, unknown>;
-  /** `subject` is the whole entry (e.g. a `uses:` entry), not `Subject`'s fields. */
+  /**
+   * `subject` is the whole entry (e.g. a `uses:` entry), not `Subject`'s
+   * fields. Without the field there is no subject at all: give it a
+   * `before` sibling so the level is never empty.
+   */
   replace?: boolean;
   /** Siblings before / after the subject, at the same level. */
   before?: Record<string, unknown>[];
@@ -34,10 +37,10 @@ export interface ParityProbe {
   /** Inherited probes: what to compare (default run plan + manual --env). */
   views?: string[];
   /**
-   * Consumers that draw the field differently below the top level, with
+   * Consumers that draw the field differently below the top level, and
    * why. The field must still show there; only the lines may differ.
    */
-  layout?: Record<string, string>;
+  layout?: { consumers: string[]; why: string };
   /**
    * A known gap, still open: the probe runs and is reported as TODO in
    * every run instead of failing. Say what is undecided.
@@ -62,8 +65,7 @@ export type ParityEntry =
        */
       topLevelOnly: string;
       probes: ParityProbe[];
-    }
-  | { exempt: string };
+    };
 
 const schema = JSON.parse(
   readFileSync(
@@ -312,6 +314,7 @@ export const PARITY_FIELDS: Record<string, ParityEntry> = {
       {
         title: 'from a uses: file, the file’s own step',
         replace: true,
+        before: before(),
         subject: { uses: './fragment.yaml' },
         files: {
           'fragment.yaml':
@@ -338,16 +341,14 @@ export const PARITY_FIELDS: Record<string, ParityEntry> = {
       {
         title: 'a rollback entry is shown',
         subject: { rollback: [{ command: 'echo undo' }] },
-        layout: Object.fromEntries(
-          [
+        layout: {
+          consumers: [
             'ADF --env',
             'manual (multi-env, --gantt)',
             'manual (multi-env, --resolve-vars)',
-          ].map((c) => [
-            c,
-            "a top-level step's rollback is drawn in Rollback Procedures, a sub-step's inline in its row (manuals.md)",
-          ]),
-        ),
+          ],
+          why: "a top-level step's rollback is drawn in Rollback Procedures, a sub-step's inline in its row (manuals.md)",
+        },
       },
       {
         title: 'an empty rollback entry is reported',
@@ -393,6 +394,7 @@ export const PARITY_FIELDS: Record<string, ParityEntry> = {
       {
         title: 'the file’s steps are expanded here',
         replace: true,
+        before: before(),
         subject: { uses: './fragment.yaml' },
         files: {
           'fragment.yaml':
@@ -406,6 +408,7 @@ export const PARITY_FIELDS: Record<string, ParityEntry> = {
       {
         title: 'fills the file’s placeholders',
         replace: true,
+        before: before(),
         subject: { uses: './fragment.yaml', with: { SVC: 'cache' } },
         files: {
           'fragment.yaml':

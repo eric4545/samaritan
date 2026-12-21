@@ -1,4 +1,5 @@
 import type { Operation, RollbackStep, Step } from '../models/operation';
+import { childStepLabel } from './step-position';
 
 export type AnyStep = Step | RollbackStep;
 
@@ -77,20 +78,42 @@ export interface FlatStepTree {
   labels: string[];
 }
 
-/** Flatten `steps` and their `sub_steps` (pre-order) with dotted labels. */
-export function flattenStepTree(steps: Step[], prefix = ''): FlatStepTree {
+/**
+ * Flatten `steps` and their `sub_steps` (pre-order), labelled like the
+ * manual (`childStepLabel`: `1`, `1.2`, `1.2.1`). Covers `sub_steps` only,
+ * not `variants` or rollback entries (`walkOperationSteps` does).
+ */
+export function flattenStepTree(steps: Step[]): FlatStepTree {
   const flat: FlatStepTree = { steps: [], labels: [] };
-  steps.forEach((step, i) => {
-    const label = prefix ? `${prefix}.${i + 1}` : `${i + 1}`;
-    flat.steps.push(step);
-    flat.labels.push(label);
-    if (step.sub_steps?.length) {
-      const sub = flattenStepTree(step.sub_steps, label);
-      flat.steps.push(...sub.steps);
-      flat.labels.push(...sub.labels);
-    }
-  });
+  const walk = (list: Step[], parent: string): void => {
+    list.forEach((step, i) => {
+      const label = childStepLabel(parent, i);
+      flat.steps.push(step);
+      flat.labels.push(label);
+      if (step.sub_steps) walk(step.sub_steps, label);
+    });
+  };
+  walk(steps, '');
   return flat;
+}
+
+/** `Step 1.2 (name)`: how `validate` names a step of a flattened tree. */
+export function describeFlatStep(flat: FlatStepTree, k: number): string {
+  return `Step ${flat.labels[k]} (${flat.steps[k].name})`;
+}
+
+/**
+ * The steps with a `timeline`, sub-steps included, each in the phase of its
+ * TOP-LEVEL step: only top-level steps have a phase (a sub-step's own
+ * `phase` is a validate warning), so the Gantt groups a sub-step with the
+ * step it belongs to.
+ */
+export function timelineSteps<T extends Step>(steps: T[]): T[] {
+  return steps.flatMap((top) =>
+    flattenStepTree([top])
+      .steps.filter((s) => s.timeline)
+      .map((s) => (s === top ? top : ({ ...s, phase: top.phase } as T))),
+  );
 }
 
 /** Every name a `capture:` sets in these steps (defined at run time). */

@@ -78,13 +78,20 @@ const POSITIONS: Position[] = ['top-level step', 'sub-step', 'sub-sub-step'];
 function place(
   steps: Record<string, unknown>[],
   position: Position,
+  /** Fields set on `Section`, the subject's parent (inherited probes). */
+  sectionFields: Record<string, unknown> = {},
 ): Record<string, unknown>[] {
   const level = [
     ...steps,
     { name: 'Filler', type: 'manual', instruction: 'Nothing to change.' },
   ];
   if (position === 'top-level step') return level;
-  const section = { name: 'Section', type: 'manual', sub_steps: level };
+  const section = {
+    name: 'Section',
+    type: 'manual',
+    ...sectionFields,
+    sub_steps: level,
+  };
   if (position === 'sub-step') return [section];
   return [{ name: 'Outer', type: 'manual', sub_steps: [section] }];
 }
@@ -332,10 +339,7 @@ function stepsOf(probe: ParityProbe, withField: boolean) {
         ...(withField ? probe.subject : probe.baseline),
       };
   return [
-    ...(probe.before ??
-      (probe.replace
-        ? [{ name: 'Before', type: 'manual', command: 'echo before' }]
-        : [])),
+    ...(probe.before ?? []),
     ...(subject ? [subject] : []),
     ...(probe.after ?? []),
   ];
@@ -387,7 +391,7 @@ describe('a step field behaves the same at every nesting level', () => {
       missing,
       [],
       `Step field(s) without a sub-step parity entry: ${missing.join(', ')}. ` +
-        'Add probes to tests/parity/step-position-probes.ts (or an exemption with the reason): ' +
+        'Add probes to tests/parity/step-position-probes.ts: ' +
         'a field that works on a top-level step and is ignored on a sub-step is the bug this guards.',
     );
     assert.deepStrictEqual(stale, [], 'Registry entries for removed fields');
@@ -395,10 +399,6 @@ describe('a step field behaves the same at every nesting level', () => {
 
   for (const [field, entry] of Object.entries(PARITY_FIELDS)) {
     describe(field, () => {
-      if ('exempt' in entry) {
-        it(`exempt: ${entry.exempt}`, () => {});
-        return;
-      }
       for (const probe of entry.probes) {
         it(
           `${probe.title}: same effect as a top-level step, a sub-step and a sub-sub-step`,
@@ -425,16 +425,15 @@ describe('a step field behaves the same at every nesting level', () => {
               }
               // A consumer that draws the field differently below the top
               // level (a documented layout) must still show it there.
-              for (const consumer of Object.keys(probe.layout ?? {})) {
+              const expected = { ...top };
+              for (const consumer of probe.layout?.consumers ?? []) {
                 assert.ok(
                   here[consumer] !== undefined || top[consumer] === undefined,
                   `\`${field}\` (${probe.title}) is shown by ${consumer} on a top-level step but not on a ${position}`,
                 );
                 delete here[consumer];
-              }
-              const expected = { ...top };
-              for (const consumer of Object.keys(probe.layout ?? {}))
                 delete expected[consumer];
+              }
               assert.deepStrictEqual(
                 here,
                 expected,
@@ -461,14 +460,7 @@ describe('a step field behaves the same at every nesting level', () => {
             );
             const onParent = await subjectView(
               probe,
-              [
-                {
-                  name: 'Section',
-                  type: 'manual',
-                  ...probe.inheritable,
-                  sub_steps: stepsOf(probe, true),
-                },
-              ],
+              place(stepsOf(probe, true), 'sub-step', probe.inheritable),
               views,
             );
             assert.deepStrictEqual(

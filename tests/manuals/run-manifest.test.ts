@@ -1,6 +1,4 @@
 import assert from 'node:assert';
-import { mkdtempSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import {
@@ -9,7 +7,6 @@ import {
 } from '../../src/manuals/generator';
 import type { Operation } from '../../src/models/operation';
 import type { RunManifest } from '../../src/models/run-manifest';
-import { parseOperation } from '../../src/operations/parser';
 import { parseRunManifest } from '../../src/operations/run-manifest-parser';
 import { parseFixture } from '../fixtures/fixtures';
 
@@ -165,34 +162,7 @@ describe('generateSingleEnvManual with run manifest', () => {
   });
 });
 
-async function parseOperationText(yaml: string): Promise<Operation> {
-  const file = join(
-    mkdtempSync(join(tmpdir(), 'sam-run-manifest-')),
-    'op.yaml',
-  );
-  writeFileSync(file, yaml);
-  return parseOperation(file);
-}
-
 describe('run manifest evidence keyed to a sub-step', () => {
-  const yaml = `name: Sub-step evidence
-version: 1.0.0
-environments:
-  - name: staging
-steps:
-  - name: Rotate
-    type: manual
-    instruction: Rotate the pool
-    sub_steps:
-      - id: drain-node
-        name: Drain node
-        type: manual
-        instruction: Drain web-server-1
-        sub_steps:
-          - name: Check pods
-            type: manual
-            instruction: List the pods
-`;
   const run: RunManifest = {
     id: 'staging-run-1',
     operation: 'op.yaml',
@@ -218,7 +188,7 @@ steps:
         ],
       },
     },
-  } as RunManifest;
+  };
 
   for (const [label, render] of [
     [
@@ -241,8 +211,7 @@ steps:
     ],
   ] as const) {
     it(`${label}: matches the sub-step instead of listing it as orphaned`, async () => {
-      const op = await parseOperationText(yaml);
-      const md = render(op);
+      const md = render(await parseFixture('runManifestSubstep'));
       assert.ok(!md.includes('Orphaned Evidence'), md);
       assert.ok(
         md.includes('Drain output for the sub-step'),

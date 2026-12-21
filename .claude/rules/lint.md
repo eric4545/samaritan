@@ -123,7 +123,7 @@ adding a JS hook.
   `different` (kinds are related: never trust a different kind). Message
   suggests `needs: [<id or name>]` (`canNeed`: forward, the earlier step
   sits on the later one's level or an enclosing one and does not contain it,
-  as `nestedScopes` resolves; rollback, sibling entries), or "remove the
+  as the `nested` `DepScope` resolves; rollback, sibling entries), or "remove the
   copy" when already needed.
 - `flow/read-without-verify`: no mutating command in the step, a top-level
   `isRead`, no `expect`/`confirm`/`capture`/required evidence (base step's

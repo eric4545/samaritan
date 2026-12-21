@@ -17,6 +17,7 @@ import { indexToLetters } from '../../lib/letter-sequence';
 import { groupByPhase } from '../../lib/phase-grouping';
 import { hasRollbackContent, rollbackAppliesToEnv } from '../../lib/rollback';
 import { withInheritedSessions } from '../../lib/session-inheritance';
+import { childStepLabel } from '../../lib/step-position';
 import {
   mergeStepVariant,
   resolveDisplayText,
@@ -26,7 +27,7 @@ import {
   substituteVariables,
 } from '../../lib/step-resolution';
 import { isStepInScope, outOfScopeNote } from '../../lib/step-scope';
-import { flattenStepTree } from '../../lib/step-walk';
+import { flattenStepTree, timelineSteps } from '../../lib/step-walk';
 import { formatTimelineForDisplay } from '../../lib/timeline-format';
 import { generateADFString } from '../../manuals/adf-generator';
 import {
@@ -119,7 +120,7 @@ ${step.command ? `**Command**: \`${step.command}\`` : ''}
 ${step.instruction ? `**Instructions**: ${step.instruction}` : ''}
 `;
   step.sub_steps?.forEach((sub: any, subIndex: number) => {
-    out += renderRollbackDocStep(sub, `${label}.${subIndex + 1}`);
+    out += renderRollbackDocStep(sub, childStepLabel(label, subIndex));
   });
   return out;
 }
@@ -174,7 +175,9 @@ export function operationDocsMarkdown(operation: any): string {
   const stepCount = flattenStepTree(operation.steps).steps.length;
   // steps-scope: numbers top-level steps; renderDocStep recurses into sub_steps
   const executionSteps = operation.steps
-    .map((step: any, index: number) => renderDocStep(step, `${index + 1}`))
+    .map((step: any, index: number) =>
+      renderDocStep(step, childStepLabel('', index)),
+    )
     .join('');
 
   return `# ${operation.name}
@@ -225,7 +228,7 @@ ${
 ${
   operation.rollback.steps
     ?.map((step: any, index: number) =>
-      renderRollbackDocStep(step, `${index + 1}`),
+      renderRollbackDocStep(step, childStepLabel('', index)),
     )
     .join('') || ''
 }
@@ -288,7 +291,7 @@ ${(() => {
     .join('\n')}`;
 })()}
 ${(step.sub_steps ?? [])
-  .map((sub: any, k: number) => renderDocStep(sub, `${label}.${k + 1}`))
+  .map((sub: any, k: number) => renderDocStep(sub, childStepLabel(label, k)))
   .join('')}`;
 }
 
@@ -992,9 +995,7 @@ class DocumentationGenerator {
 
   private createGanttSchedule(operation: any): string {
     // Collect all steps with timeline information (including substeps)
-    const stepsWithTimeline = collectAllStepsWithTimelineForConfluence(
-      operation.steps,
-    );
+    const stepsWithTimeline = timelineSteps(operation.steps);
 
     if (stepsWithTimeline.length === 0) {
       return `# Schedule for: ${operation.name}\n\nNo steps with timeline information found.\n\nTo add timeline data, add a \`timeline\` field to your steps:\n\`\`\`yaml\nsteps:\n  - name: My Step\n    timeline:\n      start: 2025-10-21 09:00\n      duration: 30m\n\`\`\`\n`;
@@ -1089,25 +1090,6 @@ class DocumentationGenerator {
 
     return markdown;
   }
-}
-
-/**
- * Recursively collect all steps with timeline information, including nested sub-steps
- */
-function collectAllStepsWithTimelineForConfluence(steps: any[]): any[] {
-  const result: any[] = [];
-
-  function traverse(step: any) {
-    if (step.timeline) {
-      result.push(step);
-    }
-    if (step.sub_steps && step.sub_steps.length > 0) {
-      step.sub_steps.forEach(traverse);
-    }
-  }
-
-  steps.forEach(traverse);
-  return result;
 }
 
 // Export as standalone function for testing
@@ -1370,9 +1352,7 @@ ${filteredOperation.emergency ? '*Emergency Operation:* {status:colour=Red|title
 
   // Add Gantt chart if requested and steps have timeline data
   if (includeGantt) {
-    const stepsWithTimeline = collectAllStepsWithTimelineForConfluence(
-      filteredOperation.steps,
-    );
+    const stepsWithTimeline = timelineSteps(filteredOperation.steps);
 
     if (stepsWithTimeline.length === 0) {
       console.warn(

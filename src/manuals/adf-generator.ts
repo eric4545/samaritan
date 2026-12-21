@@ -374,7 +374,7 @@ export function generateADF(
     // Build step entries with original 1-based numbers, filtering by active environments
     // Every authored step keeps its number; one `when:` leaves out renders
     // as a one-line row (adfOutOfScopeRow) so the gap explains itself.
-    // steps-scope: see above
+    // steps-scope: top-level numbers; each row renders its own sub_steps
     const stepEntries = operation.steps.map((step, i) => ({
       step,
       stepNumber: i + 1,

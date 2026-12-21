@@ -150,8 +150,6 @@ import {
 } from '../../lib/step-actions';
 import {
   buildStepDepGraph,
-  nestedScopes,
-  parentLabel,
   prerequisitesToRun,
   type StepDepGraph,
   unmetNeeds,
@@ -300,7 +298,7 @@ const MAX_PASTED_EVIDENCE_BYTES = 10 * 1024 * 1024;
  */
 export const ENTER_DEBOUNCE_MS = 400;
 
-export interface FlatStep {
+interface FlatStep {
   step: Step;
   /** The name as written in the YAML; `needs` references match this one. */
   authoredName?: string;
@@ -618,7 +616,7 @@ function flattenAndMarkForEnv(
  * steps or a rollback's entries, scoped exactly as validate scopes them.
  * Forward flow: every step and sub-step, a ref resolving among its siblings
  * first, then each enclosing level up to the top-level steps
- * (`nestedScopes`). A rollback list: an entry needs a sibling (same parent
+ * (a `nested` `DepScope`). A rollback list: an entry needs a sibling (same parent
  * label), so the entries of a step's rollback folded into the global
  * rollback still find each other. `needs` names a step as the author wrote
  * it (`Deploy ${APP}`), so the graph matches on the authored name, not the
@@ -628,14 +626,14 @@ export function depGraphOf(
   flat: FlatStep[],
   scope: 'forward' | 'rollback' = 'forward',
 ): StepDepGraph {
-  const labels = flat.map((f) => f.label);
   return buildStepDepGraph(
     flat.map((f) =>
       f.authoredName ? { ...f.step, name: f.authoredName } : f.step,
     ),
-    scope === 'rollback'
-      ? { scopeOf: (k) => parentLabel(labels[k]) }
-      : nestedScopes(labels),
+    {
+      labels: flat.map((f) => f.label),
+      mode: scope === 'rollback' ? 'siblings' : 'nested',
+    },
   );
 }
 

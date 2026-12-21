@@ -22,7 +22,7 @@ import {
   isShellcheckAvailable,
   lintOperationCommands,
 } from '../shell-lint';
-import { operationNeedsIssues } from '../step-deps';
+import { type DepIssue, operationNeedsIssues } from '../step-deps';
 import {
   capturedVariableNames,
   duplicateStepIds,
@@ -86,6 +86,17 @@ const existing = (
   ...extra,
 });
 
+/** One `needs` analysis per operation, shared by every `deps/*` rule. */
+const needsIssuesCache = new WeakMap<object, DepIssue[]>();
+function needsIssuesOf(operation: Parameters<typeof operationNeedsIssues>[0]) {
+  let issues = needsIssuesCache.get(operation);
+  if (!issues) {
+    issues = operationNeedsIssues(operation);
+    needsIssuesCache.set(operation, issues);
+  }
+  return issues;
+}
+
 const depsRule = (
   kind: string,
   tier: Tier,
@@ -99,7 +110,7 @@ const depsRule = (
     severity,
     what,
     (ctx) =>
-      operationNeedsIssues(ctx.operation)
+      needsIssuesOf(ctx.operation)
         .filter((i) => i.kind === kind)
         .map((i) => ({
           message: i.message,

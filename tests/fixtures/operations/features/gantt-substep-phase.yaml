@@ -1,0 +1,22 @@
+name: Gantt sub-step phase
+version: 1.0.0
+description: A sub-step is drawn in the phase of its top-level step
+environments:
+  - name: staging
+    description: Staging environment
+steps:
+  - name: Check web-server
+    phase: preflight
+    instruction: Check web-server
+    timeline: "2026-01-01 00:00, 10m"
+    sub_steps:
+      - name: Child without phase
+        instruction: Look at the pods
+        timeline: "2026-01-01 00:10, 5m"
+      - name: Child with postflight
+        phase: postflight
+        instruction: Look at the logs
+        timeline: "2026-01-01 00:15, 5m"
+  - name: Deploy web-server
+    instruction: Deploy
+    timeline: "2026-01-01 00:20, 10m"

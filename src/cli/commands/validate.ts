@@ -32,7 +32,9 @@ import {
 import { operationNeedsIssues } from '../../lib/step-deps';
 import {
   capturedVariableNames,
+  describeFlatStep,
   duplicateStepIds,
+  type FlatStepTree,
   flattenStepTree,
   formatDuplicateStepId,
   walkOperationSteps,
@@ -49,7 +51,7 @@ import {
  * `7` or `7 (3 top-level)`: every step of the tree, as the run banner and
  * `generate docs` count them, plus the top level when sub-steps add to it.
  */
-export function stepCountLine(steps: Step[]): string {
+function stepCountLine(steps: Step[]): string {
   const all = flattenStepTree(steps).steps.length;
   return all === steps.length ? `${all}` : `${all} (${steps.length} top-level)`;
 }
@@ -117,21 +119,25 @@ export class OperationValidator {
         result.warnings.push(warning);
       }
 
-      // Additional validations
-      this.validateOperationStructure(operation, result, options);
+      // Additional validations. Per-step checks walk every step of the
+      // tree, labelled like the manual (`2.1`): a check that looks at
+      // top-level steps only lets a sub-step through unchecked
+      // (tests/parity/step-position-parity.test.ts).
+      const flat = flattenStepTree(operation.steps);
+      this.validateOperationStructure(operation, flat, result, options);
       this.validateEnvironments(operation, result, options);
-      this.validateSteps(operation, result, options);
+      this.validateSteps(operation, flat, result, options);
       const runConfig = lintRunConfig(operation);
       result.errors.push(...runConfig.errors);
       result.warnings.push(...runConfig.warnings);
-      this.validateVariables(operation, result, options);
+      this.validateVariables(operation, flat, result);
       this.validateExpectRegex(operation, result, options);
       this.validateExpectShellVars(operation, result);
       this.validateConditions(operation, filePath, result);
       this.validateCommandLint(operation, filePath, result);
 
       if (options.strict) {
-        this.strictValidation(operation, result, options);
+        this.strictValidation(operation, flat, result);
       }
 
       if (options.env) {
@@ -208,6 +214,7 @@ export class OperationValidator {
 
   private validateOperationStructure(
     operation: Operation,
+    flat: FlatStepTree,
     result: ValidationResult,
     options: ValidationOptions,
   ): void {
@@ -247,11 +254,7 @@ export class OperationValidator {
       }
 
       // Every step of the tree: a sub-step's approval counts the same.
-      if (
-        flattenStepTree(operation.steps).steps.some(
-          (step) => step.approval?.required,
-        )
-      ) {
+      if (flat.steps.some((step) => step.approval?.required)) {
         result.warnings.push(
           'Emergency operations typically should not require approvals',
         );
@@ -301,6 +304,7 @@ export class OperationValidator {
 
   private validateSteps(
     operation: Operation,
+    flat: FlatStepTree,
     result: ValidationResult,
     _options: ValidationOptions,
   ): void {
@@ -332,12 +336,8 @@ export class OperationValidator {
       }
     }
 
-    // Every step of the tree, labelled like the manual (`2.1`): a check
-    // that looks at top-level steps only lets a sub-step through unchecked
-    // (tests/parity/step-position-parity.test.ts).
-    const flat = flattenStepTree(operation.steps);
     flat.steps.forEach((step, k) => {
-      const where = `Step ${flat.labels[k]} (${step.name})`;
+      const where = describeFlatStep(flat, k);
 
       // Note: Basic step type validation (command/instruction requirements) is now handled by JSON schema
 
@@ -384,8 +384,8 @@ export class OperationValidator {
 
   private validateVariables(
     operation: Operation,
+    flat: FlatStepTree,
     result: ValidationResult,
-    _options: ValidationOptions,
   ): void {
     // Plain ${variable} references only — shell parameter expansions
     // (${X:?}, ${X:-default}, …) are shell constructs, not operation vars.
@@ -401,7 +401,7 @@ export class OperationValidator {
     // Collect variable references from steps, sub-steps included. A step's
     // own `variables:` are defined for that step, so they are not reported
     // as missing.
-    const allSteps = flattenStepTree(operation.steps).steps;
+    const allSteps = flat.steps;
     const usedVariables = new Set<string>();
     for (const step of allSteps) {
       const own = new Set(Object.keys(step.variables ?? {}));
@@ -487,8 +487,8 @@ export class OperationValidator {
 
   private strictValidation(
     operation: Operation,
+    flat: FlatStepTree,
     result: ValidationResult,
-    _options: ValidationOptions,
   ): void {
     // Strict mode additional checks
     if (!operation.rollback) {
@@ -498,18 +498,14 @@ export class OperationValidator {
     }
 
     // Sub-steps count: a group step usually carries no evidence itself.
-    const requiresEvidence = (steps: Step[] | undefined): boolean =>
-      (steps ?? []).some(
-        (s) => !!s.evidence?.required || requiresEvidence(s.sub_steps),
-      );
-    if (!requiresEvidence(operation.steps)) {
+    if (!flat.steps.some((s) => s.evidence?.required)) {
       result.warnings.push(
         'No steps require evidence collection (recommended for audit trails)',
       );
     }
 
     // Check for hardcoded values that should be variables
-    for (const step of flattenStepTree(operation.steps).steps) {
+    for (const step of flat.steps) {
       if (
         step.command?.includes('prod') ||
         step.instruction?.includes('prod')
@@ -673,13 +669,7 @@ const validateCommand = new Command('validate')
     '--lint',
     'Lint step commands/scripts with shellcheck (skipped if not installed)',
   )
-  .action(async (file: string, local: ValidationOptions, command: Command) => {
-    // The root program declares `-v, --verbose` too, and Commander gives a
-    // shared flag to the parent: read it with the globals.
-    const options: ValidationOptions = {
-      ...local,
-      verbose: local.verbose ?? command.optsWithGlobals().verbose,
-    };
+  .action(async (file: string, options: ValidationOptions) => {
     const validator = new OperationValidator();
 
     console.log(`🔍 Validating operation: ${file}\n`);

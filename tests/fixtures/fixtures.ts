@@ -119,7 +119,11 @@ export const FIXTURES = {
   needsPrerequisiteChain:
     'tests/fixtures/operations/features/needs-prerequisite-chain.yaml',
   needsFragment: 'tests/fixtures/operations/features/needs-fragment.yaml',
+  ganttSubstepPhase:
+    'tests/fixtures/operations/features/gantt-substep-phase.yaml',
   needsSubstep: 'tests/fixtures/operations/features/needs-substep.yaml',
+  runManifestSubstep:
+    'tests/fixtures/operations/features/run-manifest-substep.yaml',
 
   // Run manifest: operation with explicit step ids
   withStepIds: 'tests/fixtures/operations/features/with-step-ids.yaml',

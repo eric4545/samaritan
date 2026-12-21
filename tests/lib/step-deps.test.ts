@@ -4,14 +4,13 @@ import {
   buildStepDepGraph,
   dependentsOf,
   envExcludedNeeds,
-  flattenStepTree,
-  nestedScopes,
   operationNeedsIssues,
   prerequisitesToRun,
   sortStepsByDependencies,
   unmetNeeds,
   validateStepDeps,
 } from '../../src/lib/step-deps';
+import { flattenStepTree } from '../../src/lib/step-walk';
 import type { Step } from '../../src/models/operation';
 
 function step(partial: Partial<Step> & { name: string }): Step {
@@ -353,10 +352,13 @@ describe('needs on sub-steps (nested scopes)', () => {
       }),
     ]);
     assert.deepStrictEqual(flat.labels, ['1', '2', '2.1', '2.1.1', '2.2']);
-    const scopes = nestedScopes(flat.labels);
-    assert.deepStrictEqual(scopes.lookupOf(3), ['2.1', '2', '']);
-    assert.deepStrictEqual(scopes.containersOf(3), [2, 1]);
-    assert.deepStrictEqual(scopes.lookupOf(0), ['']);
+    const g = buildStepDepGraph(flat.steps, {
+      labels: flat.labels,
+      mode: 'nested',
+    });
+    // B1a (2.1.1) sits in B1 (2.1), which sits in B (2): innermost first.
+    assert.deepStrictEqual(g.containers[3], [2, 1]);
+    assert.deepStrictEqual(g.containers[0], []);
   });
 
   it('a sibling, then an enclosing level: the innermost match wins', () => {
@@ -372,7 +374,10 @@ describe('needs on sub-steps (nested scopes)', () => {
       }),
     ];
     const flat = flattenStepTree(steps);
-    const g = buildStepDepGraph(flat.steps, nestedScopes(flat.labels));
+    const g = buildStepDepGraph(flat.steps, {
+      labels: flat.labels,
+      mode: 'nested',
+    });
     // restart (3.2 = flat 4): its sibling enter (flat 3), not the top-level
     // enter (flat 1), and the top-level prepare (flat 0).
     assert.deepStrictEqual(g.needsListed[4], [3, 0]);
