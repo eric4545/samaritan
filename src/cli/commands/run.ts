@@ -150,6 +150,8 @@ import {
 } from '../../lib/step-actions';
 import {
   buildStepDepGraph,
+  nestedScopes,
+  parentLabel,
   prerequisitesToRun,
   type StepDepGraph,
   unmetNeeds,
@@ -613,29 +615,27 @@ function flattenAndMarkForEnv(
 
 /**
  * Step dependency graph (from `needs`) over a flat walked list: the run's
- * steps or a rollback's entries. The forward flow honors `needs` on
- * TOP-LEVEL steps only (matching validate), so a sub-step's outgoing needs
- * are cleared. A rollback list is scoped like validate scopes it: an entry
- * needs a sibling (same parent label), so the entries of a step's rollback
- * folded into the global rollback still find each other. `needs` names a
- * step as the author wrote it (`Deploy ${APP}`), so the graph matches on the
- * authored name, not the resolved one.
+ * steps or a rollback's entries, scoped exactly as validate scopes them.
+ * Forward flow: every step and sub-step, a ref resolving among its siblings
+ * first, then each enclosing level up to the top-level steps
+ * (`nestedScopes`). A rollback list: an entry needs a sibling (same parent
+ * label), so the entries of a step's rollback folded into the global
+ * rollback still find each other. `needs` names a step as the author wrote
+ * it (`Deploy ${APP}`), so the graph matches on the authored name, not the
+ * resolved one.
  */
 function depGraphOf(
   flat: FlatStep[],
   scope: 'forward' | 'rollback' = 'forward',
 ): StepDepGraph {
-  const parentOf = (label: string) => label.replace(/\.?[^.]+$/, '');
+  const labels = flat.map((f) => f.label);
   return buildStepDepGraph(
-    flat.map((f) => {
-      const authored = f.authoredName
-        ? { ...f.step, name: f.authoredName }
-        : f.step;
-      return scope === 'rollback' || /^\d+$/.test(f.label)
-        ? authored
-        : { ...authored, needs: undefined };
-    }),
-    scope === 'rollback' ? { scopeOf: (k) => parentOf(flat[k].label) } : {},
+    flat.map((f) =>
+      f.authoredName ? { ...f.step, name: f.authoredName } : f.step,
+    ),
+    scope === 'rollback'
+      ? { scopeOf: (k) => parentLabel(labels[k]) }
+      : nestedScopes(labels),
   );
 }
 
@@ -2053,10 +2053,9 @@ class OperationRunner {
     const runStartedAt = persistedStart ? new Date(persistedStart) : new Date();
 
     // Step dependency graph (from `needs`) over the flat step list the loop
-    // iterates. Drives forward-gating and dependents-aware [r] rollback. Built
-    // once; the topology never changes during a run. v1 honors `needs` on
-    // TOP-LEVEL steps only (matching validate), so sub-step entries (labels with
-    // a letter suffix, e.g. "1a") have their outgoing needs cleared here.
+    // iterates, sub-steps included. Drives forward-gating and the nearest
+    // upstream [r] rollback. Built once; the topology never changes during a
+    // run.
     const depGraph = depGraphOf(flatSteps);
     const stepIsCompleted = (idx: number): boolean =>
       executor.getState().steps[idx]?.status === 'completed';

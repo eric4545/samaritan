@@ -1,0 +1,9 @@
+# `restart` needs its sibling `enter-workdir` (this copy's, not the other
+# parent's) and the top-level step `prepare`.
+- name: enter-workdir
+  type: manual
+  command: cd /srv/${SERVICE} && pwd
+- name: restart
+  type: manual
+  needs: [enter-workdir, prepare]
+  command: echo restart ${SERVICE}

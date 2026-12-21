@@ -362,12 +362,25 @@ describe('flow/duplicate-command', () => {
       assert.match(message, /already `needs` it, so remove the copy/);
     });
 
-    it('a sub-step cannot take needs: no needs hint', () => {
+    it('a sub-step can need an earlier step of an enclosing level', () => {
       const [message] = of(
         rule,
         lint([
           derive('Find', { id: 'derive' }),
           s('Section', undefined, { sub_steps: [derive('Again')] }),
+        ]),
+      );
+      assert.match(message, /give this step `needs: \[derive\]`/);
+    });
+
+    it("another parent's sub-step is out of reach: no needs hint", () => {
+      const [message] = of(
+        rule,
+        lint([
+          s('One', undefined, {
+            sub_steps: [derive('Find', { id: 'derive' })],
+          }),
+          s('Two', undefined, { sub_steps: [derive('Again')] }),
         ]),
       );
       assert.match(message, /derive it once and remove the copy/);

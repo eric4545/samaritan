@@ -380,7 +380,12 @@ export const EXISTING_RULES: OperationRule[] = [
     },
   ),
   depsRule('cycle', 1, 'error', 'Steps whose `needs` form a cycle.'),
-  depsRule('self-ref', 1, 'error', 'A step that `needs` itself.'),
+  depsRule(
+    'self-ref',
+    1,
+    'error',
+    'A step that `needs` itself or a step that contains it.',
+  ),
   depsRule('forward-ref', 1, 'error', 'A step that `needs` a later step.'),
   depsRule('unknown-ref', 1, 'error', 'A `needs` entry that names no step.'),
   depsRule(
@@ -400,12 +405,6 @@ export const EXISTING_RULES: OperationRule[] = [
     2,
     'warning',
     'A `needs` entry that matches several steps.',
-  ),
-  depsRule(
-    'sub-step-needs',
-    2,
-    'warning',
-    '`needs` on a sub-step (only top-level `needs` are honoured).',
   ),
   existing(
     'compat/discarded-verify',

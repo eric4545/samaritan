@@ -240,14 +240,6 @@ const SAMPLES: Record<string, Sample> = {
     { name: 'X', type: 'manual' },
     { name: 'C', type: 'manual', needs: ['X'] },
   ]),
-  'deps/sub-step-needs': steps([
-    { name: 'A', type: 'manual' },
-    {
-      name: 'P',
-      type: 'manual',
-      sub_steps: [{ name: 'Q', type: 'manual', needs: ['A'] }],
-    },
-  ]),
   'evidence/results': cmd('x', {
     evidence: { results: { nope: [{ type: 'text', content: 'x' }] } },
   }),

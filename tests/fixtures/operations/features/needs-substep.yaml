@@ -1,0 +1,24 @@
+name: Needs on sub-steps
+version: 1.0.0
+description: A fragment imported as sub-steps twice; its second step needs its sibling and a top-level step
+
+environments:
+  - name: staging
+    description: Staging
+
+steps:
+  - name: prepare
+    type: manual
+    command: echo prepare
+  - name: rotate-web-server
+    type: manual
+    sub_steps:
+      - uses: ./needs-substep/rotate.yaml
+        with:
+          SERVICE: web-server
+  - name: rotate-api-gateway
+    type: manual
+    sub_steps:
+      - uses: ./needs-substep/rotate.yaml
+        with:
+          SERVICE: api-gateway

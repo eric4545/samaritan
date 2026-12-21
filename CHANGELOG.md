@@ -7,6 +7,22 @@ All notable changes to this project are documented here. This project follows
 
 ### Added
 
+- **`needs` on sub-steps is enforced.** From a feature request, reproduced
+  first: the schema documented `needs` on any step, but on a sub-step the
+  field was skipped with one warning. `validate --strict` passed, even for a
+  name that matched no step, and the run had no dependency at all. Now a
+  sub-step's `needs` resolves like a nested scope (its siblings first, then
+  each enclosing level up to the top-level steps; in a `uses:` file, that
+  file's copy first), `validate` errors on it like on a top-level one
+  (unknown, later step, cycle, `when:`-excluded, and new: the step that
+  contains it, as `deps/self-ref`), and the run walks an unmet one first,
+  then comes back, through `resume` too. Example:
+  `examples/needs-substep.yaml`.
+  - The warning and the lint rule `deps/sub-step-needs` are removed. A
+    `lint:` config that names that rule now stops with `unknown rule`:
+    delete the entry.
+  - `flow/duplicate-command` now suggests `needs:` for a sub-step too.
+
 - **`resume` continues a run whose runbook was edited under it.** From a
   feature request, checked against the code first: an edit before the step
   the run stopped on made `resume` refuse, and both ways out lost something

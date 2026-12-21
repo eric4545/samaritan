@@ -356,8 +356,10 @@ numbers; nothing takes the flat position as input) plus `Section :` (parent)
 and `Next : … (N remaining)` (env-filtered steps excluded). The executor
 excludes them from its counts too (`excludeSteps`; `skipStep`/`jumpToStep`/
 `goToStep`/`revisitStep`/`resumeFromIndex` never count an excluded step), see
-`feature-surface.md`. Top-level detection for
-the forward `needs` dep graph is still `/^\d+$/` on the label; a rollback walk
+`feature-surface.md`. The forward `needs` dep graph keeps every step's
+`needs`, sub-steps included, and resolves a ref with `nestedScopes(labels)`
+(siblings first, then each enclosing level up to the top; never a step that
+contains it), exactly as `operationNeedsIssues` validates it. A rollback walk
 uses `depGraphOf(flat, 'rollback')`: every entry keeps its needs and a ref
 resolves among its siblings (same parent label), as validate scopes it.
 

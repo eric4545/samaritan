@@ -306,9 +306,10 @@ export class OperationValidator {
     //  - unknown / self / forward ref, cycle, a dependency `when:` leaves
     //    out of an environment, a rollback entry needing a forward step
     //                                     → errors (can never be satisfied)
-    //  - ambiguous-ref / sub-step-needs   → warnings
+    //  - ambiguous-ref                    → warning
+    // Sub-steps are checked like top-level steps (their `needs` run).
     for (const issue of operationNeedsIssues(operation)) {
-      if (issue.kind === 'ambiguous-ref' || issue.kind === 'sub-step-needs') {
+      if (issue.kind === 'ambiguous-ref') {
         result.warnings.push(issue.message);
       } else {
         result.errors.push(issue.message);

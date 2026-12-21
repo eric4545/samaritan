@@ -119,6 +119,7 @@ export const FIXTURES = {
   needsPrerequisiteChain:
     'tests/fixtures/operations/features/needs-prerequisite-chain.yaml',
   needsFragment: 'tests/fixtures/operations/features/needs-fragment.yaml',
+  needsSubstep: 'tests/fixtures/operations/features/needs-substep.yaml',
 
   // Run manifest: operation with explicit step ids
   withStepIds: 'tests/fixtures/operations/features/with-step-ids.yaml',

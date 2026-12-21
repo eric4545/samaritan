@@ -270,6 +270,110 @@ describe('run: needs runs an unmet prerequisite first, then comes back', () => {
   });
 });
 
+describe('run: needs on a sub-step', () => {
+  // Flat order: 0 prepare (1), 1 rotate-web-server (2), 2 enter-workdir
+  // (2.1), 3 restart (2.2), 4 rotate-api-gateway (3), 5 enter-workdir (3.1),
+  // 6 restart (3.2). Each `restart` needs [enter-workdir, prepare]: its own
+  // sibling, then the top-level step.
+  let dir: string;
+  let home: string;
+  let op: string;
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'samaritan-needs-sub-'));
+    home = mkdtempSync(join(tmpdir(), 'samaritan-needs-sub-home-'));
+    op = join(dir, 'op.yaml');
+    copyFileSync(getFixturePath('needsSubstep'), op);
+    cpSync(
+      'tests/fixtures/operations/features/needs-substep',
+      join(dir, 'needs-substep'),
+      { recursive: true },
+    );
+  });
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  it('a sub-step walks its sibling and the top-level step it needs, then comes back', async () => {
+    // Gate: Enter → 2.1 ↵ → back on 2.2 (still needs 1) → 1 ↵ → back on 2.2
+    // ↵ → 3 (section) → 3.1 ↵ → 3.2 ↵ (its needs completed: no gate).
+    const out = await runSequenced(
+      ['run', op, '--env', 'staging', '--from-step', '2.2'],
+      ['', '', '', '', '', '', '', ''],
+      home,
+    );
+    assert.ok(
+      out.includes(
+        'This step needs: Step 1: prepare (skipped), Step 2.1: enter-workdir (skipped)',
+      ),
+      out.slice(-3000),
+    );
+    assert.ok(
+      out.includes(
+        'Running Step 2.1: enter-workdir first. Step 2.2: restart comes next.',
+      ),
+      out,
+    );
+    assert.ok(out.includes('Back at Step 2.2: restart.'), out);
+    assert.strictEqual(
+      (out.match(/Start anyway\?/g) ?? []).length,
+      1,
+      'asked once',
+    );
+
+    const { events, report } = runArtifacts(dir);
+    const order = events
+      .filter((e) => e.type === 'step_start' && !e.context)
+      .map((e) => e.step);
+    // The sibling first (listed first), then the top-level step, then back.
+    assert.deepStrictEqual(order.slice(0, 3), [2, 0, 3], String(order));
+    // Run-once: Step 3.2 needs prepare too; it completed, so not again.
+    assert.strictEqual(startsOf(events, 0), 1);
+    assert.strictEqual(startsOf(events, 2), 1, "2.2 used 2.1, not 3.1's copy");
+    assert.ok(order.includes(6), String(order));
+    assert.ok(
+      report.includes(
+        '- ⛓ Its needs ran first: Step 2.1: enter-workdir, Step 1: prepare',
+      ),
+      report,
+    );
+    assert.ok(
+      report.includes('- ⛓ Run first: Step 2.2: restart needs it'),
+      report,
+    );
+  });
+
+  it('abort on the sibling prerequisite → resume runs it, then comes back to the sub-step', async () => {
+    await runSequenced(
+      ['run', op, '--env', 'staging', '--from-step', '2.2'],
+      ['', 'q', 'y'],
+      home,
+    );
+    const { id } = runArtifacts(dir);
+    const out = await runSequenced(
+      ['resume', id],
+      ['', '', '', '', '', '', ''],
+      home,
+    );
+    assert.ok(
+      out.includes('Resuming at Step 2.1: enter-workdir'),
+      out.slice(0, 2000),
+    );
+    assert.ok(
+      out.includes('Then back to Step 2.2: restart (it needs this step).'),
+      out.slice(0, 2000),
+    );
+    assert.ok(out.includes('Back at Step 2.2: restart.'), out);
+    const { events } = runArtifacts(dir);
+    assert.strictEqual(
+      events.filter((e) => e.action === 'needs_goto').length,
+      2,
+      '2.1 before the abort, then 1 after the resume',
+    );
+  });
+});
+
 describe('run: needs inside a rollback list', () => {
   let dir: string;
   let home: string;

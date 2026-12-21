@@ -4,6 +4,8 @@ import {
   buildStepDepGraph,
   dependentsOf,
   envExcludedNeeds,
+  flattenStepTree,
+  nestedScopes,
   operationNeedsIssues,
   prerequisitesToRun,
   sortStepsByDependencies,
@@ -83,16 +85,6 @@ describe('validateStepDeps', () => {
       step({ name: 'C', id: 'c', needs: ['b'] }),
     ]);
     assert.ok(issues.some((i) => i.kind === 'cycle'));
-  });
-
-  it('flags sub-step needs as ignored', () => {
-    const issues = validateStepDeps([
-      step({
-        name: 'Parent',
-        sub_steps: [step({ name: 'Child', needs: ['x'] })],
-      }),
-    ]);
-    assert.ok(issues.some((i) => i.kind === 'sub-step-needs'));
   });
 
   it('flags ambiguous refs (duplicate-named unrelated steps)', () => {
@@ -339,5 +331,159 @@ describe('needs: operationNeedsIssues (rollback lists)', () => {
     assert.ok(kinds.has('forward-ref'));
     assert.ok(kinds.has('cycle'));
     assert.ok(kinds.has('unknown-ref'));
+  });
+});
+
+describe('needs on sub-steps (nested scopes)', () => {
+  const issuesOf = (steps: Step[], environments?: Array<{ name: string }>) =>
+    operationNeedsIssues({
+      steps,
+      environments: environments as never,
+    }).map((i) => `${i.kind}: ${i.message}`);
+
+  it('flattens a tree with the manual labels', () => {
+    const flat = flattenStepTree([
+      step({ name: 'A' }),
+      step({
+        name: 'B',
+        sub_steps: [
+          step({ name: 'B1', sub_steps: [step({ name: 'B1a' })] }),
+          step({ name: 'B2' }),
+        ],
+      }),
+    ]);
+    assert.deepStrictEqual(flat.labels, ['1', '2', '2.1', '2.1.1', '2.2']);
+    const scopes = nestedScopes(flat.labels);
+    assert.deepStrictEqual(scopes.lookupOf(3), ['2.1', '2', '']);
+    assert.deepStrictEqual(scopes.containersOf(3), [2, 1]);
+    assert.deepStrictEqual(scopes.lookupOf(0), ['']);
+  });
+
+  it('a sibling, then an enclosing level: the innermost match wins', () => {
+    const steps = [
+      step({ name: 'prepare' }),
+      step({ name: 'enter' }),
+      step({
+        name: 'Rotate',
+        sub_steps: [
+          step({ name: 'enter' }),
+          step({ name: 'restart', needs: ['enter', 'prepare'] }),
+        ],
+      }),
+    ];
+    const flat = flattenStepTree(steps);
+    const g = buildStepDepGraph(flat.steps, nestedScopes(flat.labels));
+    // restart (3.2 = flat 4): its sibling enter (flat 3), not the top-level
+    // enter (flat 1), and the top-level prepare (flat 0).
+    assert.deepStrictEqual(g.needsListed[4], [3, 0]);
+    assert.deepStrictEqual(issuesOf(steps), []);
+  });
+
+  it('a sub-step ref that names no step is an unknown-ref error', () => {
+    assert.deepStrictEqual(
+      issuesOf([
+        step({
+          name: 'outer',
+          sub_steps: [
+            step({ name: 'alpha' }),
+            step({ name: 'beta', needs: ['does-not-exist'] }),
+          ],
+        }),
+      ]),
+      [
+        "unknown-ref: Step 1.2 (beta): dependency 'does-not-exist' not found among step names or IDs",
+      ],
+    );
+  });
+
+  it('a later sibling is a forward-ref; a sibling cycle is a cycle', () => {
+    const forward = issuesOf([
+      step({
+        name: 'outer',
+        sub_steps: [
+          step({ name: 'alpha', needs: ['beta'] }),
+          step({ name: 'beta' }),
+        ],
+      }),
+    ]);
+    assert.deepStrictEqual(forward, [
+      'forward-ref: Step 1.1 (alpha): depends on a later step (Step 1.2 (beta)); dependencies must come earlier',
+    ]);
+    const cycle = issuesOf([
+      step({
+        name: 'outer',
+        sub_steps: [
+          step({ name: 'alpha', needs: ['beta'] }),
+          step({ name: 'beta', needs: ['alpha'] }),
+        ],
+      }),
+    ]);
+    assert.ok(
+      cycle.includes('cycle: Step 1.1 (alpha): part of a dependency cycle'),
+      cycle.join('\n'),
+    );
+  });
+
+  it('a sub-step that needs the step containing it is a self-ref', () => {
+    assert.deepStrictEqual(
+      issuesOf([
+        step({
+          name: 'outer',
+          sub_steps: [step({ name: 'inner', needs: ['outer'] })],
+        }),
+      ]),
+      [
+        "self-ref: Step 1.1 (inner): cannot depend on 'outer', Step 1 (outer), which contains it",
+      ],
+    );
+  });
+
+  it("a top-level step still cannot name another step's sub-step", () => {
+    assert.deepStrictEqual(
+      issuesOf([
+        step({ name: 'outer', sub_steps: [step({ name: 'inner' })] }),
+        step({ name: 'after', needs: ['inner'] }),
+      ]),
+      [
+        "unknown-ref: Step 2 (after): dependency 'inner' not found among step names or IDs",
+      ],
+    );
+  });
+
+  it('env-excluded applies to a sub-step need (sibling or outer level)', () => {
+    const issues = issuesOf(
+      [
+        step({
+          name: 'deploy',
+          sub_steps: [step({ name: 'switch', needs: ['prepare'] })],
+        }),
+        step({ name: 'prepare', when: ['production'] }),
+      ],
+      [{ name: 'staging' }, { name: 'production' }],
+    );
+    // prepare comes later (also a forward-ref); staging leaves it out.
+    assert.ok(
+      issues.some((i) =>
+        i.startsWith(
+          "env-excluded: [staging] Step 1.1 (switch): needs 'prepare'",
+        ),
+      ),
+      issues.join('\n'),
+    );
+    const sibling = issuesOf(
+      [
+        step({
+          name: 'deploy',
+          sub_steps: [
+            step({ name: 'warm-cache', when: ['production'] }),
+            step({ name: 'switch', needs: ['warm-cache'] }),
+          ],
+        }),
+      ],
+      [{ name: 'staging' }, { name: 'production' }],
+    );
+    assert.deepStrictEqual(sibling, [
+      "env-excluded: [staging] Step 1.2 (switch): needs 'warm-cache', which does not run in staging (when: [production])",
+    ]);
   });
 });

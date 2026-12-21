@@ -378,7 +378,7 @@
                 "type": "boolean"
               },
               "needs": {
-                "description": "Earlier steps this one depends on, by name or `id` (top-level steps; in a `uses:` file, that file's steps first). Before the step starts, a run walks each need that has not completed in this run first (asked once; `y` starts without it), then comes back; a completed need is never run again. `validate` errors on a name that matches no step, a later step, a cycle, or a step `when:` leaves out of an environment this step runs in. The global rollback undoes in reverse dependency order.",
+                "description": "Earlier steps this one depends on, by name or `id`: the step's siblings first, then each enclosing level up to the top-level steps (a sub-step can need an earlier sibling or an earlier top-level step; never the step that contains it). In a `uses:` file, that file's steps first. Before the step starts, a run walks each need that has not completed in this run first (asked once; `y` starts without it), then comes back; a completed need is never run again. `validate` errors on a name that matches no step, a later step, a cycle, or a step `when:` leaves out of an environment this step runs in. The global rollback undoes in reverse dependency order.",
                 "type": "array",
                 "items": {
                   "type": "string"

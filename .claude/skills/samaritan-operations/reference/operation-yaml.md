@@ -191,7 +191,10 @@ steps:
 
 `needs: [<id-or-name>, …]` references earlier steps by `id` or `name` (a
 foreach step is matched by its original authored name → all expanded instances).
-Forward flow: top-level steps only (sub-step `needs` is ignored with a warning).
+Forward flow: every step, sub-steps too. A name resolves like a nested scope:
+siblings first, then each enclosing level up to the top-level steps (first
+level with a match wins); a top-level step cannot name a sub-step, and a step
+needing the step that contains it is a self-ref error.
 A step from a `uses:` file resolves inside its own copy of the file first, then
 in the importing operation. Rollback entries `needs` entries of the SAME list
 (a step's `rollback:`, `rollback.steps:`, an entry's `sub_steps:`), never a
