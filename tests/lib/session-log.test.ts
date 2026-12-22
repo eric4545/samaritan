@@ -1,10 +1,17 @@
 import assert from 'node:assert';
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  appendFileSync,
+  existsSync,
+  mkdtempSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { after, describe, it } from 'node:test';
 import {
   buildStepRecords,
+  createEventLogReader,
   foldEvents,
   readEvents,
   type SessionEvent,
@@ -702,5 +709,51 @@ describe('foldEvents: notes from the needs gate', () => {
     assert.deepStrictEqual(rollbacks[0].commands.at(-1)?.notes, [
       '⛓ Its needs ran first: Rollback 1: derive',
     ]);
+  });
+});
+
+describe('createEventLogReader', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'sam-log-reader-'));
+  after(() => rmSync(dir, { recursive: true, force: true }));
+
+  it('reads what was appended, and always equals readEvents', () => {
+    const log = join(dir, 'events.jsonl');
+    const read = createEventLogReader(log);
+    assert.deepStrictEqual(read(), [], 'no log yet');
+    writeFileSync(log, '');
+    for (const name of ['Deploy web-server', 'Vérifier ✅', 'Done']) {
+      appendFileSync(
+        log,
+        `${JSON.stringify(ev({ type: 'step_start', step: 0, name }))}\n`,
+      );
+      assert.deepStrictEqual(read(), readEvents(log));
+    }
+    appendFileSync(log, 'not json\n');
+    assert.strictEqual(read().length, 3);
+  });
+
+  it('waits for the rest of a half-written line', () => {
+    const log = join(dir, 'partial.jsonl');
+    const line = JSON.stringify(ev({ type: 'step_start', name: '✅ é' }));
+    const bytes = Buffer.from(`${line}\n`);
+    const read = createEventLogReader(log);
+    const cut = bytes.indexOf(Buffer.from('✅')) + 1; // inside a character
+    writeFileSync(log, bytes.subarray(0, cut));
+    assert.deepStrictEqual(read(), []);
+    appendFileSync(log, bytes.subarray(cut));
+    assert.deepStrictEqual(read(), readEvents(log));
+    assert.strictEqual(read().length, 1);
+  });
+
+  it('applies a runbook reconcile appended later', () => {
+    const log = join(dir, 'reconcile.jsonl');
+    const add = (e: SessionEvent) =>
+      appendFileSync(log, `${JSON.stringify(e)}\n`);
+    const read = createEventLogReader(log);
+    add(ev({ type: 'step_start', step: 0, name: 'Deploy' }));
+    assert.strictEqual(read()[0].step, 0);
+    add(ev({ type: 'runbook_reconciled', map: [1], steps: [] }));
+    assert.strictEqual(read()[0].step, 1);
+    assert.deepStrictEqual(read(), readEvents(log));
   });
 });

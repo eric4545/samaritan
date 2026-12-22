@@ -253,7 +253,7 @@ samaritan report merge <alice-session-id> <bob-session-id> --format html -o merg
 | Any other file (log, video, …) | A link, relative to where the report is written, as in Markdown |
 | Text, output, URLs | As in Markdown |
 
-The headings, the "Steps at a glance" table and every section are the Markdown report's. The file loads nothing from anywhere (no script, stylesheet or font from the network), so it opens offline from a ticket attachment. Everything in it is escaped: a note or captured output that contains HTML shows as text. An embedded image takes about 4/3 of its file size (base64). There is no PDF format: open the HTML in a browser and print to PDF.
+The headings, the "Steps at a glance" table and every section are the Markdown report's. On top of that, the table links to each step, each step shows its outcome in words and color, a wide screen lists the steps at the side, and long output scrolls in its block (printing or saving as PDF shows all of it). The file loads nothing from anywhere (no script, stylesheet or font from the network), so it opens offline from a ticket attachment. Everything in it is escaped: a note or captured output that contains HTML shows as text. An embedded image takes about 4/3 of its file size (base64). There is no PDF format: open the HTML in a browser and print to PDF.
 
 `resume` has no `--report`: after a resumed run, render the HTML from that run's `events.jsonl` with `samaritan report`.
 

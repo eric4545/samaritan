@@ -51,9 +51,10 @@ export interface CaptureBackend {
   /**
    * Optional: paste a command into the pane WITHOUT executing it (no Enter).
    * Only backends bound to a writable tmux pane implement this; sidecar send is
-   * operator-triggered (the `[p]` action), never automatic.
+   * operator-triggered (the `[p]` action), never automatic. False when nothing
+   * was pasted (the pane is gone, tmux refused): the caller must say so.
    */
-  pasteCommand?(sessionName: string, command: string): void;
+  pasteCommand?(sessionName: string, command: string): boolean;
   /**
    * Optional: the pane's state (id, mode/sync/input flags, foreground program,
    * cursor + cursor row) for the `[y]` Enter guard (`pane-enter-guard.ts`).

@@ -7,6 +7,18 @@ All notable changes to this project are documented here. This project follows
 
 ### Added
 
+- **The sidecar shows how long a command has run.** The `⏳ Running…` line
+  counts up in place and says how long the output has been quiet
+  (`· 1m 05s · no output for 4s`), `✔  Finished.` says how long it took, and
+  a wait of 10 s or more rings the terminal bell (tmux marks the window).
+- **Easier to read reports.** The summary names the steps marked done with a
+  failed verify or without running their command (`⚠️ Needs a look: …`), and
+  a resumed run says how long it was open besides the time from start to end.
+  The HTML report links "Steps at a glance" to each step, shows every step as
+  a card with its outcome in words and color, lists the steps beside the
+  report on a wide screen, and scrolls long output on screen while printing
+  it in full.
+
 - **`needs` on sub-steps is enforced.** From a feature request, reproduced
   first: the schema documented `needs` on any step, but on a sub-step the
   field was skipped with one warning. `validate --strict` passed, even for a
@@ -465,6 +477,17 @@ All notable changes to this project are documented here. This project follows
 
 ### Changed
 
+- **A sidecar run with `sessions:` starts much faster.** Sessions were opened
+  and waited for one after the other, and a prompt that does not end in
+  `$ # % > ❯` (or has a right-hand part) waited out 10 s, twice for a session
+  with `env`. They now start together and any prompt that holds still counts.
+  Two sessions with a custom prompt and `env`: 40 s before, 1 s now. A login
+  that asks for a password or a host key is reported at once, and the
+  session's `env` is no longer typed into that question.
+- **Long runs stay fast.** Progress is saved from the newly appended events
+  instead of re-reading the whole log after every step, verify reads only the
+  new part of the pane capture, and a pane check is one tmux call, not two.
+
 - **An `if:` that does not parse is now a `validate` error.** Before, any
   text was accepted and the step ran anyway. Also errors: a `steps.<id>`
   that names no step or a later one, `=` instead of `==`, a bare `${VAR}`
@@ -608,6 +631,24 @@ All notable changes to this project are documented here. This project follows
   put them back in their natural order.
 
 ### Fixed
+
+- **`[p]` / `[!]` changed a command that ends in `;`.** tmux takes a final
+  `;` in an argument as its own separator, so `find … -exec ls {} \;` was
+  pasted as `… {} ;` and failed. A command over ~16 KB was not pasted at all.
+  Commands now reach tmux on stdin. The non-sidecar send had the same `;`
+  problem.
+- **`[p]` said "Pasted into …" when nothing was.** With the pane closed, or
+  tmux refusing the paste, it now says `Nothing pasted` and records nothing.
+- **`[t]` on samaritan's own pane lost the current capture.** The pick was
+  refused after the working capture had been closed, so the next `[v]`
+  failed on empty output.
+- **Two runs pasting at the same moment** shared one tmux buffer; each
+  process now has its own.
+- **Reports with multi-line commands or backticks.** A multi-line command is
+  a code block (it was an inline span running over several lines), and a
+  ``` in captured output no longer ends its block early.
+- **A session file is replaced in one step**, so a run killed while saving
+  can still be resumed.
 
 - **A sub-step sees its parent's `variables:`.** A sub-step is a step
   inside another one, but its `${NODE}` stayed literal in every manual

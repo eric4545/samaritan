@@ -738,3 +738,116 @@ describe('renderReport — approvals that stop the run', () => {
     );
   });
 });
+
+describe('renderReport — commands and output that hold backticks or lines', () => {
+  const run = (command: string, output = 'ok') =>
+    render([
+      ev({ type: 'session_start', op: 'op.yaml' }),
+      ev({ type: 'step_start', step: 0, name: 'Run' }),
+      ev({ type: 'command_displayed', session: 'web', command }),
+      ev({
+        type: 'assert_result',
+        pass: true,
+        output,
+        checks: [{ pass: true, expected: 'ok', type: 'contains' }],
+      }),
+      ev({ type: 'step_complete', step: 0 }),
+      ev({ type: 'session_end', status: 'completed' }),
+    ]);
+
+  it('renders a multi-line command as a code block', () => {
+    assert.ok(
+      run('echo a \\\n  && echo b\n').includes(
+        '**Command (run by operator)**:\n\n```bash\necho a \\\n  && echo b\n```\n',
+      ),
+    );
+  });
+
+  it('keeps a one-line command inline, whatever backticks it holds', () => {
+    assert.ok(run('ls').includes('**Command (run by operator)**: `ls`'));
+    assert.ok(run('echo `date` x').includes('``echo `date` x``'));
+  });
+
+  it('a ``` in the output does not end the block', () => {
+    const md = run('ls', '```\nhealth ok\n```');
+    assert.ok(md.includes('  ````\n  ```\n  health ok\n  ```\n  ````'), md);
+  });
+
+  it('nests a multi-line rollback command under its entry', () => {
+    const tag = { step: 0, context: 'rollback', index: 0 };
+    const md = render([
+      ev({ type: 'session_start', op: 'op.yaml' }),
+      ev({ type: 'step_start', step: 0, name: 'Deploy' }),
+      ev({ type: 'rollback_start', triggered_by: 'alice', ...tag }),
+      ev({
+        type: 'step_start',
+        label: '1',
+        name: 'Undo',
+        command: 'echo a\necho b',
+        ...tag,
+      }),
+      ev({ type: 'step_complete', ...tag }),
+    ]);
+    assert.ok(
+      md.includes(
+        ': 1 Undo — command:\n\n  ```bash\n  echo a\n  echo b\n  ```',
+      ),
+      md,
+    );
+  });
+});
+
+describe('renderReport — summary', () => {
+  const at = (time: string, partial: Parameters<typeof ev>[0]) =>
+    ev({ ts: `2026-01-0${time}.000Z`, ...partial });
+
+  it('a resumed run says how long it was open, not only start to end', () => {
+    const md = render([
+      at('1T18:00:00', { type: 'session_start', op: 'op.yaml' }),
+      at('1T18:10:00', { type: 'session_end', status: 'cancelled' }),
+      // Written by `resume` right before its own start: not run time.
+      at('2T08:59:00', { type: 'runbook_reconciled', map: [], steps: [] }),
+      at('2T09:00:00', { type: 'session_start', op: 'op.yaml' }),
+      at('2T09:05:00', { type: 'session_end', status: 'completed' }),
+    ]);
+    assert.ok(
+      md.includes(
+        '- Duration: 15m 0s active (15h 5m 0s from start to end, resumed once)',
+      ),
+      md,
+    );
+  });
+
+  it('a run in one go keeps the plain duration', () => {
+    const md = render([
+      at('1T18:00:00', { type: 'session_start', op: 'op.yaml' }),
+      at('1T18:10:00', { type: 'session_end', status: 'completed' }),
+    ]);
+    assert.ok(md.includes('- Duration: 10m 0s\n'), md);
+    assert.ok(!md.includes('Needs a look'), md);
+  });
+
+  it('names the steps marked done against their own check', () => {
+    const failed = { pass: false, expected: 'ok', type: 'contains' };
+    const md = render([
+      ev({ type: 'session_start', op: 'op.yaml' }),
+      ev({ type: 'step_start', step: 0, name: 'Deploy' }),
+      ev({ type: 'assert_result', pass: false, checks: [failed] }),
+      ev({ type: 'step_complete', step: 0 }),
+      ev({ type: 'step_start', step: 1, name: 'Check' }),
+      ev({ type: 'user_input', action: 'done_without_run' }),
+      ev({ type: 'step_complete', step: 1 }),
+      ev({ type: 'step_start', step: 2, name: 'Accepted' }),
+      ev({ type: 'assert_result', pass: false, checks: [failed] }),
+      ev({ type: 'user_input', action: 'override', actor: 'alice' }),
+      ev({ type: 'step_complete', step: 2 }),
+    ]);
+    assert.ok(
+      md.includes(
+        '- ⚠️ Needs a look: Step 1 (done with a failed verify); Step 2 (done without running its command)\n',
+      ),
+      md,
+    );
+    assert.ok(md.includes('- Verification overridden: Step 3'), md);
+  });
+});

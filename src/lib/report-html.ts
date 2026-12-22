@@ -245,7 +245,7 @@ function indentOf(line: string): number {
  * function with their content dedented, so nested bullets and fenced code
  * under a bullet render in place.
  */
-export function renderBlocks(lines: string[]): string {
+export function renderBlocks(lines: string[], page?: ReportPage): string {
   const out: string[] = [];
   let i = 0;
   while (i < lines.length) {
@@ -277,7 +277,11 @@ export function renderBlocks(lines: string[]): string {
     const heading = line.match(/^(#{1,6}) (.*)$/);
     if (heading) {
       const level = heading[1].length;
-      out.push(`<h${level}>${renderInline(heading[2])}</h${level}>`);
+      out.push(
+        page && level <= 2
+          ? page.heading(level, heading[2])
+          : `<h${level}>${renderInline(heading[2])}</h${level}>`,
+      );
       i++;
       continue;
     }
@@ -301,8 +305,7 @@ export function renderBlocks(lines: string[]): string {
         `<thead><tr>${head.map((c) => `<th>${renderInline(c)}</th>`).join('')}</tr></thead>`,
         '<tbody>',
         ...rows.map(
-          (r) =>
-            `<tr>${r.map((c) => `<td>${renderInline(c)}</td>`).join('')}</tr>`,
+          (r) => page?.row(r) ?? `<tr>${r.map(renderCell).join('')}</tr>`,
         ),
         '</tbody>',
         '</table>',
@@ -343,9 +346,120 @@ export function renderBlocks(lines: string[]): string {
       para.push(lines[i]);
       i++;
     }
-    out.push(`<p>${para.map(renderInline).join('<br>\n')}</p>`);
+    out.push(
+      page?.runLine(para) ?? `<p>${para.map(renderInline).join('<br>\n')}</p>`,
+    );
   }
+  if (page) out.push(page.end());
   return out.join('\n');
+}
+
+const renderCell = (cell: string): string => `<td>${renderInline(cell)}</td>`;
+
+/** How a step went, for its color. The words always say it too. */
+type Tone = 'ok' | 'warn' | 'bad' | 'off';
+
+/** By the icon the report starts an outcome with (`stepOutcome`). */
+function outcomeTone(outcome: string, checked: string): Tone {
+  if (/^(❌|🛑|⛔)/u.test(outcome)) return 'bad';
+  if (/❌|⚠️/u.test(checked)) return 'warn';
+  if (outcome.startsWith('✅')) return 'ok';
+  return outcome.startsWith('↩') ? 'warn' : 'off';
+}
+
+interface PageStep {
+  id: string;
+  number: string;
+  name: string;
+  outcome: string;
+  tone: Tone;
+}
+
+/**
+ * What the HTML page adds to the report's own top-level blocks: an anchor and
+ * the outcome on each step, links to them from "Steps at a glance", and one
+ * section per `##`. It only reads the report's Markdown, so the two formats
+ * cannot disagree, and adds no script: every link is an in-page anchor.
+ */
+interface ReportPage {
+  heading(level: number, text: string): string;
+  /** A row of the step table; undefined for any other table. */
+  row(cells: string[]): string | undefined;
+  /** The `Session: … | Date: … | Status: …` line under the title. */
+  runLine(para: string[]): string | undefined;
+  end(): string;
+  steps(): PageStep[];
+}
+
+const stepId = (number: string): string => `step-${number}`;
+
+function createReportPage(): ReportPage {
+  const steps = new Map<string, PageStep>();
+  let section = '';
+  let titled = false;
+  const close = (): string => (section ? '</section>\n' : '');
+  return {
+    heading(level, text) {
+      if (level === 1) {
+        titled = true;
+        return `<h1>${renderInline(text)}</h1>`;
+      }
+      const before = close();
+      const number = text.match(/^Step (\d+(?:\.\d+)*): /)?.[1];
+      const step = number ? steps.get(number) : undefined;
+      if (step) {
+        section = 'step';
+        return `${before}<section class="step ${step.tone}" id="${step.id}">\n<h2>${renderInline(text)}</h2>\n<p class="outcome"><span class="pill ${step.tone}">${renderInline(step.outcome)}</span> <a href="#steps-at-a-glance">↑ all steps</a></p>`;
+      }
+      section = text.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+      return `${before}<section class="part" id="${section}">\n<h2>${renderInline(text)}</h2>`;
+    },
+    row(cells) {
+      const [number, name, outcome, checked] = cells;
+      if (section !== 'steps-at-a-glance' || !/^\d+(\.\d+)*$/.test(number))
+        return undefined;
+      const tone = outcomeTone(outcome, checked ?? '—');
+      const step: PageStep = {
+        id: stepId(number),
+        number,
+        name,
+        // A step done against its own check says so next to "completed".
+        outcome:
+          tone === 'warn' && checked !== '—'
+            ? `${outcome} · ${checked}`
+            : outcome,
+        tone,
+      };
+      steps.set(number, step);
+      const link = (text: string): string =>
+        `<td><a href="#${step.id}">${renderInline(text)}</a></td>`;
+      return `<tr class="${step.tone}">${link(number)}<td>${renderInline(name)}</td>${cells.slice(2).map(renderCell).join('')}</tr>`;
+    },
+    runLine(para) {
+      if (!titled || section || !para[0].startsWith('Session: '))
+        return undefined;
+      return `<p class="run">${para[0]
+        .split(' | ')
+        .map((part) => `<span class="pill">${renderInline(part)}</span>`)
+        .join(' ')}</p>`;
+    },
+    end: () => close().trimEnd(),
+    steps: () => [...steps.values()],
+  };
+}
+
+/** The step list beside the report on a wide screen; hidden otherwise. */
+function renderStepNav(steps: PageStep[]): string[] {
+  if (steps.length === 0) return [];
+  return [
+    '<nav aria-label="Steps">',
+    '<a href="#summary">Summary</a>',
+    ...steps.map(
+      (s) =>
+        `<a class="${s.tone}" href="#${s.id}">${escapeHtml(s.number)} ${renderInline(s.name).replace(/<\/?a\b[^>]*>/g, '')}</a>`,
+    ),
+    '</nav>',
+  ];
 }
 
 /** A bullet's content: one plain line stays inline, the rest are blocks. */
@@ -368,28 +482,53 @@ function startsBlock(lines: string[], i: number): boolean {
   );
 }
 
-/** Minimal readable styling, light and dark, no external resources. */
+/**
+ * Readable styling, light and dark, no external resources. Long output
+ * scrolls in its block on screen and is printed in full: the PDF of a report
+ * is evidence, nothing may be cut from it.
+ */
 const REPORT_CSS = `
-:root { color-scheme: light dark; --fg: #1f2328; --bg: #ffffff; --muted: #59636e; --border: #d1d9e0; --code-bg: #f6f8fa; --link: #0969da; }
-@media (prefers-color-scheme: dark) { :root { --fg: #e6edf3; --bg: #0d1117; --muted: #9198a1; --border: #3d444d; --code-bg: #151b23; --link: #4493f8; } }
+:root { color-scheme: light dark; --fg: #1f2328; --bg: #ffffff; --muted: #59636e; --border: #d1d9e0; --code-bg: #f6f8fa; --link: #0969da; --ok: #1a7f37; --warn: #9a6700; --bad: #cf222e; --off: #818b98; }
+@media (prefers-color-scheme: dark) { :root { --fg: #e6edf3; --bg: #0d1117; --muted: #9198a1; --border: #3d444d; --code-bg: #151b23; --link: #4493f8; --ok: #3fb950; --warn: #d29922; --bad: #f85149; --off: #656c76; } }
+.ok { --tone: var(--ok); } .warn { --tone: var(--warn); } .bad { --tone: var(--bad); } .off { --tone: var(--off); }
 body { margin: 0; background: var(--bg); color: var(--fg); font: 15px/1.55 -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
 main { max-width: 980px; margin: 0 auto; padding: 24px 16px 48px; }
-h1, h2, h3 { line-height: 1.25; margin: 1.5em 0 0.6em; }
-h1 { font-size: 1.7em; margin-top: 0; padding-bottom: 0.3em; border-bottom: 1px solid var(--border); overflow-wrap: anywhere; }
+nav { display: none; }
+h1, h2, h3 { line-height: 1.25; margin: 1.5em 0 0.6em; overflow-wrap: anywhere; }
+h1 { font-size: 1.7em; margin-top: 0; }
 h2 { font-size: 1.35em; padding-bottom: 0.25em; border-bottom: 1px solid var(--border); }
 h3 { font-size: 1.1em; }
 a { color: var(--link); }
+.pill { display: inline-block; border: 1px solid var(--tone, var(--border)); border-radius: 1em; padding: 0.05em 0.7em; margin: 0 0.25em 0.35em 0; font-size: 0.88em; overflow-wrap: anywhere; }
+.outcome a { font-size: 0.88em; }
+.step { border: 1px solid var(--border); border-left: 4px solid var(--tone); border-radius: 6px; padding: 12px 16px; margin: 1.25em 0; scroll-margin-top: 12px; }
+.step h2 { font-size: 1.15em; margin-top: 0; border-bottom: 0; padding-bottom: 0; }
+.step:target { outline: 2px solid var(--link); }
+.step > hr { display: none; }
+.step > :last-child { margin-bottom: 0; }
+tr[class] td:first-child { border-left: 4px solid var(--tone); white-space: nowrap; }
 code, pre { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.88em; }
 code { background: var(--code-bg); padding: 0.1em 0.35em; border-radius: 4px; overflow-wrap: anywhere; }
-pre { background: var(--code-bg); border: 1px solid var(--border); border-radius: 6px; padding: 12px; overflow-x: auto; }
-pre code { background: none; padding: 0; overflow-wrap: normal; }
+pre { background: var(--code-bg); border: 1px solid var(--border); border-radius: 6px; padding: 12px; overflow: auto; max-height: 28em; }
+pre code { background: none; padding: 0; font-size: 1em; overflow-wrap: normal; }
 table { border-collapse: collapse; display: block; overflow-x: auto; margin: 1em 0; }
 th, td { border: 1px solid var(--border); padding: 6px 10px; text-align: left; vertical-align: top; }
 th { background: var(--code-bg); }
 ul { padding-left: 1.5em; }
 hr { border: 0; border-top: 1px solid var(--border); margin: 2em 0; }
 img { display: block; max-width: 100%; height: auto; margin: 0.5em 0; border: 1px solid var(--border); border-radius: 6px; }
-@media print { pre, img, tr { break-inside: avoid; } }
+@media screen and (min-width: 1280px) {
+  nav { display: block; position: fixed; top: 0; bottom: 0; left: 0; width: 240px; box-sizing: border-box; padding: 24px 12px; overflow-y: auto; border-right: 1px solid var(--border); font-size: 0.88em; }
+  nav a { display: block; padding: 3px 8px; border-left: 3px solid var(--tone, transparent); color: var(--fg); text-decoration: none; overflow-wrap: anywhere; }
+  nav a:hover { background: var(--code-bg); }
+  nav + main { margin-left: max(240px, calc(50% - 490px)); }
+}
+@media print {
+  pre { max-height: none; overflow: visible; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .outcome a { display: none; }
+  img, tr { break-inside: avoid; }
+  h2, .outcome { break-after: avoid; }
+}
 `.trim();
 
 /**
@@ -404,6 +543,8 @@ export function reportMarkdownToHtml(markdown: string): string {
       .find((l) => l.startsWith('# '))
       ?.slice(2)
       .trim() ?? 'Evidence Report';
+  const page = createReportPage();
+  const body = renderBlocks(lines, page);
   return [
     '<!DOCTYPE html>',
     '<html lang="en">',
@@ -415,8 +556,9 @@ export function reportMarkdownToHtml(markdown: string): string {
     `<style>\n${REPORT_CSS}\n</style>`,
     '</head>',
     '<body>',
+    ...renderStepNav(page.steps()),
     '<main>',
-    renderBlocks(lines),
+    body,
     '</main>',
     '</body>',
     '</html>',

@@ -17,6 +17,7 @@ import type {
   PaneOwner,
 } from './capture-backend';
 import type { PaneState } from './pane-enter-guard';
+import { readFileFrom } from './read-file-from';
 import { listUnresolvedVars, resolveVars } from './variable-resolver';
 
 export function isLocalSession(config: SessionConfig | undefined): boolean {
@@ -39,10 +40,20 @@ export function normalizePasteText(command: string): string {
 }
 
 /**
- * Build the two tmux argv arrays used to paste a command into a pane.
+ * This process's own paste buffer. Per process: buffers are shared by the
+ * whole tmux server, so with one name two runs pasting at the same moment
+ * could each paste the other's command.
+ */
+export const PASTE_BUFFER = `samaritan-send-${process.pid}`;
+
+/**
+ * Build the two tmux calls used to paste a command into a pane.
  *
- * `set-buffer -- <command>` stores the WHOLE command (including any embedded
- * newlines) as a single argv element — never split line-by-line. `paste-buffer`
+ * `load-buffer -` reads the WHOLE command (embedded newlines included) from
+ * stdin, never from argv: tmux treats a `;` that ends an argument as its own
+ * command separator, so `set-buffer -- 'find … -exec ls {} \;'` stored
+ * `… {} ;` (and `echo hi;` lost its `;`), and an argument over ~16 KB fails
+ * with "command too long". `paste-buffer`
  * uses `-p` so tmux wraps the paste in bracketed-paste markers: a multi-line
  * command lands at the prompt as ONE atomic block and does NOT execute
  * (bracketed paste suppresses the intermediate newlines' Enter behavior),
@@ -52,24 +63,11 @@ export function normalizePasteText(command: string): string {
 export function buildPasteBufferArgs(
   target: string,
   command: string,
-): { setArgs: string[]; pasteArgs: string[] } {
+): { loadArgs: string[]; input: string; pasteArgs: string[] } {
   return {
-    setArgs: [
-      'set-buffer',
-      '-b',
-      'samaritan-send',
-      '--',
-      normalizePasteText(command),
-    ],
-    pasteArgs: [
-      'paste-buffer',
-      '-d',
-      '-p',
-      '-b',
-      'samaritan-send',
-      '-t',
-      target,
-    ],
+    loadArgs: ['load-buffer', '-b', PASTE_BUFFER, '-'],
+    input: normalizePasteText(command),
+    pasteArgs: ['paste-buffer', '-d', '-p', '-b', PASTE_BUFFER, '-t', target],
   };
 }
 
@@ -77,17 +75,33 @@ export function buildPasteBufferArgs(
  * Paste a command into a tmux pane WITHOUT executing it (no Enter), via a named
  * paste buffer so the operator's own buffers are untouched. Used by the sidecar
  * `[p]` action — the operator reviews the command at their prompt and presses
- * Enter themselves. Never throws: when tmux is unavailable spawnSync returns an
- * error status and this is a no-op.
+ * Enter themselves. Never throws: false when tmux is unavailable or the pane is
+ * gone, so the caller never says "pasted" when nothing was.
  */
-function pasteBufferTo(target: string, command: string): void {
+function pasteBufferTo(target: string, command: string): boolean {
   try {
-    const { setArgs, pasteArgs } = buildPasteBufferArgs(target, command);
-    spawnSync('tmux', setArgs);
-    spawnSync('tmux', pasteArgs);
+    const { loadArgs, input, pasteArgs } = buildPasteBufferArgs(
+      target,
+      command,
+    );
+    if (spawnSync('tmux', loadArgs, { input }).status !== 0) return false;
+    if (spawnSync('tmux', pasteArgs).status === 0) return true;
+    // Not pasted, so `-d` did not delete it: leave no buffer behind.
+    spawnSync('tmux', ['delete-buffer', '-b', PASTE_BUFFER]);
+    return false;
   } catch {
-    // tmux missing or pane gone — best effort, operator can copy/paste instead
+    return false;
   }
+}
+
+/**
+ * `send-keys -l` argv that types `text` exactly as written. Without `-l` a
+ * command that is also a key name (`Up`) is pressed, not typed; a final `;`
+ * is tmux's command separator unless it is escaped.
+ */
+export function buildSendTextArgs(target: string, text: string): string[] {
+  const literal = text.endsWith(';') ? `${text.slice(0, -1)}\\;` : text;
+  return ['send-keys', '-t', target, '-l', '--', literal];
 }
 
 /** Scrollback depth for the screen fallback when the pipe slice is lost. */
@@ -124,37 +138,11 @@ export function capturePaneScreen(
 
 /**
  * Read the line the pane's cursor is on — the shell prompt (plus anything typed
- * after it) once a command has finished. `capture-pane -S y -E y` with the
- * cursor row from `#{cursor_y}`; no `-e`, so no escape sequences. Returns
+ * after it) once a command has finished. No escape sequences. Returns
  * undefined when tmux is unavailable or the target is gone.
  */
 export function capturePaneCursorLine(target: string): string | undefined {
-  try {
-    const pos = spawnSync('tmux', [
-      'display-message',
-      '-p',
-      '-t',
-      target,
-      '#{cursor_y}',
-    ]);
-    if (pos.status !== 0) return undefined;
-    const y = pos.stdout?.toString('utf-8').trim();
-    if (!y || !/^\d+$/.test(y)) return undefined;
-    const line = spawnSync('tmux', [
-      'capture-pane',
-      '-p',
-      '-t',
-      target,
-      '-S',
-      y,
-      '-E',
-      y,
-    ]);
-    if (line.status !== 0) return undefined;
-    return line.stdout?.toString('utf-8').replace(/\n+$/, '');
-  } catch {
-    return undefined;
-  }
+  return readPaneState(target)?.cursorLine;
 }
 
 // `|`-separated (tmux renders a tab as `_`); the free-text program name goes
@@ -173,8 +161,10 @@ const PANE_STATE_FORMAT = [
 
 /**
  * Read the pane state the `[y]` Enter guard checks (`pane-enter-guard.ts`):
- * one `display-message` for the flags + cursor, then the row under that
- * cursor. Undefined when tmux or the pane is gone.
+ * the flags + cursor, then the visible screen, of which the cursor's row is
+ * kept. ONE tmux call for both: it is polled every 150ms while a command
+ * runs, and output printed between two calls would pair a cursor position
+ * with another row. Undefined when tmux or the pane is gone.
  */
 export function readPaneState(target: string): PaneState | undefined {
   try {
@@ -184,24 +174,20 @@ export function readPaneState(target: string): PaneState | undefined {
       '-t',
       target,
       PANE_STATE_FORMAT,
+      ';',
+      'capture-pane',
+      '-p',
+      '-t',
+      target,
     ]);
     if (r.status !== 0) return undefined;
-    const raw = (r.stdout?.toString('utf-8') ?? '').replace(/\n$/, '');
+    const [raw = '', ...screen] = (r.stdout?.toString('utf-8') ?? '').split(
+      '\n',
+    );
     const f = raw.split('|');
     if (f.length < 9 || !f[0].startsWith('%')) return undefined;
     const [x, y, hist] = [f[5], f[6], f[7]].map((n) => Number.parseInt(n, 10));
     if (![x, y, hist].every(Number.isInteger)) return undefined;
-    const line = spawnSync('tmux', [
-      'capture-pane',
-      '-p',
-      '-t',
-      f[0],
-      '-S',
-      String(y),
-      '-E',
-      String(y),
-    ]);
-    if (line.status !== 0) return undefined;
     return {
       paneId: f[0],
       dead: f[1] === '1',
@@ -212,7 +198,7 @@ export function readPaneState(target: string): PaneState | undefined {
       cursorX: x,
       cursorY: y,
       historySize: hist,
-      cursorLine: line.stdout?.toString('utf-8').replace(/\n+$/, '') ?? '',
+      cursorLine: screen[y] ?? '',
     };
   } catch {
     return undefined;
@@ -438,16 +424,15 @@ export class TmuxSession implements CaptureBackend {
 
   send(sessionName: string, command: string, sendEnter = true): void {
     const pane = this.paneFor(sessionName);
-    const args = sendEnter
-      ? ['send-keys', '-t', pane, command, 'Enter']
-      : ['send-keys', '-t', pane, command];
-    spawnSync('tmux', args);
+    // Enter on its own, and only when the text was typed: never a bare Enter.
+    const typed = spawnSync('tmux', buildSendTextArgs(pane, command));
+    if (sendEnter && typed.status === 0)
+      spawnSync('tmux', ['send-keys', '-t', pane, 'Enter']);
   }
 
   /** Paste a command into the pane without executing it (no Enter). */
-  pasteCommand(sessionName: string, command: string): void {
-    const pane = this.paneFor(sessionName);
-    pasteBufferTo(pane, command);
+  pasteCommand(sessionName: string, command: string): boolean {
+    return pasteBufferTo(this.paneFor(sessionName), command);
   }
 
   /** Capture the pane's rendered screen as clean text (no escape sequences). */
@@ -485,8 +470,10 @@ export class TmuxSession implements CaptureBackend {
 
   readOutput(sessionName: string, fromOffset: number): string {
     try {
-      const buf = readFileSync(this.getPipeFilePath(sessionName));
-      return buf.slice(fromOffset).toString('utf-8');
+      return readFileFrom(
+        this.getPipeFilePath(sessionName),
+        fromOffset,
+      ).toString('utf-8');
     } catch {
       return '';
     }
@@ -801,8 +788,7 @@ export class TmuxPaneCapture implements CaptureBackend {
 
   readOutput(_sessionName: string, fromOffset: number): string {
     try {
-      const buf = readFileSync(this.pipeFile);
-      return buf.slice(fromOffset).toString('utf-8');
+      return readFileFrom(this.pipeFile, fromOffset).toString('utf-8');
     } catch {
       return '';
     }
@@ -814,8 +800,8 @@ export class TmuxPaneCapture implements CaptureBackend {
   }
 
   /** Paste a command into the attached pane without executing it (no Enter). */
-  pasteCommand(_sessionName: string, command: string): void {
-    pasteBufferTo(this.pane(), command);
+  pasteCommand(_sessionName: string, command: string): boolean {
+    return pasteBufferTo(this.pane(), command);
   }
 
   /** Capture the attached pane's rendered screen as clean text. */
@@ -890,10 +876,65 @@ export function sanitizeSessionName(name: string): string {
 /**
  * What a freshly opened pane ends with once its shell (or the ssh login) is
  * ready: `$`, `#` (root), `%` (zsh), `>` or `❯`. Only for the bootstrap wait,
- * where the pane holds nothing but a banner and a prompt; `$` alone made every
- * other shell wait out the full timeout, per session.
+ * where it is a shortcut: any other prompt is recognised by holding still
+ * (`freshPaneStatus`).
  */
 export const BOOTSTRAP_PROMPT_PATTERN = '[$#%>❯]\\s*$';
+
+/** A login question ssh (or a PAM module) asks before there is a shell. */
+const LOGIN_QUESTION =
+  /(pass(word|phrase|code)|verification code|one-time|otp|yes\/no).*[:?]\s*$/i;
+
+/** How long the cursor row must hold still before it counts. */
+const PROMPT_SETTLE_MS = 150;
+/** The same for a row that is not a known prompt (`➜`, `λ`, a custom PS1). */
+const UNKNOWN_PROMPT_SETTLE_MS = { local: 400, ssh: 1500 };
+
+/**
+ * What a freshly opened pane is waiting for, from its cursor row (text left
+ * of the cursor, so a right-hand prompt does not hide the real one):
+ * `ready` = a shell prompt, `question` = a login prompt the operator has to
+ * answer, undefined = not there yet. A row that matches no known prompt but
+ * holds still is one too: such shells used to wait out the whole timeout.
+ */
+export function freshPaneStatus(
+  now: Pick<PaneState, 'cursorLine' | 'cursorX'>,
+  stillMs: number,
+  opts: { ssh: boolean; promptPattern?: string },
+): 'ready' | 'question' | undefined {
+  const row = now.cursorLine.slice(0, now.cursorX);
+  if (!row.trim() || stillMs < PROMPT_SETTLE_MS) return undefined;
+  if (LOGIN_QUESTION.test(row)) return 'question';
+  if (new RegExp(opts.promptPattern ?? BOOTSTRAP_PROMPT_PATTERN).test(row))
+    return 'ready';
+  const settle = UNKNOWN_PROMPT_SETTLE_MS[opts.ssh ? 'ssh' : 'local'];
+  return stillMs >= settle ? 'ready' : undefined;
+}
+
+/** Poll a fresh pane until `freshPaneStatus` settles, at most `timeoutMs`. */
+async function waitForFreshPane(
+  pane: string,
+  opts: { ssh: boolean; promptPattern?: string },
+  timeoutMs = 10_000,
+): Promise<'ready' | 'question' | 'timeout'> {
+  const deadline = Date.now() + timeoutMs;
+  let last = '';
+  let since = Date.now();
+  while (Date.now() < deadline) {
+    const now = readPaneState(pane);
+    if (now) {
+      const key = `${now.historySize}:${now.cursorY}:${now.cursorX}:${now.cursorLine}`;
+      if (key !== last) {
+        last = key;
+        since = Date.now();
+      }
+      const status = freshPaneStatus(now, Date.now() - since, opts);
+      if (status) return status;
+    }
+    await sleep(75);
+  }
+  return 'timeout';
+}
 
 /** Create a tmux object detached and return the id of its first pane (`%3`). */
 function createPane(args: string[]): string | undefined {
@@ -1033,6 +1074,11 @@ export interface BootstrapResult {
   adopted: string[];
   /** `sessions:` keys samaritan opened a new window for. */
   created: string[];
+  /**
+   * Keys whose login asks the operator something (a password, a host key):
+   * their `env` is NOT set, it would have been typed into that question.
+   */
+  waitingForLogin: string[];
 }
 
 /**
@@ -1075,6 +1121,8 @@ export async function bootstrapSessions(
   const existing = reused ? listWindowPanes(tmuxName) : new Map();
   const adopted: string[] = [];
   const created: string[] = [];
+  const opened: Array<{ name: string; pane: string; config: SessionConfig }> =
+    [];
 
   for (const [name, config] of Object.entries(sessions)) {
     const windowName = sanitizeSessionName(name);
@@ -1136,36 +1184,35 @@ export async function bootstrapSessions(
       ]);
     }
 
-    // Wait for prompt after connecting
-    await tmuxSession.waitForPrompt(
-      name,
-      10_000,
-      promptPattern ?? BOOTSTRAP_PROMPT_PATTERN,
-    );
-
-    // The session's `env`, set in the pane's shell (after `ssh`, so on the
-    // host the steps run on).
-    const env = Object.entries(config.env ?? {});
-    if (env.length > 0) {
-      for (const [key, value] of env) {
-        spawnSync('tmux', [
-          'send-keys',
-          '-t',
-          pane,
-          '-l',
-          envExportLine(key, String(value)),
-        ]);
-        spawnSync('tmux', ['send-keys', '-t', pane, 'Enter']);
-      }
-      await tmuxSession.waitForPrompt(
-        name,
-        10_000,
-        promptPattern ?? BOOTSTRAP_PROMPT_PATTERN,
-      );
-    }
+    opened.push({ name, pane, config });
   }
 
-  return { tmux: tmuxSession, reused, adopted, created };
+  // Every window is open and connecting: wait for them together. One after
+  // the other, the start took the sum of all logins.
+  const waitingForLogin: string[] = [];
+  await Promise.all(
+    opened.map(async ({ name, pane, config }) => {
+      const wait = { ssh: !!config.host, promptPattern };
+      const env = Object.entries(config.env ?? {});
+      if ((await waitForFreshPane(pane, wait)) === 'question') {
+        waitingForLogin.push(name);
+        return;
+      }
+      if (env.length === 0) return;
+      // The session's `env`, set in the pane's shell (after `ssh`, so on the
+      // host the steps run on).
+      for (const [key, value] of env) {
+        spawnSync(
+          'tmux',
+          buildSendTextArgs(pane, envExportLine(key, String(value))),
+        );
+        spawnSync('tmux', ['send-keys', '-t', pane, 'Enter']);
+      }
+      await waitForFreshPane(pane, wait);
+    }),
+  );
+
+  return { tmux: tmuxSession, reused, adopted, created, waitingForLogin };
 }
 
 const SHELL_VAR_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;

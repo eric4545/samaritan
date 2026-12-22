@@ -7,7 +7,7 @@ command.replace(/\r\n?/g, '\n').replace(/\n+$/, '')
 
 tmux rewrites LF to CR when it pastes, so a CRLF became `\r\r` (a blank line
 after every `\` continuation), and a trailing newline is an Enter in a shell
-without bracketed paste. The text `[p]` hands to `set-buffer` must therefore
+without bracketed paste. The text `[p]` hands to `load-buffer` must therefore
 hold no CR and must not end in a newline: then pasting it never runs it.
 
 | Theorem | Statement |

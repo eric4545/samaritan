@@ -3082,4 +3082,75 @@ describe('sidecar e2e (real tmux)', () => {
       }
     },
   );
+
+  it(
+    '[t] on samaritan itself keeps the capture; [p] into a closed pane says nothing was pasted',
+    { skip, timeout: 120_000 },
+    async () => {
+      const ws = workspace('e2e-sidecar.yaml');
+      const d = TmuxDriver.create({ split: true });
+      try {
+        const work = d.work as string;
+        const paneId = (pane: string): string =>
+          tmux([
+            'display-message',
+            '-p',
+            '-t',
+            pane,
+            '#{pane_id}',
+          ]).stdout.trim();
+        const [workId, ownId] = [paneId(work), paneId(d.main)];
+        d.type(launch(ws.dir, `run ${ws.op} --env staging --attach ${work}`));
+        await d.waitFor('v verify', { timeoutMs: 40_000 });
+        d.type('echo "deploy E2E_DEPLOY_OK"', work);
+        await d.waitFor(/^deploy E2E_DEPLOY_OK$/m, { pane: work });
+
+        // Refused, and the output from before it is still verifiable.
+        d.key('t');
+        await d.waitFor('Select pane', { timeoutMs: 15_000 });
+        d.type(ownId);
+        await d.waitFor('That is the pane samaritan runs in');
+        d.key('v');
+        await d.waitFor('✅ contains: E2E_DEPLOY_OK', { timeoutMs: 15_000 });
+        assert.ok(!d.capture().includes('was closed'), d.capture());
+
+        tmux(['kill-pane', '-t', workId]);
+        d.key('p', ownId);
+        const screen = await d.waitFor('Nothing pasted', { pane: ownId });
+        assert.ok(!screen.includes('Pasted into'), screen);
+        await d.quit(ownId);
+        await d.waitFor('Run aborted', { pane: ownId });
+        const log = readFileSync(
+          findFile(ws.dir, 'events.jsonl') as string,
+          'utf8',
+        );
+        assert.ok(!log.includes('send_to_pane'), log);
+      } finally {
+        d.kill();
+        ws.cleanup();
+      }
+    },
+  );
+
+  it(
+    'the running line counts up in place',
+    { skip, timeout: 120_000 },
+    async () => {
+      const ws = workspace('e2e-slow-run.yaml');
+      const d = TmuxDriver.create({ split: true });
+      try {
+        d.type(launch(ws.dir, `run ${ws.op} --env staging --attach ${d.work}`));
+        await d.waitFor('! paste + run', { timeoutMs: 40_000 });
+        d.key('!');
+        await d.waitFor(/Running….* · \ds · /, { timeoutMs: 15_000 });
+        const screen = await d.waitFor(/Finished\. \(\ds\)/, {
+          timeoutMs: 20_000,
+        });
+        assert.strictEqual(screen.split('Running…').length, 2, screen);
+      } finally {
+        d.kill();
+        ws.cleanup();
+      }
+    },
+  );
 });

@@ -201,3 +201,44 @@ export function unavailableKeyMessage(
     ? `[${key}] — ${reason}. The ${ctx.inRollback ? 'entry' : 'step'} is not marked done (↵ does that).`
     : undefined;
 }
+
+/** A command that ran at least this long rings the bell when it finishes. */
+export const FINISH_BELL_MS = 10_000;
+
+/** `45s`, `2m 05s`, `1h 02m`: how long a command has been running. */
+export function formatElapsed(ms: number): string {
+  const s = Math.max(0, Math.floor(ms / 1000));
+  const two = (n: number): string => String(n).padStart(2, '0');
+  if (s < 60) return `${s}s`;
+  const m = Math.floor(s / 60);
+  if (m < 60) return `${m}m ${two(s % 60)}s`;
+  return `${Math.floor(m / 60)}h ${two(m % 60)}m`;
+}
+
+/** Quiet time after which the running line says when output last arrived. */
+const QUIET_NOTE_MS = 3000;
+
+/**
+ * The line shown while the sidecar waits for a command: what follows, how
+ * long it has run and, once it goes quiet, for how long. It is redrawn in
+ * place, so it is cut to the pane's width: a wrapped line cannot be redrawn.
+ */
+export function renderRunningLine(opts: {
+  elapsedMs: number;
+  quietMs: number;
+  verifyNext: boolean;
+  /** Terminal width; undefined = not a terminal, never cut. */
+  columns?: number;
+}): string {
+  const parts = [
+    ...(opts.elapsedMs >= 1000 ? [formatElapsed(opts.elapsedMs)] : []),
+    ...(opts.quietMs >= QUIET_NOTE_MS
+      ? [`no output for ${formatElapsed(opts.quietMs)}`]
+      : []),
+    'any key: stop waiting',
+  ];
+  const line = `    ⏳ Running…${opts.verifyNext ? ' verify follows' : ''} · ${parts.join(' · ')}`;
+  // ⏳ takes two columns; keep the last column free (it can trigger a wrap).
+  const room = opts.columns ? opts.columns - 2 : Number.POSITIVE_INFINITY;
+  return line.length > room ? `${line.slice(0, Math.max(0, room - 1))}…` : line;
+}
