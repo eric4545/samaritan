@@ -33,7 +33,8 @@ export function childStepLabel(parentLabel: string, index: number): string {
   return parentLabel ? `${parentLabel}.${index + 1}` : String(index + 1);
 }
 
-function parentLabelOf(label: string): string | undefined {
+/** `1.2.3` → `1.2`; a top-level label has no parent (`undefined`). */
+export function parentLabelOf(label: string): string | undefined {
   const dot = label.lastIndexOf('.');
   return dot === -1 ? undefined : label.slice(0, dot);
 }

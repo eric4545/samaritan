@@ -148,6 +148,14 @@ All generators (`generator.ts` single/multi-env, `adf-generator.ts`,
 `substituteVariables` (`src/lib/step-resolution.ts`) so step names, commands,
 instructions, and `expect`/rollback content resolve correctly.
 
+**A rollback entry's own `variables:`.** Every rollback cell/heading helper
+(`renderRollbackCellMarkdown`, `renderRollbackStepSingleEnv`, ADF
+`buildRollbackCellNodes`, Confluence `buildCell` + `buildRollbackCells`)
+resolves with `scopeVars = {...stepVariables, ...rb.variables}` (the
+owner's, then the entry's own), and the inline `↳ N: <name>` label of a
+nested entry resolves too. Before, all four formats printed an entry's own
+`${POOL}` literally while the run resolved it.
+
 ## `--resolve-vars` pre-pass: `resolveOperationVariablesForManual`
 
 `renderManual` (generate.ts) runs every `--resolve-vars` manual through

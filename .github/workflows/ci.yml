@@ -216,7 +216,9 @@ jobs:
       run: npm audit --omit=dev --audit-level=moderate
 
     - name: Check for vulnerabilities
-      run: npx audit-ci --moderate --skip-dev
+      # audit-ci v8 reads its options from audit-ci.jsonc only (CLI flags were
+      # removed in 8.0.0; the unpinned `npx audit-ci --moderate` broke there).
+      run: npx audit-ci@8 --config audit-ci.jsonc
 
   build-test:
     name: Test Build Process

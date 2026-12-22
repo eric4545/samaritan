@@ -399,10 +399,44 @@ What `needs` drives:
   its own offers the nearest upstream step's rollback (following the `needs`
   chain).
 
-**Scope.** In the forward flow `needs` is honored on **top-level steps**; on
-sub-steps it is reported and ignored. A step that comes from a `uses:` file
-resolves a name inside that file's copy first, then in the operation that
-imports it: one file used twice keeps its own derivation step each time.
+**Scope.** Every step of the forward flow takes `needs`, a sub-step too. A
+name resolves like a nested scope: among the step's **siblings** first, then
+among its parent's siblings, and so on up to the top-level steps; the first
+level with a match wins. So a sub-step can need an earlier sibling or an
+earlier step of any enclosing level, but not a sub-step of another parent,
+and a top-level step cannot name a sub-step. A step cannot need the step that
+contains it (`validate` reports it as a self-reference). A step that comes
+from a `uses:` file resolves a name inside that file's copy first, then in
+the operation that imports it: one file used twice keeps its own derivation
+step each time, also when it is imported as sub-steps under two parents:
+
+```yaml
+steps:
+  - name: Announce the rotation
+    instruction: Post in the ops channel that the services restart now.
+  - name: Rotate web-server
+    sub_steps:
+      - uses: ./templates/rotate-service.yaml
+        with: { SERVICE: web-server }
+  - name: Rotate api-gateway
+    sub_steps:
+      - uses: ./templates/rotate-service.yaml
+        with: { SERVICE: api-gateway }
+```
+
+```yaml
+# templates/rotate-service.yaml
+- name: Enter the work directory
+  command: cd "/srv/${SERVICE}" && pwd
+- name: Restart the service
+  needs: [Enter the work directory, Announce the rotation]
+  command: ./restart.sh
+```
+
+Step 2.2 needs Step 2.1 (its sibling, not Step 3.1) and Step 1. Before Step
+2.2 the run walks the ones that have not completed in this run
+(`--from-step 2.2`, skipped by hand), then comes back. See
+`examples/needs-substep.yaml`.
 
 **Rollback entries** take `needs` too, naming entries of the **same rollback
 list** (a step's `rollback:`, the operation's `rollback.steps:`, or one
@@ -419,7 +453,8 @@ derivation both directions use in a file and import it in the rollback with
         command: kubectl rollout undo deployment/"web-${ACTIVE_COLOR:?}" -n web
 ```
 
-See `examples/needs-prerequisite.yaml` and `examples/deployment-with-needs.yaml`.
+See `examples/needs-prerequisite.yaml`, `examples/needs-substep.yaml` and
+`examples/deployment-with-needs.yaml`.
 
 ## External Script Files (`script`)
 

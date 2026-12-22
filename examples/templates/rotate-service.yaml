@@ -1,0 +1,16 @@
+# Rotate one service: imported as sub-steps, once per service.
+#
+# `Restart the service` needs its sibling `Enter the work directory` (the
+# directory it sets is the shell's working directory, so a re-run of the
+# restart alone in a fresh shell would fail) and the top-level step
+# `Announce the rotation`. A name resolves among the siblings first, so
+# each copy of this file needs its OWN `Enter the work directory`.
+- name: Enter the work directory
+  type: manual
+  command: cd "/srv/${SERVICE}" && pwd
+- name: Restart the service
+  type: manual
+  needs: [Enter the work directory, Announce the rotation]
+  command: ./restart.sh
+  expect:
+    contains: restarted

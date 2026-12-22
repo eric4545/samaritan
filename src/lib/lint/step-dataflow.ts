@@ -571,13 +571,16 @@ const needsRef = (info: StepInfo): string => {
 };
 
 /**
- * Can `later` list `earlier` in `needs:`? Forward: both top-level steps.
+ * Can `later` list `earlier` in `needs:`? Forward: `earlier` sits on
+ * `later`'s level or an enclosing one (its ancestors are a prefix of
+ * `later`'s, as `nestedScopes` resolves a ref) and does not contain it.
  * Rollback: entries of one list with the same parent.
  */
 const canNeed = (earlier: StepInfo, later: StepInfo): boolean =>
   earlier.rollback
     ? earlier.ancestors.at(-1) === later.ancestors.at(-1)
-    : earlier.ancestors.length === 0 && later.ancestors.length === 0;
+    : earlier.ancestors.every((a, k) => later.ancestors[k] === a) &&
+      !later.ancestors.includes(earlier.step);
 
 /** The message for a derivation `later` repeats from `earlier`. */
 function rederiveMessage(

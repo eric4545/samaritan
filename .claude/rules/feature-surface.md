@@ -50,6 +50,23 @@ A test for rows 5 to 8 ships in the same commit (CLAUDE.md rule 1):
 `tests/cli/groups.test.ts` ("run / resume") is the pattern: run, then assert
 on `report.md`, `events.jsonl`, `sessions` and `report merge`.
 
+## A sub-step is a step: two guards
+
+A field that worked on a top-level step was skipped on a sub-step again and
+again: `needs`, duplicate ids, run-manifest evidence, `generate docs`, half
+of `validate`. Each time, one consumer looped over `operation.steps`. Two
+tests now catch it:
+- **`tests/parity/step-position-parity.test.ts`** runs every schema step
+  field through rows 1, 2, 3 and the run plan at three depths, and requires
+  the same effect at each. A new field must be added to `PARITY_FIELDS`
+  (see `parser-and-schema.md`).
+- **`tests/parity/top-level-only-scan.test.ts`** fails on any walk, count or
+  index of `<operation>.steps` in `src/` without a
+  `// steps-scope: <reason>` comment on that line or in the 3 lines above.
+  To walk the tree, use `flattenStepTree` (`src/lib/step-walk.ts`) or recurse
+  into `sub_steps`. If the top level really is right, say why in the
+  comment.
+
 ## Steps `when:` leaves out are not part of the run
 
 A step whose `when:` names other environments stays in the flat step list

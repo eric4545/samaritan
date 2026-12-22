@@ -5,6 +5,8 @@ import {
   generateManualWithMetadata,
   generateSingleEnvManual,
 } from '../../src/manuals/generator';
+import type { Operation } from '../../src/models/operation';
+import type { RunManifest } from '../../src/models/run-manifest';
 import { parseRunManifest } from '../../src/operations/run-manifest-parser';
 import { parseFixture } from '../fixtures/fixtures';
 
@@ -158,4 +160,67 @@ describe('generateSingleEnvManual with run manifest', () => {
     assert.ok(!md.includes('**Run**:'), 'no run info');
     assert.ok(!md.includes('Orphaned Evidence'), 'no orphaned section');
   });
+});
+
+describe('run manifest evidence keyed to a sub-step', () => {
+  const run: RunManifest = {
+    id: 'staging-run-1',
+    operation: 'op.yaml',
+    environment: 'staging',
+    status: 'completed',
+    steps: {
+      'drain-node': {
+        evidence: [
+          {
+            type: 'command_output',
+            content: 'node drained',
+            description: 'Drain output for the sub-step',
+          },
+        ],
+      },
+      'check-pods': {
+        evidence: [
+          {
+            type: 'command_output',
+            content: 'pods listed',
+            description: 'Pod list for the sub-sub-step',
+          },
+        ],
+      },
+    },
+  };
+
+  for (const [label, render] of [
+    [
+      'multi-env',
+      (op: Operation) =>
+        generateManualWithMetadata(
+          op,
+          undefined,
+          undefined,
+          false,
+          false,
+          undefined,
+          run,
+        ),
+    ],
+    [
+      '--env',
+      (op: Operation) =>
+        generateSingleEnvManual(op, 'staging', false, undefined, run),
+    ],
+  ] as const) {
+    it(`${label}: matches the sub-step instead of listing it as orphaned`, async () => {
+      const md = render(await parseFixture('runManifestSubstep'));
+      assert.ok(!md.includes('Orphaned Evidence'), md);
+      assert.ok(
+        md.includes('Drain output for the sub-step'),
+        'sub-step evidence',
+      );
+      assert.ok(
+        md.includes('Pod list for the sub-sub-step'),
+        'sub-sub-step evidence',
+      );
+    });
+  }
 });

@@ -135,6 +135,10 @@
     "valid": true,
     "errors": 0
   },
+  "examples/needs-substep.yaml": {
+    "valid": true,
+    "errors": 0
+  },
   "examples/nested-deployment.yaml": {
     "valid": true,
     "errors": 0

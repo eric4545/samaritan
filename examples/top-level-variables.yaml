@@ -4,7 +4,8 @@ description: |
   Demonstrates top-level `variables:` as a convenience alias for
   `common_variables:`. Both feed the same shared variable pool used for
   ${VAR} resolution across all environments. If a key is defined in both,
-  `common_variables:` wins.
+  `common_variables:` wins. A step's `variables:` hold for its sub-steps
+  too; a sub-step's own add to them or win.
 
 author: DevOps Team
 category: notification
@@ -47,3 +48,26 @@ steps:
     phase: postflight
     command: kubectl get pods -l app=${APP_NAME}
     description: Confirm all pods are running after deployment
+
+  # A sub-step sees its parent's variables (and the parent's
+  # `variants.<env>.variables` in that environment); its own win.
+  - name: Probe ${APP_NAME} on ${PORT}
+    phase: postflight
+    instruction: Probe the service endpoints
+    variables:
+      PORT: "8080"
+    variants:
+      production:
+        variables:
+          PORT: "8443"
+    sub_steps:
+      - name: Health on ${PORT}
+        command: curl -fsS http://${APP_NAME}:${PORT}/healthz
+        expect:
+          contains: ok
+      - name: Metrics on ${PORT}
+        variables:
+          PORT: "9090"
+        command: curl -fsS http://${APP_NAME}:${PORT}/metrics
+        expect:
+          contains: "# HELP"

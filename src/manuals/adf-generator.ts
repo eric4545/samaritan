@@ -130,6 +130,8 @@ function buildRollbackCellNodes(
   const rb = authored;
   if (!rollbackAppliesToEnv(rb, env.name))
     return bare ? [] : [paragraph(text('-'))];
+  // The entry's own `variables:` over its owner's (a rollback entry is a step).
+  const scopeVars = { ...stepVariables, ...rb.variables };
   const cellContent: any[] = [];
   const substituteVars = rb.options?.substitute_vars ?? true;
   const showCommandSeparately = rb.options?.show_command_separately ?? false;
@@ -140,7 +142,7 @@ function buildRollbackCellNodes(
       displayInstruction = substituteVariables(
         displayInstruction,
         env.variables || {},
-        stepVariables,
+        scopeVars,
       );
     }
     cellContent.push(paragraph(strong(text('Instructions:'))));
@@ -153,7 +155,7 @@ function buildRollbackCellNodes(
       displayCommand = substituteVariables(
         displayCommand,
         env.variables || {},
-        stepVariables,
+        scopeVars,
       );
     }
     if (showCommandSeparately && rb.instruction) {
@@ -180,7 +182,7 @@ function buildRollbackCellNodes(
   if (rb.expect != null) {
     const resolvedExpect =
       resolveVariables && substituteVars
-        ? substituteExpectVars(rb.expect, env.variables || {}, stepVariables)
+        ? substituteExpectVars(rb.expect, env.variables || {}, scopeVars)
         : rb.expect;
     const parts = renderExpectParts(resolvedExpect);
     if (parts.length > 0) {
@@ -193,7 +195,7 @@ function buildRollbackCellNodes(
 
   const rbConditions = conditionManualTexts(rb, (t) =>
     resolveVariables && substituteVars
-      ? substituteVariables(t, env.variables || {}, stepVariables)
+      ? substituteVariables(t, env.variables || {}, scopeVars)
       : t,
   );
   if (rbConditions.condition)
@@ -202,7 +204,7 @@ function buildRollbackCellNodes(
     cellContent.push(paragraph(text(`❓ ${rbConditions.ask}`)));
   const rbConfirm = confirmLine(rb.confirm, (t) =>
     resolveVariables && substituteVars
-      ? substituteVariables(t, env.variables || {}, stepVariables)
+      ? substituteVariables(t, env.variables || {}, scopeVars)
       : t,
   );
   if (rbConfirm) cellContent.push(paragraph(text(`- [ ] ☑️ ${rbConfirm}`)));
@@ -245,12 +247,14 @@ function buildRollbackCellNodes(
         env,
         resolveVariables,
         operationDir,
-        stepVariables,
+        scopeVars,
         true,
         true,
       );
       if (subNodes.length > 0) {
-        const subName = sub.name ? `: ${sub.name}` : '';
+        const subName = sub.name
+          ? `: ${resolveVariables && substituteVars ? substituteVariables(sub.name, env.variables || {}, { ...scopeVars, ...sub.variables }) : sub.name}`
+          : '';
         cellContent.push(paragraph(strong(text(`↳ ${i + 1}${subName}`))));
         cellContent.push(...subNodes);
       }
@@ -369,10 +373,12 @@ export function generateADF(
   }
 
   // Steps grouped by phase, preserving original indices for consistent step numbers
+  // steps-scope: numbers top-level steps; each row renders its own sub_steps
   if (operation.steps && operation.steps.length > 0) {
     // Build step entries with original 1-based numbers, filtering by active environments
     // Every authored step keeps its number; one `when:` leaves out renders
     // as a one-line row (adfOutOfScopeRow) so the gap explains itself.
+    // steps-scope: top-level numbers; each row renders its own sub_steps
     const stepEntries = operation.steps.map((step, i) => ({
       step,
       stepNumber: i + 1,
@@ -440,8 +446,9 @@ export function generateADF(
     operation.steps ?? [],
     environmentNames,
   );
-  const stepsWithRollback = scopedSteps.filter(
-    (step) => step.rollback && step.rollback.length > 0,
+  // An entry with nothing to do is not a procedure: no heading for it.
+  const stepsWithRollback = scopedSteps.filter((step) =>
+    (step.rollback ?? []).some(hasRollbackContent),
   );
   if (!aggregateRollbacks && stepsWithRollback.length > 0) {
     content.push(heading({ level: 2 })(text('🔄 Rollback Procedures')));
@@ -1441,7 +1448,7 @@ function addSubStepRows(
     }
 
     rollbacks.forEach((rb, rbIndex) => {
-      const baseLabel = `🔄 Rollback for Step ${subStepId}: ${subStep.name}`;
+      const baseLabel = `🔄 Rollback for Step ${subStepId}: ${resolveDisplayText(subStep.name, resolveVariables, commonVariables, subStep.variables)}`;
       const rollbackLabel =
         rollbacks.length > 1
           ? `${baseLabel} — ${rollbackEntryLabel(rb, rbIndex, commonVariables ?? {}, subStep.variables, resolveVariables)}`

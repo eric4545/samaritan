@@ -1,0 +1,43 @@
+name: Rotate Services With Sub-Step Needs
+version: 1.0.0
+description: |
+  `needs` on sub-steps. One file imported as sub-steps under two parents;
+  its restart step needs its sibling (the step that `cd`s into the service's
+  work directory) and a top-level step.
+
+  A name in `needs` resolves like a nested scope: among the step's siblings
+  first, then each enclosing level up to the top-level steps. So
+  `Step 2.2` needs `Step 2.1` (not `Step 3.1`, the other copy) and `Step 1`.
+
+  Start at `Step 2.2` (`--from-step 2.2`) and the run says what it needs,
+  walks `Step 2.1` and `Step 1` on Enter (asked once), then comes back.
+  A need that completed in this run is never walked again.
+
+  `validate` errors on a sub-step `needs` entry like on a top-level one: a
+  name that matches no step, a later step, a cycle, the step that contains
+  it, or a step `when:` leaves out of an environment.
+
+environments:
+  - name: staging
+    description: Staging environment
+  - name: production
+    description: Production environment
+
+steps:
+  - name: Announce the rotation
+    type: manual
+    instruction: Post in the ops channel that web-server and api-gateway restart now.
+
+  - name: Rotate web-server
+    type: manual
+    sub_steps:
+      - uses: ./templates/rotate-service.yaml
+        with:
+          SERVICE: web-server
+
+  - name: Rotate api-gateway
+    type: manual
+    sub_steps:
+      - uses: ./templates/rotate-service.yaml
+        with:
+          SERVICE: api-gateway

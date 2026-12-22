@@ -1,5 +1,7 @@
 import type { Operation, RollbackStep, Step } from '../models/operation';
+import { parentLabelOf } from './step-position';
 import { shouldRenderStepForEnvironment } from './step-resolution';
+import { describeFlatStep, flattenStepTree } from './step-walk';
 
 /**
  * Step dependency graph derived from `step.needs` (like GitHub Actions
@@ -12,10 +14,13 @@ import { shouldRenderStepForEnvironment } from './step-resolution';
  * then against the whole list: one fragment used twice keeps its own
  * derivation step each time.
  *
- * Forward flow: only TOP-LEVEL steps participate; `needs` on a sub-step is
- * reported (as a warning) and otherwise ignored. A rollback list is its own
- * scope: its entries `needs` entries of the same list (see
- * `operationNeedsIssues`), never a step of the forward flow.
+ * Forward flow: every step takes `needs`, a sub-step too. A ref resolves
+ * like a nested scope (`DepScope` `nested`): among the step's siblings first,
+ * then among its parent's siblings, and so on up to the top-level steps;
+ * the first level with a match wins. A step never needs one that contains
+ * it (reported as `self-ref`). A rollback list is its own scope: its entries
+ * `needs` entries of the same list (see `operationNeedsIssues`), never a
+ * step of the forward flow.
  */
 
 export type DepIssueKind =
@@ -23,18 +28,18 @@ export type DepIssueKind =
   | 'forward-ref'
   | 'self-ref'
   | 'cycle'
-  | 'sub-step-needs'
   | 'ambiguous-ref'
   | 'env-excluded'
   | 'rollback-forward-ref';
 
 export interface DepIssue {
   kind: DepIssueKind;
+  /** Index in the list checked (for an operation: `flattenStepTree` order). */
   stepIndex: number;
   ref?: string;
   message: string;
   /** The step (or rollback entry) the issue is about, for lint positions. */
-  step?: Step | RollbackStep;
+  step: Step | RollbackStep;
   /** `env-excluded` only: the environment the dependency does not run in. */
   env?: string;
 }
@@ -54,15 +59,65 @@ export interface StepDepGraph {
   unknownRefs: Array<{ stepIndex: number; ref: string }>;
   /** Every resolved ref, per step index: what each `needs` entry matched. */
   resolvedRefs: Array<Array<{ ref: string; targets: number[] }>>;
+  /** Refs that name only a step containing the dependent one (its parent). */
+  containingRefs: Array<{ stepIndex: number; ref: string; container: number }>;
+  /** For each step index, the steps that contain it, innermost first. */
+  containers: number[][];
 }
 
-export interface DepGraphOptions {
-  /**
-   * Entries that only see each other: a ref resolves among entries with the
-   * same scope key. Omitted: one scope (the forward flow). A rollback walk
-   * passes the parent label, so an entry needs one of its siblings.
-   */
-  scopeOf?: (index: number) => string;
+/**
+ * How the entries of a flat list labelled like the manual (`1`, `1.2`,
+ * `1.2.1`) see each other. Omitted: one scope (a plain list).
+ *  - `nested` (the forward flow, in `validate` and in `run`): a ref looks
+ *    among the entry's siblings first, then each enclosing level up to the
+ *    top; the first level with a match wins. A step never needs one that
+ *    contains it.
+ *  - `siblings` (a rollback walk): only entries with the same parent.
+ */
+export interface DepScope {
+  labels: string[];
+  mode: 'nested' | 'siblings';
+}
+
+/** Per entry: its scope key, the scopes a ref looks in, its containers. */
+interface ScopeTable {
+  key: string[];
+  lookup: string[][];
+  containers: number[][];
+}
+
+function scopeTable(count: number, scope?: DepScope): ScopeTable {
+  if (!scope) {
+    const none = Array.from({ length: count }, () => '');
+    return {
+      key: none,
+      lookup: none.map(() => ['']),
+      containers: none.map(() => []),
+    };
+  }
+  const parent = (label: string) => parentLabelOf(label) ?? '';
+  const key = scope.labels.map(parent);
+  if (scope.mode === 'siblings')
+    return {
+      key,
+      lookup: key.map((k) => [k]),
+      containers: key.map(() => []),
+    };
+  const byLabel = new Map(scope.labels.map((l, k) => [l, k]));
+  const lookup = scope.labels.map((label) => {
+    const chain: string[] = [];
+    for (let cur = parent(label); ; cur = parent(cur)) {
+      chain.push(cur);
+      if (cur === '') break;
+    }
+    return chain;
+  });
+  const containers = lookup.map((chain) =>
+    chain
+      .map((l) => byLabel.get(l))
+      .filter((c): c is number => c !== undefined),
+  );
+  return { key, lookup, containers };
 }
 
 /** All the tokens a `needs` entry may match for a given step. */
@@ -84,15 +139,15 @@ function stepRefTokens(step: Step): string[] {
  */
 export function buildStepDepGraph(
   steps: Step[],
-  options: DepGraphOptions = {},
+  scope?: DepScope,
 ): StepDepGraph {
-  const scopeOf = options.scopeOf ?? (() => '');
+  const table = scopeTable(steps.length, scope);
   // token -> indices that expose it (a foreach fan-out or duplicate names
   // produce more than one index per token).
   const tokenToIndices = new Map<string, number[]>();
   steps.forEach((step, i) => {
     for (const token of stepRefTokens(step)) {
-      const key = `${scopeOf(i)}\u0000${token}`;
+      const key = `${table.key[i]}\u0000${token}`;
       const list = tokenToIndices.get(key) ?? [];
       if (!list.includes(i)) list.push(i);
       tokenToIndices.set(key, list);
@@ -103,19 +158,33 @@ export function buildStepDepGraph(
   const needsListed: number[][] = steps.map(() => []);
   const dependentsByIndex: number[][] = steps.map(() => []);
   const unknownRefs: Array<{ stepIndex: number; ref: string }> = [];
+  const containingRefs: StepDepGraph['containingRefs'] = [];
   const resolvedRefs: Array<Array<{ ref: string; targets: number[] }>> =
     steps.map(() => []);
 
   steps.forEach((step, i) => {
     const refs = step.needs ?? [];
     const listed: number[] = [];
+    const containers = table.containers[i];
     for (const ref of refs) {
-      const all = (
-        tokenToIndices.get(`${scopeOf(i)}\u0000${ref}`) ?? []
-      ).filter((t) => t !== i);
+      // Innermost level with a match wins; the step itself and the steps
+      // that contain it are never a target.
+      let all: number[] = [];
+      for (const level of table.lookup[i]) {
+        all = (tokenToIndices.get(`${level}\u0000${ref}`) ?? []).filter(
+          (t) => t !== i && !containers.includes(t),
+        );
+        if (all.length > 0) break;
+      }
       if (all.length === 0) {
-        // A ref naming only the step itself is a self-ref, not unknown.
-        if (!stepRefTokens(step).includes(ref))
+        // A ref naming only the step itself is a self-ref, not unknown; one
+        // naming only a step that contains it, the same.
+        const container = containers.find((c) =>
+          stepRefTokens(steps[c]).includes(ref),
+        );
+        if (container !== undefined)
+          containingRefs.push({ stepIndex: i, ref, container });
+        else if (!stepRefTokens(step).includes(ref))
           unknownRefs.push({ stepIndex: i, ref });
         continue;
       }
@@ -135,6 +204,8 @@ export function buildStepDepGraph(
     dependentsByIndex,
     unknownRefs,
     resolvedRefs,
+    containingRefs,
+    containers: table.containers,
   };
 }
 
@@ -152,27 +223,40 @@ function fragmentLocal(steps: Step[], i: number, all: number[]): number[] {
   return all;
 }
 
-export interface ValidateDepsOptions extends DepGraphOptions {
+export interface ValidateDepsOptions {
+  scope?: DepScope;
   /** How a message names entry `i`. Default: `Step 3 (Deploy)`. */
   describe?: (index: number) => string;
-  /** `needs` on sub-steps: warn (forward flow, default) or leave alone. */
-  subStepNeeds?: 'warn' | 'ignore';
+  /** The graph of `steps` with `scope`, when the caller already built it. */
+  graph?: StepDepGraph;
 }
 
 /**
  * Validate `step.needs`. Returns typed issues (never throws) so the caller
  * decides severity. Detects unknown refs, self refs, forward refs (a step
  * needing a LATER step — can never be satisfied at run time), cycles, ambiguous
- * (duplicate-named) targets, and `needs` authored on sub-steps (ignored in v1).
+ * (duplicate-named) targets, and a step needing one that contains it. The
+ * list is flat: pass a tree through `flattenStepTree` with a `nested`
+ * scope (as `operationNeedsIssues` does) to check sub-steps.
  */
 export function validateStepDeps(
   steps: Step[],
   options: ValidateDepsOptions = {},
 ): DepIssue[] {
   const issues: DepIssue[] = [];
-  const graph = buildStepDepGraph(steps, options);
+  const graph = options.graph ?? buildStepDepGraph(steps, options.scope);
   const describe =
     options.describe ?? ((i: number) => `Step ${i + 1} (${steps[i].name})`);
+
+  for (const { stepIndex, ref, container } of graph.containingRefs) {
+    issues.push({
+      kind: 'self-ref',
+      stepIndex,
+      ref,
+      step: steps[stepIndex],
+      message: `${describe(stepIndex)}: cannot depend on '${ref}', ${describe(container)}, which contains it`,
+    });
+  }
 
   for (const { stepIndex, ref } of graph.unknownRefs) {
     issues.push({
@@ -230,21 +314,6 @@ export function validateStepDeps(
         });
       }
     }
-    // sub-step needs are ignored in v1
-    const flagSubStepNeeds = (subs: Step[] | undefined): void => {
-      for (const sub of subs ?? []) {
-        if (sub.needs && sub.needs.length > 0) {
-          issues.push({
-            kind: 'sub-step-needs',
-            stepIndex: i,
-            step: sub,
-            message: `${describe(i)}: 'needs' on sub-step '${sub.name}' is ignored (v1 supports needs on top-level steps only)`,
-          });
-        }
-        flagSubStepNeeds(sub.sub_steps);
-      }
-    };
-    if (options.subStepNeeds !== 'ignore') flagSubStepNeeds(step.sub_steps);
   });
 
   // cycle detection (Kahn): any node left with in-degree > 0 is in a cycle
@@ -263,24 +332,34 @@ export function validateStepDeps(
 
 /**
  * Per environment: a step that runs in `env` whose `needs` entry resolves
- * only to steps `when:` leaves out of `env`. The prerequisite can never run
- * there, so the dependency is unreachable.
+ * only to steps `when:` leaves out of `env` (its own `when:`, or one of a
+ * step that contains it, as the run marks it). The prerequisite can never
+ * run there, so the dependency is unreachable.
  */
 export function envExcludedNeeds(
   steps: Step[],
   env: string,
   options: ValidateDepsOptions = {},
 ): DepIssue[] {
-  const graph = buildStepDepGraph(steps, options);
+  const graph = options.graph ?? buildStepDepGraph(steps, options.scope);
   const describe =
     options.describe ?? ((i: number) => `Step ${i + 1} (${steps[i].name})`);
-  const runsIn = (k: number) => shouldRenderStepForEnvironment(steps[k], env);
+  const runsIn = (k: number) =>
+    [k, ...graph.containers[k]].every((c) =>
+      shouldRenderStepForEnvironment(steps[c], env),
+    );
   const issues: DepIssue[] = [];
   steps.forEach((step, i) => {
     if (!runsIn(i)) return;
     for (const { ref, targets } of graph.resolvedRefs[i]) {
       if (targets.some(runsIn)) continue;
-      const when = [...new Set(targets.flatMap((t) => steps[t].when ?? []))];
+      const when = [
+        ...new Set(
+          targets.flatMap((t) =>
+            [t, ...graph.containers[t]].flatMap((c) => steps[c].when ?? []),
+          ),
+        ),
+      ];
       issues.push({
         kind: 'env-excluded',
         stepIndex: i,
@@ -292,19 +371,6 @@ export function envExcludedNeeds(
     }
   });
   return issues;
-}
-
-/** Every token a `needs` entry may use for a step and its sub-steps. */
-function tokensOfTree(steps: Step[]): Set<string> {
-  const tokens = new Set<string>();
-  const walk = (list: Step[] | undefined): void => {
-    for (const s of list ?? []) {
-      for (const t of stepRefTokens(s)) tokens.add(t);
-      walk(s.sub_steps);
-    }
-  };
-  walk(steps);
-  return tokens;
 }
 
 /** A rollback entry's name for messages: its name, else its command's first line. */
@@ -320,7 +386,8 @@ function entryName(entry: RollbackStep): string {
 /**
  * Every `needs` issue of an operation, in one place for `validate` and
  * `samaritan lint`:
- *  - the forward flow (top-level steps), as `validateStepDeps`;
+ *  - the forward flow, every step and sub-step (`flattenStepTree`, resolved
+ *    like the run resolves it: a `nested` scope), as `validateStepDeps`;
  *  - per environment, a dependency `when:` leaves out (`env-excluded`);
  *  - every rollback list (each step's `rollback`, its sub-steps', the
  *    operation's `rollback.steps`, and each entry's `sub_steps`), each its
@@ -331,20 +398,32 @@ function entryName(entry: RollbackStep): string {
 export function operationNeedsIssues(
   operation: Pick<Operation, 'steps' | 'rollback' | 'environments'>,
 ): DepIssue[] {
-  const steps = operation.steps;
   const envs = (operation.environments ?? []).map((e) => e.name);
-  const issues: DepIssue[] = [...validateStepDeps(steps)];
-  for (const env of envs) issues.push(...envExcludedNeeds(steps, env));
+  const issues: DepIssue[] = [];
+  /** One graph per list, shared by the structural and the per-env checks. */
+  const checkList = (steps: Step[], opts: ValidateDepsOptions): DepIssue[] => {
+    const graph = buildStepDepGraph(steps, opts.scope);
+    const found = validateStepDeps(steps, { ...opts, graph });
+    for (const env of envs)
+      found.push(...envExcludedNeeds(steps, env, { ...opts, graph }));
+    return found;
+  };
 
-  const forwardTokens = tokensOfTree(steps);
+  const flat = flattenStepTree(operation.steps);
+  issues.push(
+    ...checkList(flat.steps, {
+      scope: { labels: flat.labels, mode: 'nested' },
+      describe: (k) => describeFlatStep(flat, k),
+    }),
+  );
+
+  const forwardTokens = new Set(flat.steps.flatMap(stepRefTokens));
   const checkRollbackList = (list: RollbackStep[], where: string): void => {
-    const entries = list as Step[];
     const describe = (k: number) => {
       const name = entryName(list[k]);
       return `${where}, entry ${k + 1}${name ? ` (${name})` : ''}`;
     };
-    const opts: ValidateDepsOptions = { describe, subStepNeeds: 'ignore' };
-    for (const issue of validateStepDeps(entries, opts)) {
+    for (const issue of checkList(list as Step[], { describe })) {
       if (
         issue.kind === 'unknown-ref' &&
         issue.ref !== undefined &&
@@ -359,26 +438,16 @@ export function operationNeedsIssues(
         issues.push(issue);
       }
     }
-    for (const env of envs)
-      issues.push(...envExcludedNeeds(entries, env, opts));
     list.forEach((entry, k) => {
       if (entry.sub_steps?.length)
         checkRollbackList(entry.sub_steps, `${describe(k)}, sub-steps`);
     });
   };
 
-  const walkForward = (list: Step[], prefix: string): void => {
-    list.forEach((step, i) => {
-      const label = prefix ? `${prefix}.${i + 1}` : `${i + 1}`;
-      if (step.rollback?.length)
-        checkRollbackList(
-          step.rollback,
-          `Step ${label} (${step.name}) rollback`,
-        );
-      if (step.sub_steps?.length) walkForward(step.sub_steps, label);
-    });
-  };
-  walkForward(steps, '');
+  flat.steps.forEach((step, k) => {
+    if (step.rollback?.length)
+      checkRollbackList(step.rollback, `${describeFlatStep(flat, k)} rollback`);
+  });
   if (operation.rollback?.steps?.length)
     checkRollbackList(operation.rollback.steps, 'Operation rollback');
   return issues;

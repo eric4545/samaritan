@@ -7,6 +7,22 @@ All notable changes to this project are documented here. This project follows
 
 ### Added
 
+- **`needs` on sub-steps is enforced.** From a feature request, reproduced
+  first: the schema documented `needs` on any step, but on a sub-step the
+  field was skipped with one warning. `validate --strict` passed, even for a
+  name that matched no step, and the run had no dependency at all. Now a
+  sub-step's `needs` resolves like a nested scope (its siblings first, then
+  each enclosing level up to the top-level steps; in a `uses:` file, that
+  file's copy first), `validate` errors on it like on a top-level one
+  (unknown, later step, cycle, `when:`-excluded, and new: the step that
+  contains it, as `deps/self-ref`), and the run walks an unmet one first,
+  then comes back, through `resume` too. Example:
+  `examples/needs-substep.yaml`.
+  - The warning and the lint rule `deps/sub-step-needs` are removed. A
+    `lint:` config that names that rule now stops with `unknown rule`:
+    delete the entry.
+  - `flow/duplicate-command` now suggests `needs:` for a sub-step too.
+
 - **`resume` continues a run whose runbook was edited under it.** From a
   feature request, checked against the code first: an edit before the step
   the run stopped on made `resume` refuse, and both ways out lost something
@@ -593,6 +609,54 @@ All notable changes to this project are documented here. This project follows
 
 ### Fixed
 
+- **A sub-step sees its parent's `variables:`.** A sub-step is a step
+  inside another one, but its `${NODE}` stayed literal in every manual
+  format and in the run (heading, command shown and pasted, `report.md`),
+  and `validate` called it undefined, while lint already resolved it. Now
+  the parser gives each sub-step its parent's (and each ancestor's)
+  variables, its own adding to them or winning, once for every consumer.
+  A parent's `variants.<env>.variables` reach its sub-steps in that
+  environment. A parent's broken chain is still reported once, on the
+  parent. Example `examples/top-level-variables.yaml`; docs
+  [Environments & variables](docs/environments.md).
+- **A rollback entry's own `variables:` resolve in the manuals.** Every
+  format (Markdown multi-env and `--env`, ADF, Confluence) printed an
+  entry's own `${POOL}` literally, and the inline `↳` label of a nested
+  entry kept its raw name, while the run resolved both. With
+  `aggregate_step_rollbacks`, a folded entry also lost its step's variables,
+  in the Rollback Plan and in the run's `[g]`.
+
+- **Sub-steps get what top-level steps get.** A field that works on a
+  top-level step was skipped on a sub-step, one consumer at a time
+  (sub-step `needs` above was one). A new test walks every step field of
+  the schema through every consumer at three depths and found these, now
+  fixed:
+  - `validate` checked these on top-level steps only. They now cover the
+    whole tree, and their messages name the step by its manual number
+    (`Step 1.2 (name)`):
+    - duplicate `id` (an error)
+    - required evidence with no types
+    - an empty rollback entry
+    - an undefined `${VAR}`, a variable chain, a shadowed built-in
+    - the strict hard-coded `prod` check
+    - the emergency approval check
+  - `phase` on a sub-step was ignored without a word, except by the
+    Gantt, which drew each sub-step in its own phase (one without `phase`
+    under a preflight step landed in Flight). A sub-step now runs, and is
+    drawn, in its top-level step's phase (`--gantt`, `generate schedule`),
+    and `validate` warns when one sets `phase`. The parser no longer
+    writes a default `phase` onto sub-steps.
+  - `generate docs` listed top-level steps only and counted only them. It
+    now renders every sub-step (`### 2.1 …`) and counts the whole tree.
+  - `generate manual --run <manifest>`: evidence recorded for a sub-step
+    landed under "Orphaned Evidence". It is now placed under its step.
+  - `-v` did nothing on `validate`, `run`, `resume` and `qrh`. The root
+    program also declared `-v` (and never read it), so Commander gave it
+    to the root. The root option is gone. `validate -v` prints its summary
+    again, with `Steps:` counting sub-steps like the run banner:
+    `7 (3 top-level)`.
+  - The Markdown and ADF "Rollback Procedures" section printed an empty
+    heading for a step whose only rollback entry had no content.
 - **A prompt that shows the directory no longer looks busy after a `cd`.**
   The busy-pane guard compared the cursor row with the prompt row letter for
   letter, so with a prompt like `[staging|alice@web-01:repo-a]$` every step

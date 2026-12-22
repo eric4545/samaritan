@@ -32,17 +32,30 @@ import {
 import { operationNeedsIssues } from '../../lib/step-deps';
 import {
   capturedVariableNames,
+  describeFlatStep,
   duplicateStepIds,
+  type FlatStepTree,
+  flattenStepTree,
   formatDuplicateStepId,
   walkOperationSteps,
 } from '../../lib/step-walk';
 import { resolveVariableChains } from '../../lib/variable-resolver';
 import type { Operation, Step } from '../../models/operation';
 import { parseOperation } from '../../operations/parser';
+import { inheritedVariableNames } from '../../operations/variable-inheritance';
 import {
   formatValidationError,
   type ValidationError,
 } from '../../validation/schema-validator';
+
+/**
+ * `7` or `7 (3 top-level)`: every step of the tree, as the run banner and
+ * `generate docs` count them, plus the top level when sub-steps add to it.
+ */
+function stepCountLine(steps: Step[]): string {
+  const all = flattenStepTree(steps).steps.length;
+  return all === steps.length ? `${all}` : `${all} (${steps.length} top-level)`;
+}
 
 interface ValidationResult {
   valid: boolean;
@@ -107,21 +120,25 @@ export class OperationValidator {
         result.warnings.push(warning);
       }
 
-      // Additional validations
-      this.validateOperationStructure(operation, result, options);
+      // Additional validations. Per-step checks walk every step of the
+      // tree, labelled like the manual (`2.1`): a check that looks at
+      // top-level steps only lets a sub-step through unchecked
+      // (tests/parity/step-position-parity.test.ts).
+      const flat = flattenStepTree(operation.steps);
+      this.validateOperationStructure(operation, flat, result, options);
       this.validateEnvironments(operation, result, options);
-      this.validateSteps(operation, result, options);
+      this.validateSteps(operation, flat, result, options);
       const runConfig = lintRunConfig(operation);
       result.errors.push(...runConfig.errors);
       result.warnings.push(...runConfig.warnings);
-      this.validateVariables(operation, result, options);
+      this.validateVariables(operation, flat, result);
       this.validateExpectRegex(operation, result, options);
       this.validateExpectShellVars(operation, result);
       this.validateConditions(operation, filePath, result);
       this.validateCommandLint(operation, filePath, result);
 
       if (options.strict) {
-        this.strictValidation(operation, result, options);
+        this.strictValidation(operation, flat, result);
       }
 
       if (options.env) {
@@ -198,6 +215,7 @@ export class OperationValidator {
 
   private validateOperationStructure(
     operation: Operation,
+    flat: FlatStepTree,
     result: ValidationResult,
     options: ValidationOptions,
   ): void {
@@ -236,7 +254,8 @@ export class OperationValidator {
         );
       }
 
-      if (operation.steps.some((step) => step.approval?.required)) {
+      // Every step of the tree: a sub-step's approval counts the same.
+      if (flat.steps.some((step) => step.approval?.required)) {
         result.warnings.push(
           'Emergency operations typically should not require approvals',
         );
@@ -286,9 +305,11 @@ export class OperationValidator {
 
   private validateSteps(
     operation: Operation,
+    flat: FlatStepTree,
     result: ValidationResult,
     _options: ValidationOptions,
   ): void {
+    // steps-scope: an empty top level is an empty operation
     if (operation.steps.length === 0) {
       result.errors.push('At least one step must be defined');
       return;
@@ -306,17 +327,18 @@ export class OperationValidator {
     //  - unknown / self / forward ref, cycle, a dependency `when:` leaves
     //    out of an environment, a rollback entry needing a forward step
     //                                     → errors (can never be satisfied)
-    //  - ambiguous-ref / sub-step-needs   → warnings
+    //  - ambiguous-ref                    → warning
+    // Sub-steps are checked like top-level steps (their `needs` run).
     for (const issue of operationNeedsIssues(operation)) {
-      if (issue.kind === 'ambiguous-ref' || issue.kind === 'sub-step-needs') {
+      if (issue.kind === 'ambiguous-ref') {
         result.warnings.push(issue.message);
       } else {
         result.errors.push(issue.message);
       }
     }
 
-    for (let i = 0; i < operation.steps.length; i++) {
-      const step = operation.steps[i];
+    flat.steps.forEach((step, k) => {
+      const where = describeFlatStep(flat, k);
 
       // Note: Basic step type validation (command/instruction requirements) is now handled by JSON schema
 
@@ -326,41 +348,45 @@ export class OperationValidator {
         (!step.evidence.types || step.evidence.types.length === 0)
       ) {
         result.warnings.push(
-          `Step ${i + 1} (${step.name}): evidence required but no evidence types specified`,
+          `${where}: evidence required but no evidence types specified`,
         );
       }
 
       // Timeout validation
       if (step.timeout && step.timeout < 0) {
-        result.errors.push(
-          `Step ${i + 1} (${step.name}): timeout cannot be negative`,
-        );
+        result.errors.push(`${where}: timeout cannot be negative`);
       }
 
       // Estimated duration validation
       if (step.estimated_duration && step.estimated_duration < 0) {
-        result.errors.push(
-          `Step ${i + 1} (${step.name}): estimated_duration cannot be negative`,
+        result.errors.push(`${where}: estimated_duration cannot be negative`);
+      }
+
+      // `phase` groups the top-level steps; a sub-step runs in its
+      // top-level step's phase. Say so instead of ignoring it.
+      if (step.phase && flat.labels[k].includes('.')) {
+        result.warnings.push(
+          `${where}: 'phase' is read on top-level steps only; a sub-step runs in the phase of its top-level step. Remove it, or set it on the top-level step`,
         );
       }
 
       // Rollback validation — warn on an entry that gives the operator
       // nothing to do. A grouping entry (sub-steps), a script, an expect or
       // an approval gate is something to do.
-      (step.rollback ?? []).forEach((rb, k) => {
+      (step.rollback ?? []).forEach((rb, r) => {
         if (rb.type !== 'approval' && !hasRollbackContent(rb)) {
           result.warnings.push(
-            `Step ${i + 1} (${step.name}): rollback entry ${k + 1} has no command, script, instruction or sub-steps`,
+            `${where}: rollback entry ${r + 1} has no command, script, instruction or sub-steps`,
           );
         }
       });
-    }
+    });
   }
 
   private validateVariables(
     operation: Operation,
+    flat: FlatStepTree,
     result: ValidationResult,
-    _options: ValidationOptions,
   ): void {
     // Plain ${variable} references only — shell parameter expansions
     // (${X:?}, ${X:-default}, …) are shell constructs, not operation vars.
@@ -373,10 +399,12 @@ export class OperationValidator {
     // they need no environment definition.
     const capturedNames = capturedVariableNames(walkOperationSteps(operation));
 
-    // Collect variable references from steps. A step's own `variables:` are
-    // defined for that step, so they are not reported as missing.
+    // Collect variable references from steps, sub-steps included. A step's
+    // own `variables:` are defined for that step, so they are not reported
+    // as missing.
+    const allSteps = flat.steps;
     const usedVariables = new Set<string>();
-    for (const step of operation.steps) {
+    for (const step of allSteps) {
       const own = new Set(Object.keys(step.variables ?? {}));
       [step.command, step.instruction, JSON.stringify(step.env || {})]
         .filter(Boolean)
@@ -411,12 +439,18 @@ export class OperationValidator {
       const scopes: Array<[string, Record<string, any>, string[]]> = [
         ['', envVars, Object.keys(envVars)],
       ];
-      for (const step of operation.steps) {
-        if (step.variables) {
+      for (const step of allSteps) {
+        // A sub-step's variables include its parent's (parse time); report
+        // each one where it is written, not again on every sub-step.
+        const inherited = inheritedVariableNames(step);
+        const own = Object.keys(step.variables ?? {}).filter(
+          (k) => !inherited.has(k),
+        );
+        if (own.length) {
           scopes.push([
             ` (step "${step.name}")`,
             { ...envVars, ...step.variables },
-            Object.keys(step.variables),
+            own,
           ]);
         }
       }
@@ -448,7 +482,7 @@ export class OperationValidator {
     for (const envName of Object.keys(operation.variables)) {
       checkShadow(operation.variables[envName]);
     }
-    for (const step of operation.steps) {
+    for (const step of allSteps) {
       checkShadow(step.variables);
     }
     for (const name of shadowed) {
@@ -460,8 +494,8 @@ export class OperationValidator {
 
   private strictValidation(
     operation: Operation,
+    flat: FlatStepTree,
     result: ValidationResult,
-    _options: ValidationOptions,
   ): void {
     // Strict mode additional checks
     if (!operation.rollback) {
@@ -471,18 +505,14 @@ export class OperationValidator {
     }
 
     // Sub-steps count: a group step usually carries no evidence itself.
-    const requiresEvidence = (steps: Step[] | undefined): boolean =>
-      (steps ?? []).some(
-        (s) => !!s.evidence?.required || requiresEvidence(s.sub_steps),
-      );
-    if (!requiresEvidence(operation.steps)) {
+    if (!flat.steps.some((s) => s.evidence?.required)) {
       result.warnings.push(
         'No steps require evidence collection (recommended for audit trails)',
       );
     }
 
     // Check for hardcoded values that should be variables
-    for (const step of operation.steps) {
+    for (const step of flat.steps) {
       if (
         step.command?.includes('prod') ||
         step.instruction?.includes('prod')
@@ -662,7 +692,7 @@ const validateCommand = new Command('validate')
         console.log(
           `🏗️  Environments: ${result.operation.environments.map((e) => e.name).join(', ')}`,
         );
-        console.log(`🔧 Steps: ${result.operation.steps.length}`);
+        console.log(`🔧 Steps: ${stepCountLine(result.operation.steps)}`);
         console.log('');
       }
 

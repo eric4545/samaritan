@@ -174,6 +174,12 @@ steps:
 - Accepted on steps, sub-steps, `uses:` entries and rollback steps.
 - Variable precedence: `common_variables` < group `variables` < environment
   `variables` < `step.variables`.
+- A sub-step sees its parent's (and each ancestor's) `variables:`; its own
+  add to them or win. A parent's `variants.<env>.variables` reach its
+  sub-steps in that env. A rollback entry's own `variables:` sit on top of
+  its owning step's; its sub-steps see both; an aggregated (folded) entry
+  keeps its step's. Same scope in validate, lint, every manual format and
+  the run. Example: `examples/top-level-variables.yaml`.
 - A value may reference another variable in ANY layer (common, group, env,
   `step.variables`, `with:` incl. with → with, a reusable file's own
   `common_variables`, `foreach` values), e.g.
@@ -191,7 +197,10 @@ steps:
 
 `needs: [<id-or-name>, …]` references earlier steps by `id` or `name` (a
 foreach step is matched by its original authored name → all expanded instances).
-Forward flow: top-level steps only (sub-step `needs` is ignored with a warning).
+Forward flow: every step, sub-steps too. A name resolves like a nested scope:
+siblings first, then each enclosing level up to the top-level steps (first
+level with a match wins); a top-level step cannot name a sub-step, and a step
+needing the step that contains it is a self-ref error.
 A step from a `uses:` file resolves inside its own copy of the file first, then
 in the importing operation. Rollback entries `needs` entries of the SAME list
 (a step's `rollback:`, `rollback.steps:`, an entry's `sub_steps:`), never a
@@ -422,6 +431,8 @@ without `--resolve-vars`. Only env-specific `${VAR}`s stay deferred. See
 Generators group by effective phase via `groupByPhase`. Steps expanded from one
 `uses:`/template block stay contiguous (shared `usesGroup`) rather than being
 hoisted by raw `phase`. See `examples/scoped-preflight.yaml`.
+Only top-level steps have a phase (default `flight`). A sub-step runs in its
+top-level step's phase, and `validate` warns when a sub-step sets `phase`.
 
 ## Sessions (execution engine)
 

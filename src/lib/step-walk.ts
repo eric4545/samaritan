@@ -1,4 +1,5 @@
 import type { Operation, RollbackStep, Step } from '../models/operation';
+import { childStepLabel } from './step-position';
 
 export type AnyStep = Step | RollbackStep;
 
@@ -43,26 +44,76 @@ export function stepDisplayName(step: AnyStep): string {
 }
 
 /**
- * Top-level step IDs used by more than one step, each with the 1-based
- * positions of the steps that carry it.
+ * Step IDs used by more than one step anywhere in the tree (sub-steps
+ * included: `--from-step`, `if: steps.<id>…` and `needs` address a step by
+ * its id at any depth), each with the labels of the steps that carry it.
  */
 export function duplicateStepIds(
-  steps: Pick<Step, 'id'>[],
-): { id: string; positions: number[] }[] {
+  steps: Step[],
+): { id: string; positions: string[]; steps: Step[] }[] {
+  const flat = flattenStepTree(steps);
   const byId = new Map<string, number[]>();
-  steps.forEach((step, i) => {
-    if (step.id) byId.set(step.id, [...(byId.get(step.id) ?? []), i + 1]);
+  flat.steps.forEach((step, k) => {
+    if (step.id) byId.set(step.id, [...(byId.get(step.id) ?? []), k]);
   });
   return [...byId]
-    .filter(([, positions]) => positions.length > 1)
-    .map(([id, positions]) => ({ id, positions }));
+    .filter(([, at]) => at.length > 1)
+    .map(([id, at]) => ({
+      id,
+      positions: at.map((k) => flat.labels[k]),
+      steps: at.map((k) => flat.steps[k]),
+    }));
 }
 
 export function formatDuplicateStepId(dup: {
   id: string;
-  positions: number[];
+  positions: string[];
 }): string {
   return `Duplicate step ID: ${dup.id} (steps ${dup.positions.join(', ')})`;
+}
+
+/** A step tree flattened in document order, labelled like the manual. */
+export interface FlatStepTree {
+  steps: Step[];
+  labels: string[];
+}
+
+/**
+ * Flatten `steps` and their `sub_steps` (pre-order), labelled like the
+ * manual (`childStepLabel`: `1`, `1.2`, `1.2.1`). Covers `sub_steps` only,
+ * not `variants` or rollback entries (`walkOperationSteps` does).
+ */
+export function flattenStepTree(steps: Step[]): FlatStepTree {
+  const flat: FlatStepTree = { steps: [], labels: [] };
+  const walk = (list: Step[], parent: string): void => {
+    list.forEach((step, i) => {
+      const label = childStepLabel(parent, i);
+      flat.steps.push(step);
+      flat.labels.push(label);
+      if (step.sub_steps) walk(step.sub_steps, label);
+    });
+  };
+  walk(steps, '');
+  return flat;
+}
+
+/** `Step 1.2 (name)`: how `validate` names a step of a flattened tree. */
+export function describeFlatStep(flat: FlatStepTree, k: number): string {
+  return `Step ${flat.labels[k]} (${flat.steps[k].name})`;
+}
+
+/**
+ * The steps with a `timeline`, sub-steps included, each in the phase of its
+ * TOP-LEVEL step: only top-level steps have a phase (a sub-step's own
+ * `phase` is a validate warning), so the Gantt groups a sub-step with the
+ * step it belongs to.
+ */
+export function timelineSteps<T extends Step>(steps: T[]): T[] {
+  return steps.flatMap((top) =>
+    flattenStepTree([top])
+      .steps.filter((s) => s.timeline)
+      .map((s) => (s === top ? top : ({ ...s, phase: top.phase } as T))),
+  );
 }
 
 /** Every name a `capture:` sets in these steps (defined at run time). */

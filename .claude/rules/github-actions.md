@@ -83,9 +83,13 @@ misconfiguration that must stay visible until someone fixes it.
 
 ## Security audit gates production dependencies only
 
-The `security` job runs `npm audit --omit=dev` and `audit-ci --skip-dev`: it
+The `security` job runs `npm audit --omit=dev` and `audit-ci` with
+`"skip-dev": true` (`audit-ci.jsonc`): it
 gates what `npm install samaritan` installs. devDependencies (the docs site's
 vitepress → vite → picomatch chain, test tooling) are not shipped, and an
 advisory there with no fixed release once blocked every merge, `main`
-included. Don't drop `--omit=dev` / `--skip-dev` to "be stricter"; bump or
-replace a vulnerable devDependency in its own PR instead.
+included. Don't drop `--omit=dev` / `skip-dev` to "be stricter"; bump or
+replace a vulnerable devDependency in its own PR instead. audit-ci is pinned
+to a major (`npx audit-ci@8 --config audit-ci.jsonc`): 8.0.0 removed every
+CLI option except `--config`, and the unpinned `npx audit-ci --moderate`
+turned `security` red on `main` the day it shipped.

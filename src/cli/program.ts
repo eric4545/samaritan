@@ -27,7 +27,9 @@ export function buildProgram(): Command {
     .name('samaritan')
     .description('SAMARITAN - Operations as Code CLI for SRE teams')
     .version('1.0.0')
-    .option('-v, --verbose', 'verbose output')
+    // No root `-v`: Commander hands a flag the root also declares to the
+    // ROOT, so `validate -v`, `run -v`, `resume -v` and `qrh … -v` were
+    // swallowed (nothing read the root's). Each command declares its own.
     .option(
       '--config <path>',
       'path to config file',

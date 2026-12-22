@@ -169,6 +169,7 @@ export function collectUnresolvedVars(
     for (const rb of node.rollback ?? []) visit(rb, own);
     if (recurse) for (const sub of node.sub_steps ?? []) visit(sub, own);
   };
+  // steps-scope: visit() recurses into sub_steps and rollback
   for (const step of operation.steps as VarScopedNode[]) visit(step, vars);
   for (const rb of (operation.rollback?.steps ?? []) as VarScopedNode[])
     visit(rb, vars);

@@ -27,6 +27,23 @@ BOTH `uses:` branches, steps and rollback: one id per enclosing expansion,
 outermost first; `buildStepDepGraph` resolves a `needs` ref inside the
 innermost expansion that holds a match, then outwards, then globally).
 
+## A new step field: register it in the parity test
+
+`tests/parity/step-position-parity.test.ts` reads every step field from
+`operation.schema.json` and fails while one is missing from `PARITY_FIELDS`
+(`tests/parity/step-position-probes.ts`). Give the field a probe: the YAML
+that turns it on, placed by the harness at top level, as a sub-step and as a
+sub-sub-step. Every consumer (validate `--strict`, manual multi-env and
+`--env`, with and without `--resolve-vars`, ADF, `generate docs`, the run
+plan and the run's `needs` graph) must change the same way at all three
+depths. Other entries:
+- `topLevelOnly`: validate must name the field on a sub-step (as `phase`).
+- A probe's `layout`: the field shows in a format, but laid out differently
+  by depth.
+- A probe's `todo`: a known gap, in the open.
+
+A top-level-only field is a decision you write down, never an accident.
+
 ## YAML short forms — expanded BEFORE parsing, never after
 
 `src/operations/shorthand.ts` (pure): `expandStepShorthand` (bare command
@@ -211,6 +228,33 @@ routes the whole block into one effective phase (`flight` if any step is flight,
 else `postflight`, else `preflight`). `usesGroup` is Step-only + parser-set (not
 authored, not applied to imported rollback steps). Example
 `examples/scoped-preflight.yaml`; helper tests `tests/lib/phase-grouping.test.ts`.
+Only TOP-LEVEL steps have a phase. The parser defaults `phase: 'flight'` on
+them alone, after `resolveStepReferences`. A sub-step runs in its top-level
+step's phase, and `validate` warns when a sub-step sets `phase`. The
+Gantt (`--gantt`, `generate schedule`) reads `timelineSteps`
+(`src/lib/step-walk.ts`), which gives each sub-step its top-level step's
+phase: never group a sub-step by its own `phase`.
+
+## A sub-step inherits its parent's `variables:` (parse time)
+
+`inheritStepVariables` / `inheritRollbackVariables`
+(`src/operations/variable-inheritance.ts`), called once in `parseOperation`,
+give every `sub_steps` entry `{...parent's variables, ...its own}` (copies,
+step source kept), every rollback entry's `sub_steps` their entry's, and the
+`sub_steps`/`rollback` of a `variants.<env>` that env's scope. A parent whose
+`variants.<env>.variables` change a value gives each child a
+`variants.<env>.variables` with its whole scope there, so the one variant
+merge (`mergeStepVariant`) resolves it. A rollback entry is NOT given its
+owner's variables at parse time: every consumer lays the owner's (as
+resolved for the env, variant included) under the entry's at use time
+(`rollbackPlan`, the renderers' `{...stepVariables, ...rb.variables}`,
+`underOwner` in `buildGlobalRollback` for folded entries). Copying them in
+would let the base value beat the variant's. `inheritedVariableNames(step)`
+(non-enumerable) lists the inherited names: a check that reports per
+declaration (validate's chain check, `env/foreign-reference`) skips them so
+a parent's variable is reported once, on the parent. Parity probe:
+`variables` (inherited); tests `tests/operations/variable-inheritance.test.ts`,
+`tests/manuals/rollback-entry-variables.test.ts`.
 
 ## Templates (`template:` / `with:`)
 

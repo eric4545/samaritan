@@ -54,6 +54,20 @@ stdout ends with `> ` / `: ` and stays there 150 ms.
 `Ctrl+C`-saves tests spawn `node --import tsx` (so SIGINT hits our process, not a
 shim) and assert the session persists as `paused`.
 
+## Step / sub-step parity (`tests/parity/`)
+
+`step-position-parity.test.ts` places each probe from
+`step-position-probes.ts` at top level, as a sub-step and as a sub-sub-step
+(a `Filler` sibling at every level). It compares, per consumer, the output
+with the field against the output without it, after `normalize()` strips
+what depth changes by design: numbers, heading levels, indentation, YAML
+paths, `line:col`. A probe whose top-level delta is empty fails, because it
+proves nothing. `normalize()` may only remove presentation. Never normalize
+away a field's content to make a depth pass: give the probe a `layout`
+exception (the field must still appear) or a `todo`.
+`top-level-only-scan.test.ts` is the source half (see
+`feature-surface.md`).
+
 ## Real-tmux e2e tests
 
 `tests/e2e/*.e2e.ts` (`sidecar-tmux.e2e.ts` + `tmux-driver.ts`) drive samaritan

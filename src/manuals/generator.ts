@@ -41,6 +41,7 @@ import {
   substituteVariables,
 } from '../lib/step-resolution';
 import { isStepInScope, outOfScopeNote } from '../lib/step-scope';
+import { timelineSteps } from '../lib/step-walk';
 import { formatTimelineForDisplay } from '../lib/timeline-format';
 import type {
   Environment,
@@ -113,13 +114,16 @@ function augmentOperationWithRunManifest(
   const runSteps = runManifest.steps ?? {};
   const matchedKeys = new Set<string>();
 
-  const augmentedSteps = operation.steps.map((step) => {
+  // Recursive: a run records evidence for sub-steps too, keyed the same way.
+  const augment = (step: Step): Step => {
+    const subSteps = step.sub_steps?.map(augment);
+    const withSubs = subSteps ? { ...step, sub_steps: subSteps } : step;
     const key = resolveStepKey(step);
     const runStep = runSteps[key];
-    if (!runStep) return step;
+    if (!runStep) return withSubs;
     matchedKeys.add(key);
     return {
-      ...step,
+      ...withSubs,
       evidence: {
         ...step.evidence,
         results: {
@@ -129,7 +133,9 @@ function augmentOperationWithRunManifest(
         },
       },
     };
-  });
+  };
+  // steps-scope: augment() recurses into sub_steps
+  const augmentedSteps = operation.steps.map(augment);
 
   const orphanedKeys = Object.keys(runSteps).filter((k) => !matchedKeys.has(k));
   return { operation: { ...operation, steps: augmentedSteps }, orphanedKeys };
@@ -306,28 +312,9 @@ function formatEvidenceInfo(
   return result;
 }
 
-/**
- * Recursively collect all steps with timeline information, including nested sub-steps
- */
-function collectAllStepsWithTimeline(steps: Step[]): Step[] {
-  const result: Step[] = [];
-
-  function traverse(step: Step) {
-    if (step.timeline) {
-      result.push(step);
-    }
-    if (step.sub_steps && step.sub_steps.length > 0) {
-      step.sub_steps.forEach(traverse);
-    }
-  }
-
-  steps.forEach(traverse);
-  return result;
-}
-
 function generateGanttChart(operation: Operation): string {
   // Filter steps that have timeline information (including sub-steps)
-  const stepsWithTimeline = collectAllStepsWithTimeline(operation.steps);
+  const stepsWithTimeline = timelineSteps(operation.steps);
 
   if (stepsWithTimeline.length === 0) {
     return '';
@@ -489,6 +476,8 @@ function renderRollbackCellMarkdown(
   // keeping its siblings' numbers).
   const rb = authored;
   if (!rollbackAppliesToEnv(rb, env.name)) return '-';
+  // The entry's own `variables:` over its owner's (a rollback entry is a step).
+  const scopeVars = { ...stepVariables, ...rb.variables };
   let cellContent = '';
 
   const substituteVars = rb.options?.substitute_vars ?? true;
@@ -497,7 +486,7 @@ function renderRollbackCellMarkdown(
   cellContent += renderTableInstruction(
     rb.instruction,
     env.variables,
-    stepVariables,
+    scopeVars,
     resolveVariables,
     substituteVars,
   );
@@ -509,7 +498,7 @@ function renderRollbackCellMarkdown(
       displayCommand = substituteVariables(
         displayCommand,
         env.variables || {},
-        stepVariables,
+        scopeVars,
       );
     }
     // Code span with pipes escaped for the table (backticks get a longer fence)
@@ -547,7 +536,7 @@ function renderRollbackCellMarkdown(
   if (rb.expect != null) {
     const resolvedExpect =
       resolveVariables && substituteVars
-        ? substituteExpectVars(rb.expect, env.variables || {}, stepVariables)
+        ? substituteExpectVars(rb.expect, env.variables || {}, scopeVars)
         : rb.expect;
     const parts = renderExpectParts(resolvedExpect, 'markdown-table');
     if (parts.length > 0) {
@@ -559,7 +548,7 @@ function renderRollbackCellMarkdown(
 
   const rbConditions = conditionManualTexts(rb, (t) =>
     resolveVariables && substituteVars
-      ? substituteVariables(t, env.variables || {}, stepVariables)
+      ? substituteVariables(t, env.variables || {}, scopeVars)
       : t,
   );
   for (const [icon, line] of [
@@ -571,7 +560,7 @@ function renderRollbackCellMarkdown(
   }
   const rbConfirm = confirmLine(rb.confirm, (t) =>
     resolveVariables && substituteVars
-      ? substituteVariables(t, env.variables || {}, stepVariables)
+      ? substituteVariables(t, env.variables || {}, scopeVars)
       : t,
   );
   if (rbConfirm) {
@@ -610,12 +599,14 @@ function renderRollbackCellMarkdown(
         env,
         resolveVariables,
         operationDir,
-        stepVariables,
+        scopeVars,
         true,
       );
       if (subContent && subContent !== '-') {
         const sep = cellContent ? '<br><br>' : '';
-        const subName = sub.name ? `: ${sub.name}` : '';
+        const subName = sub.name
+          ? `: ${resolveVariables && substituteVars ? substituteVariables(sub.name, env.variables || {}, { ...scopeVars, ...sub.variables }) : sub.name}`
+          : '';
         cellContent += `${sep}**↳ ${i + 1}${subName}**<br>${subContent}`;
       }
     });
@@ -1628,6 +1619,7 @@ function generateManualContent(
   }
 
   // Group steps by phase and generate sections
+  // steps-scope: numbers top-level steps; each row renders its own sub_steps
   if (operation.steps && operation.steps.length > 0) {
     // Group steps by phase (block-aware: `uses:` blocks stay contiguous, so a
     // reused block's preflight checks render next to the block, not hoisted to
@@ -1635,6 +1627,7 @@ function generateManualContent(
     // Authored numbers (`Step N` = the N-th authored step), the same number
     // `generate manual --env`, Confluence, ADF and the run use. A step `when:`
     // leaves out of every column keeps its number as a one-line row.
+    // steps-scope: top-level numbers; each row renders its own sub_steps
     const stepNumbers = new Map(
       operation.steps.map((step, i) => [step, i + 1]),
     );
@@ -1772,8 +1765,9 @@ function generateManualContent(
     operation.steps,
     operation.environments.map((e) => e.name),
   );
-  const stepsWithRollback = scopedSteps.filter(
-    (step) => step.rollback && step.rollback.length > 0,
+  // An entry with nothing to do is not a procedure: no heading for it.
+  const stepsWithRollback = scopedSteps.filter((step) =>
+    (step.rollback ?? []).some(hasRollbackContent),
   );
   if (!aggregateRollbacks && stepsWithRollback.length > 0) {
     markdown += '## 🔄 Rollback Procedures\n\n';
@@ -2198,6 +2192,8 @@ export function generateSingleEnvManual(
     stepVariables: Record<string, any> = {},
     headingOverride?: string,
   ): void {
+    // The entry's own `variables:` over its owner's (a rollback entry is a step).
+    const scopeVars = { ...stepVariables, ...rb.variables };
     const substituteVars = rb.options?.substitute_vars ?? true;
     const resolve = resolveVariables && substituteVars;
     const hashes = '#'.repeat(Math.min(headingLevel, 6));
@@ -2207,7 +2203,7 @@ export function generateSingleEnvManual(
     const heading =
       headingOverride ??
       (rb.name
-        ? `${label}: ${resolve ? resolveCmd(rb.name, stepVariables) : rb.name}`
+        ? `${label}: ${resolve ? resolveCmd(rb.name, scopeVars) : rb.name}`
         : label);
     lines.push(`${hashes} ${heading}`);
     lines.push('');
@@ -2216,7 +2212,7 @@ export function generateSingleEnvManual(
       lines.push('**Instructions**');
       lines.push('');
       lines.push(
-        resolve ? resolveCmd(rb.instruction, stepVariables) : rb.instruction,
+        resolve ? resolveCmd(rb.instruction, scopeVars) : rb.instruction,
       );
       lines.push('');
     }
@@ -2225,7 +2221,7 @@ export function generateSingleEnvManual(
       lines.push('**Command**');
       lines.push('```bash');
       const cmd = rb.command.trimEnd();
-      lines.push(resolve ? resolveCmd(cmd, stepVariables) : cmd);
+      lines.push(resolve ? resolveCmd(cmd, scopeVars) : cmd);
       lines.push('```');
       lines.push('');
     }
@@ -2249,7 +2245,7 @@ export function generateSingleEnvManual(
 
     if (rb.expect != null) {
       const resolvedExpect = resolve
-        ? substituteExpectVars(rb.expect, envVars, stepVariables)
+        ? substituteExpectVars(rb.expect, envVars, scopeVars)
         : rb.expect;
       const parts = renderExpectParts(resolvedExpect, 'markdown');
       if (parts.length > 0) {
@@ -2260,7 +2256,7 @@ export function generateSingleEnvManual(
     }
 
     const rbConditions = conditionManualTexts(rb, (t) =>
-      resolve ? substituteVariables(t, envVars, stepVariables) : t,
+      resolve ? substituteVariables(t, envVars, scopeVars) : t,
     );
     if (rbConditions.condition) {
       lines.push(`> ${rbConditions.condition}`);
@@ -2271,7 +2267,7 @@ export function generateSingleEnvManual(
       lines.push('');
     }
     const rbConfirm = confirmLine(rb.confirm, (t) =>
-      resolve ? substituteVariables(t, envVars, stepVariables) : t,
+      resolve ? substituteVariables(t, envVars, scopeVars) : t,
     );
     if (rbConfirm) {
       lines.push(`- [ ] ☑️ ${rbConfirm}`);
@@ -2328,7 +2324,7 @@ export function generateSingleEnvManual(
         sub,
         `${label}.${subIndex + 1}`,
         Math.min(headingLevel + 1, 6),
-        stepVariables,
+        scopeVars,
       );
     });
   }
@@ -2342,6 +2338,7 @@ export function generateSingleEnvManual(
     lines.push('');
   }
 
+  // steps-scope: numbers top-level steps; renderStep renders each one's sub_steps
   const allSteps = workingOperation.steps ?? [];
   // Authored numbers: "Step 6" is the same step in every manual and in the run.
   // A step `when:` leaves out for this environment keeps its number as a

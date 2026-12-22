@@ -1,0 +1,7 @@
+// audit-ci (v8 takes its settings from this file only; `--moderate
+// --skip-dev` were removed as CLI flags). Production dependencies only,
+// like the `npm audit --omit=dev` step before it in ci.yml.
+{
+  "moderate": true,
+  "skip-dev": true
+}

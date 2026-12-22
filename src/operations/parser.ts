@@ -33,6 +33,10 @@ import {
 import { EnvironmentLoader } from './environment-loader';
 import { expandRollbackShorthand, expandStepShorthand } from './shorthand';
 import { copyStepSource, setStepSource } from './step-source';
+import {
+  inheritRollbackVariables,
+  inheritStepVariables,
+} from './variable-inheritance';
 
 interface ImportContext {
   templateFiles: Set<string>; // Prevent circular uses: imports
@@ -890,9 +894,6 @@ async function resolveStepReferences(
       };
       stampUsesScope(expandedSteps);
       for (const templateStep of expandedSteps) {
-        if (!templateStep.phase) {
-          templateStep.phase = 'flight';
-        }
         templateStep.usesGroup = usesGroup;
         resolvedSteps.push(templateStep);
       }
@@ -907,11 +908,6 @@ async function resolveStepReferences(
           file: importContext.sourceFile,
           path: [...basePath, i],
         });
-
-        // Set default phase if not specified
-        if (!step.phase) {
-          step.phase = 'flight';
-        }
 
         // Expand foreach loops (supports both single var and matrix) via the
         // shared helper — resolves ${VAR} in the foreach block against
@@ -1582,7 +1578,14 @@ export async function parseOperation(
         rawOperation.steps,
         importContext,
       );
-      steps.push(...regularSteps);
+      // `phase` groups the TOP-LEVEL steps (default `flight`). A sub-step
+      // keeps only what its author wrote, so `validate` can tell an authored
+      // sub-step `phase` (not used: it runs in its top-level step's phase)
+      // from this default.
+      for (const step of regularSteps) step.phase ??= 'flight';
+      // A sub-step (and a rollback entry) sees its parent's `variables:`;
+      // its own add to them or win. Once, here, for every consumer.
+      steps.push(...inheritStepVariables(regularSteps));
     } catch (error) {
       if (error instanceof OperationParseError) {
         errors.push(...error.errors);
@@ -1601,10 +1604,12 @@ export async function parseOperation(
   let operationRollbackSteps: RollbackStep[] = [];
   if (rawOperation.rollback && Array.isArray(rawOperation.rollback.steps)) {
     try {
-      operationRollbackSteps = await resolveRollbackReferences(
-        rawOperation.rollback.steps,
-        importContext,
-        commonVariables,
+      operationRollbackSteps = inheritRollbackVariables(
+        await resolveRollbackReferences(
+          rawOperation.rollback.steps,
+          importContext,
+          commonVariables,
+        ),
       );
     } catch (error) {
       if (error instanceof OperationParseError) {

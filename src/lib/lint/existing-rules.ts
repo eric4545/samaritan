@@ -22,7 +22,7 @@ import {
   isShellcheckAvailable,
   lintOperationCommands,
 } from '../shell-lint';
-import { operationNeedsIssues } from '../step-deps';
+import { type DepIssue, operationNeedsIssues } from '../step-deps';
 import {
   capturedVariableNames,
   duplicateStepIds,
@@ -86,6 +86,17 @@ const existing = (
   ...extra,
 });
 
+/** One `needs` analysis per operation, shared by every `deps/*` rule. */
+const needsIssuesCache = new WeakMap<object, DepIssue[]>();
+function needsIssuesOf(operation: Parameters<typeof operationNeedsIssues>[0]) {
+  let issues = needsIssuesCache.get(operation);
+  if (!issues) {
+    issues = operationNeedsIssues(operation);
+    needsIssuesCache.set(operation, issues);
+  }
+  return issues;
+}
+
 const depsRule = (
   kind: string,
   tier: Tier,
@@ -99,11 +110,11 @@ const depsRule = (
     severity,
     what,
     (ctx) =>
-      operationNeedsIssues(ctx.operation)
+      needsIssuesOf(ctx.operation)
         .filter((i) => i.kind === kind)
         .map((i) => ({
           message: i.message,
-          step: i.step ?? ctx.operation.steps[i.stepIndex],
+          step: i.step,
           field: 'needs',
         })),
     extra,
@@ -265,11 +276,11 @@ export const EXISTING_RULES: OperationRule[] = [
     'steps/duplicate-id',
     1,
     'error',
-    'Two top-level steps share an `id`.',
+    'Two steps (sub-steps included) share an `id`.',
     (ctx) =>
       duplicateStepIds(ctx.operation.steps).map((d) => ({
         message: formatDuplicateStepId(d),
-        step: ctx.operation.steps[d.positions[1] - 1],
+        step: d.steps[1],
         field: 'id',
       })),
   ),
@@ -380,7 +391,12 @@ export const EXISTING_RULES: OperationRule[] = [
     },
   ),
   depsRule('cycle', 1, 'error', 'Steps whose `needs` form a cycle.'),
-  depsRule('self-ref', 1, 'error', 'A step that `needs` itself.'),
+  depsRule(
+    'self-ref',
+    1,
+    'error',
+    'A step that `needs` itself or a step that contains it.',
+  ),
   depsRule('forward-ref', 1, 'error', 'A step that `needs` a later step.'),
   depsRule('unknown-ref', 1, 'error', 'A `needs` entry that names no step.'),
   depsRule(
@@ -400,12 +416,6 @@ export const EXISTING_RULES: OperationRule[] = [
     2,
     'warning',
     'A `needs` entry that matches several steps.',
-  ),
-  depsRule(
-    'sub-step-needs',
-    2,
-    'warning',
-    '`needs` on a sub-step (only top-level `needs` are honoured).',
   ),
   existing(
     'compat/discarded-verify',

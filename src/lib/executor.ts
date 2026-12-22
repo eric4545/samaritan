@@ -141,12 +141,15 @@ export class OperationExecutor {
       context,
       status: 'pending',
       currentStepIndex: 0,
+      // steps-scope: the run hands the executor a flat operation
+      // (prepareFlatOperation): sub-steps are entries of this list
       steps: operation.steps.map((step) => ({
         step,
         status: 'pending',
         retryCount: 0,
       })),
       startTime: new Date(),
+      // steps-scope: the run's operation is flat (sub-steps are entries)
       totalSteps: operation.steps.length,
       completedSteps: 0,
       failedSteps: 0,
