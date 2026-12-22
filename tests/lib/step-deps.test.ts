@@ -9,6 +9,7 @@ import {
   sortStepsByDependencies,
   unmetNeeds,
   validateStepDeps,
+  withNeededSubSteps,
 } from '../../src/lib/step-deps';
 import { flattenStepTree } from '../../src/lib/step-walk';
 import type { Step } from '../../src/models/operation';
@@ -490,5 +491,40 @@ describe('needs on sub-steps (nested scopes)', () => {
     assert.deepStrictEqual(sibling, [
       "env-excluded: [staging] Step 1.2 (switch): needs 'warm-cache', which does not run in staging (when: [production])",
     ]);
+  });
+});
+
+describe('withNeededSubSteps: needing a section is needing its sub-steps', () => {
+  const flat = flattenStepTree([
+    step({
+      name: 'Prepare',
+      sub_steps: [
+        step({ name: 'Drain' }),
+        step({ name: 'Snapshot', sub_steps: [step({ name: 'Check' })] }),
+      ],
+    }),
+    step({ name: 'Other' }),
+    step({ name: 'Deploy', needs: ['Prepare'] }),
+  ]);
+  const authored = buildStepDepGraph(flat.steps, {
+    labels: flat.labels,
+    mode: 'nested',
+  });
+
+  it('walks the section, then everything under it', () => {
+    const graph = withNeededSubSteps(authored, flat.labels, () => true);
+    assert.deepStrictEqual(authored.needsListed[5], [0]);
+    assert.deepStrictEqual(graph.needsListed[5], [0, 1, 2, 3]);
+    assert.deepStrictEqual(graph.dependentsByIndex[3], [5]);
+    // The heading alone does not meet the need; what ran is not run again.
+    assert.deepStrictEqual(
+      prerequisitesToRun(graph, 5, (k) => k <= 1),
+      [2, 3],
+    );
+  });
+
+  it('leaves out the sub-steps that are not part of this run', () => {
+    const graph = withNeededSubSteps(authored, flat.labels, (k) => k !== 2);
+    assert.deepStrictEqual(graph.needsListed[5], [0, 1, 3]);
   });
 });

@@ -632,6 +632,31 @@ All notable changes to this project are documented here. This project follows
 
 ### Fixed
 
+- **A parent step's own work is no longer skipped in a run.** A step with
+  `sub_steps` was always taken for a section heading: its command was never
+  shown or pasted, and its approval, required evidence and `confirm:` passed
+  by themselves, while every manual showed them. A parent with work or a gate
+  of its own is now a step, and its sub-steps follow. The same goes for a
+  rollback entry. A parent that only groups its sub-steps is still a heading.
+- **Rollbacks per environment in multi-environment manuals.** Every column
+  showed the base rollback, so with `variants.production` (its `variables`,
+  its own `rollback`, or `variants` on the entry) production's column named
+  another environment's target. Markdown, ADF and Confluence are fixed, also
+  under `aggregate_step_rollbacks`; an entry's own `variants` now work with
+  `--env` too. A step `when:` leaves out of an environment shows `-` there.
+- **Sub-step rollbacks were missing.** Confluence left out the rollback of a
+  sub-step with no sub-steps of its own, and `Rollback Procedures` (Markdown,
+  ADF) listed top-level steps only.
+- **`needs` on a section** is met when its sub-steps have run, not by the
+  heading alone. After a `resume`, "Its needs ran first" names every
+  prerequisite, not only the last one.
+- **The report shows a manual step's command** in sidecar mode, and whether
+  `[y]` ran it. Before, only `type: automatic` steps had one.
+- `validate` no longer warns about an `if:` variable in an environment where
+  the step does not run because all its sub-steps are left out, and
+  `flow/duplicate-command` no longer suggests a `needs:` name that a nearer
+  step of the same name hides.
+
 - **`[p]` / `[!]` changed a command that ends in `;`.** tmux takes a final
   `;` in an argument as its own separator, so `find … -exec ls {} \;` was
   pasted as `… {} ;` and failed. A command over ~16 KB was not pasted at all.

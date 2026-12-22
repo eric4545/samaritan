@@ -76,6 +76,7 @@ import {
 } from '../../lib/evidence-input';
 import { OperationExecutor } from '../../lib/executor';
 import { findShellVarRefs } from '../../lib/expect-lint';
+import { type FlatStep, flattenForEnv } from '../../lib/flat-steps';
 import { buildEffectiveRollback } from '../../lib/global-rollback';
 import { type MockRunResult, runMockExpect } from '../../lib/mock-run';
 import { MultilineBuffer } from '../../lib/multiline-input';
@@ -108,6 +109,7 @@ import {
   insertedDetour,
   interruptedStepRecap,
   pendingReturns,
+  prerequisitesGoneTo,
   type ReconcileRow,
   type RecordedStep,
   type ReturnFrame,
@@ -157,9 +159,9 @@ import {
   prerequisitesToRun,
   type StepDepGraph,
   unmetNeeds,
+  withNeededSubSteps,
 } from '../../lib/step-deps';
 import {
-  childStepLabel,
   describeStepPosition,
   type PositionedStep,
   renderStepPickerRows,
@@ -169,11 +171,10 @@ import {
 } from '../../lib/step-position';
 import {
   mergeStepVariables,
-  mergeStepVariant,
-  shouldRenderStepForEnvironment,
   substituteExpectVars,
   substituteVariables,
 } from '../../lib/step-resolution';
+import { isSectionHeading } from '../../lib/step-walk';
 import {
   attachHintLines,
   bootstrapSessions,
@@ -301,14 +302,6 @@ const MAX_PASTED_EVIDENCE_BYTES = 10 * 1024 * 1024;
  * not a decision about the step that just rendered (#116). Exported for tests.
  */
 export const ENTER_DEBOUNCE_MS = 400;
-
-interface FlatStep {
-  step: Step;
-  /** The name as written in the YAML; `needs` references match this one. */
-  authoredName?: string;
-  label: string;
-  filteredByEnv?: boolean;
-}
 
 interface RunOptions {
   env?: string;
@@ -553,68 +546,6 @@ function runbookChangedMessage(
   ].join('\n');
 }
 
-/** True when a step has at least one displayable content field of its own. */
-function stepHasOwnContent(step: Step): boolean {
-  return !!(
-    step.command ||
-    step.instruction ||
-    step.script ||
-    step.expect != null ||
-    step.evidence
-  );
-}
-
-/**
- * Flatten ALL steps (preserving authored step numbers) while marking those
- * excluded by the target environment so the run loop can auto-skip them
- * silently.  This replaces the old two-pass "filterStepsByEnv →
- * flattenStepsForExecution" approach, fixing the bug where `--from-step N`
- * referred to the post-filter position instead of the authored step N.
- *
- * Filtering rules (consistent with shouldRenderStepForEnvironment):
- *  - A step is self-filtered when its `when` list exists, is non-empty, and
- *    does not include `targetEnv`.
- *  - inheritFiltered propagates a parent's filter down to its children.
- *  - A parent whose children are ALL env-filtered is ALSO marked filteredByEnv
- *    UNLESS the parent itself carries own-content fields (Issue 1 fix).
- *
- * Each step is resolved with `mergeStepVariant(step, targetEnv)` here, once,
- * so everything downstream — display, `[p]`, `[v]`, evidence, rollback —
- * sees the same `variants.<env>` overrides `generate manual --env` renders.
- */
-function flattenAndMarkForEnv(
-  steps: Step[],
-  targetEnv: string,
-  prefix = '',
-  inheritFiltered = false,
-): FlatStep[] {
-  const result: FlatStep[] = [];
-  steps.forEach((authored, i) => {
-    const step = mergeStepVariant(authored, targetEnv);
-    const label = childStepLabel(prefix, i);
-    const selfFiltered =
-      inheritFiltered || !shouldRenderStepForEnvironment(step, targetEnv);
-
-    if (step.sub_steps && step.sub_steps.length > 0) {
-      const childResults = flattenAndMarkForEnv(
-        step.sub_steps,
-        targetEnv,
-        label,
-        selfFiltered,
-      );
-      const allChildrenFiltered =
-        childResults.length > 0 && childResults.every((c) => c.filteredByEnv);
-      const parentFiltered =
-        selfFiltered || (allChildrenFiltered && !stepHasOwnContent(step));
-      result.push({ step, label, filteredByEnv: parentFiltered || undefined });
-      result.push(...childResults);
-    } else {
-      result.push({ step, label, filteredByEnv: selfFiltered || undefined });
-    }
-  });
-  return result;
-}
-
 /**
  * Step dependency graph (from `needs`) over a flat walked list: the run's
  * steps or a rollback's entries, scoped exactly as validate scopes them.
@@ -624,20 +555,23 @@ function flattenAndMarkForEnv(
  * label), so the entries of a step's rollback folded into the global
  * rollback still find each other. `needs` names a step as the author wrote
  * it (`Deploy ${APP}`), so the graph matches on the authored name, not the
- * resolved one.
+ * resolved one. Needing a section is needing its sub-steps
+ * (`withNeededSubSteps`).
  */
 export function depGraphOf(
   flat: FlatStep[],
   scope: 'forward' | 'rollback' = 'forward',
 ): StepDepGraph {
-  return buildStepDepGraph(
-    flat.map((f) =>
-      f.authoredName ? { ...f.step, name: f.authoredName } : f.step,
+  const labels = flat.map((f) => f.label);
+  return withNeededSubSteps(
+    buildStepDepGraph(
+      flat.map((f) =>
+        f.authoredName ? { ...f.step, name: f.authoredName } : f.step,
+      ),
+      { labels, mode: scope === 'rollback' ? 'siblings' : 'nested' },
     ),
-    {
-      labels: flat.map((f) => f.label),
-      mode: scope === 'rollback' ? 'siblings' : 'nested',
-    },
+    labels,
+    (k) => !flat[k].filteredByEnv,
   );
 }
 
@@ -2578,7 +2512,14 @@ class OperationRunner {
     };
     // Site keys of steps / rollback entries skipped because their `if:` or
     // `ask_if:` did not hold: a rollback counts them as not applicable.
-    const conditionSkipped = new Set<string>();
+    const conditionSkipped = new Set<string>(
+      // `resume`: the ones the run skipped before it stopped.
+      buildStepRecords(readLoggedEvents()).flatMap((r) =>
+        r.status === 'skipped' && r.skipReason
+          ? [forwardSite(r.index).key]
+          : [],
+      ),
+    );
     const forwardStatusById = (id: string): string | undefined => {
       const k = flatSteps.findIndex((f) => f.step.id === id);
       if (k < 0) return undefined;
@@ -2705,7 +2646,7 @@ class OperationRunner {
       // Not pre-filtered: entries for other environments are marked (and
       // skipped silently), so the others keep their authored numbers.
       const entries = rbSteps.map((rb) => asStep(rb, ownerVars));
-      return flattenAndMarkForEnv(entries, targetEnv).map((flat) => {
+      return flattenForEnv(entries, targetEnv).map((flat) => {
         const name = substituteVariables(
           flat.step.name,
           vars,
@@ -2738,7 +2679,7 @@ class OperationRunner {
           : step.if !== undefined
             ? `(if: ${step.if.trim()})`
             : undefined;
-        const what = step.sub_steps?.length
+        const what = isSectionHeading(step)
           ? (gate ?? '')
           : gate
             ? gate
@@ -2799,10 +2740,10 @@ class OperationRunner {
         context,
       });
 
-      // Sections (entries with sub-steps) are headings, not work: not counted.
+      // Section headings are not work: not counted.
       const states = rbExecutor.getState().steps;
       const counted = flat.flatMap((f, k) =>
-        f.filteredByEnv || f.step.sub_steps?.length ? [] : [k],
+        f.filteredByEnv || isSectionHeading(f.step) ? [] : [k],
       );
       const executed = counted.filter(
         (k) => states[k].status === 'completed',
@@ -3771,6 +3712,7 @@ class OperationRunner {
       const logSkip = (k: number, reason?: string): void => {
         const site = siteOf(k);
         if (reason) conditionSkipped.add(site.key);
+        else conditionSkipped.delete(site.key);
         logger.emit({
           type: 'step_skip',
           ...site.tag,
@@ -3781,7 +3723,7 @@ class OperationRunner {
           // record still says what was not run.
           ...(reason && site.context ? skippedEntryWhat(flat[k].step) : {}),
         });
-        if (site.context && !flat[k].step.sub_steps?.length)
+        if (site.context && !isSectionHeading(flat[k].step))
           logger.emit({
             type: 'rollback_step',
             ...site.tag,
@@ -3918,7 +3860,7 @@ class OperationRunner {
       // `rollback_step` (outcome + verify), the envelope reports read.
       const emitStepComplete = (s: StepSite): void => {
         logger.emit({ type: 'step_complete', ...s.tag });
-        if (s.context && !flatSteps[s.index]?.step.sub_steps?.length) {
+        if (s.context && !isSectionHeading(flatSteps[s.index].step)) {
           const verified = verifyResults.get(s.key);
           logger.emit({
             type: 'rollback_step',
@@ -3934,11 +3876,11 @@ class OperationRunner {
       // (a step with sub-steps), everything under it. Returns the last flat
       // index skipped, so the loop continues after it.
       // A rollback entry's `if:` reads the entries of its own list: the one
-      // just before (sections are headings, not work) and earlier ones by id.
+      // just before (section headings are not work) and earlier ones by id.
       const walkStatus = (k: number): string =>
         statusForCondition(executor.getState().steps[k].status);
       const isEntry = (k: number): boolean =>
-        !flatSteps[k].filteredByEnv && !flatSteps[k].step.sub_steps?.length;
+        !flatSteps[k].filteredByEnv && !isSectionHeading(flatSteps[k].step);
       const previousEntryStatus = (i: number): string | undefined => {
         for (let k = i - 1; k >= 0; k--) if (isEntry(k)) return walkStatus(k);
         return undefined;
@@ -3978,7 +3920,12 @@ class OperationRunner {
       for (let k = 0; k < startIndex && !inRollback; k++) {
         // Env-filtered steps were auto-skipped silently — exclude them from
         // the report's initial skip list to keep the log clean.
-        if (steps[k].status === 'skipped' && !flatSteps[k].filteredByEnv)
+        // One its condition skipped before a resume is logged, with why.
+        if (
+          steps[k].status === 'skipped' &&
+          !flatSteps[k].filteredByEnv &&
+          !conditionSkipped.has(track.site(k).key)
+        )
           logSkip(k);
       }
 
@@ -4000,10 +3947,10 @@ class OperationRunner {
       // record already).
       for (const f of returns)
         if (f.needs)
-          prerequisitesRun.set(f.to, [
-            ...(prerequisitesRun.get(f.to) ?? []),
-            f.revisiting,
-          ]);
+          prerequisitesRun.set(
+            f.to,
+            prerequisitesGoneTo(readLoggedEvents(), f.to),
+          );
 
       stepLoop: for (let i = startIndex; i < steps.length; i++) {
         // An approval rejected here, or in a rollback walked from here,
@@ -4087,7 +4034,7 @@ class OperationRunner {
         if (
           focusPic &&
           skipOthers &&
-          !(step.sub_steps && step.sub_steps.length > 0) &&
+          !isSectionHeading(step) &&
           !stepBelongsToFocus(step, focusPic)
         ) {
           console.log(`\n${DIVIDER}`);
@@ -4129,14 +4076,18 @@ class OperationRunner {
         // never run again, so a value it recorded stays the one it recorded.
         // Skipped ≠ completed. The operator may start anyway ([y]).
         let needsNote: { action: string; notes: string } | undefined;
-        const missing = unmetNeeds(depGraph, i, stepIsCompleted);
+        // A sub-step its own condition left out is no gap in the section
+        // needed; one `needs` names itself is.
+        const needIsMet = (k: number): boolean =>
+          stepIsCompleted(k) ||
+          (conditionSkipped.has(track.site(k).key) &&
+            !depGraph.resolvedRefs[i].some((r) => r.targets.includes(k)));
+        const missing = unmetNeeds(depGraph, i, needIsMet);
         if (missing.length > 0) {
           const alreadyRun = prerequisitesRun.get(i);
-          const runnable = prerequisitesToRun(
-            depGraph,
-            i,
-            stepIsCompleted,
-          ).filter((k) => !flatSteps[k].filteredByEnv);
+          const runnable = prerequisitesToRun(depGraph, i, needIsMet).filter(
+            (k) => !flatSteps[k].filteredByEnv,
+          );
           const next = runnable.find((k) => !alreadyRun?.includes(k));
           const missingLabels = missing
             .map((k) => `${ref(k)} (${steps[k].status})`)
@@ -4299,7 +4250,7 @@ class OperationRunner {
                   : resolvedInstruction
                     ? { command: resolvedInstruction, instruction: true }
                     : {}),
-                ...(step.sub_steps?.length ? { section: true } : {}),
+                ...(isSectionHeading(step) ? { section: true } : {}),
               }
             : {}),
         });
@@ -4392,9 +4343,10 @@ class OperationRunner {
           }
         }
 
-        // Parent steps (those with sub_steps) are section headers — show any
-        // instruction as context then auto-advance; the sub_steps follow.
-        if (step.sub_steps && step.sub_steps.length > 0) {
+        // A section heading has no work of its own: show any instruction as
+        // context, then auto-advance to its sub-steps. A parent WITH work (a
+        // command, an approval, a gate) goes on below like any other step.
+        if (isSectionHeading(step)) {
           if (resolvedInstruction) console.log(`\n    ${resolvedInstruction}`);
           console.log('    ▶  (section — sub-steps follow)');
           await executor.executeStepManually(i, 'section header');
@@ -4551,12 +4503,6 @@ class OperationRunner {
                 `\n    ${runCommandHeader({ paneTarget: attachedPaneTarget(sessionName), canRun: paneCanRun(sessionName) })}`,
               );
               console.log(renderCodeBlock(resolvedCommand));
-              logger.emit({
-                type: 'command_displayed',
-                ...site.tag,
-                session: sessionName,
-                command: resolvedCommand,
-              });
             } else {
               console.log('\n    Command reference:');
               console.log(renderCodeBlock(resolvedCommand));
@@ -4578,16 +4524,17 @@ class OperationRunner {
               );
             else console.log('\n    Run:');
             if (runnableCommand) console.log(renderCodeBlock(runnableCommand));
-            if (isSidecarAutomatic && runnableCommand) {
-              const sessionName = step.session ?? 'default';
-              logger.emit({
-                type: 'command_displayed',
-                ...site.tag,
-                session: sessionName,
-                command: runnableCommand,
-              });
-            }
           }
+          // The report's record of the command, whatever the step's type:
+          // without it a `[p]` / `[y]` of a manual step left no trace there.
+          // A rollback entry's `step_start` carries its command already.
+          if (mode === 'sidecar' && runnableCommand && !inRollback)
+            logger.emit({
+              type: 'command_displayed',
+              ...site.tag,
+              session: step.session ?? 'default',
+              command: runnableCommand,
+            });
 
           // Baseline the capture offset at the start of each step.
           // Uses captureRef so [t] can swap the backend and this closure stays fresh.
@@ -5758,22 +5705,16 @@ export function prepareFlatOperation(
   // `operation` comes from `parseOperationFile`, which already applied
   // `withInheritedSessions`: a sub-step's or rollback entry's `session` is
   // the one `[p]` uses, the manual shows and lint checks.
-  const flatSteps = flattenAndMarkForEnv(operation.steps, targetEnv).map(
-    (flat) => {
-      const name = substituteVariables(
-        flat.step.name,
-        vars,
-        flat.step.variables,
-      );
-      return name === flat.step.name
-        ? flat
-        : {
-            ...flat,
-            authoredName: flat.step.name,
-            step: { ...flat.step, name },
-          };
-    },
-  );
+  const flatSteps = flattenForEnv(operation.steps, targetEnv).map((flat) => {
+    const name = substituteVariables(flat.step.name, vars, flat.step.variables);
+    return name === flat.step.name
+      ? flat
+      : {
+          ...flat,
+          authoredName: flat.step.name,
+          step: { ...flat.step, name },
+        };
+  });
   const execOperation = { ...operation, steps: flatSteps.map((f) => f.step) };
   // After the variant merge, so a `variants.<env>.rollback` entry gets the
   // default too. Run-time only: `generate` never sees this copy.

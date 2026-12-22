@@ -472,6 +472,30 @@ describe('generateReport (issue #10)', () => {
     }
   });
 
+  it('a skipped step does not claim its command was run', () => {
+    const jsonlPath = writeTempJsonl(
+      makeJsonl([
+        { type: 'session_start', op: 'sidecar.yaml' },
+        ...[0, 1].flatMap((step) => [
+          { type: 'step_start', step, name: `Step ${step}` },
+          { type: 'command_displayed', step, command: `echo ${step}` },
+        ]),
+        { type: 'user_input', step: 1, action: 'enter_sent' },
+        { type: 'step_skip', step: 0 },
+        { type: 'step_skip', step: 1 },
+        { type: 'session_end', status: 'completed', steps_completed: 0 },
+      ]),
+    );
+    try {
+      const md = generateReport(jsonlPath);
+      assert.ok(md.includes('**Command (shown, step skipped)**: `echo 0`'), md);
+      // [y] ran it before the operator skipped the rest of the step.
+      assert.ok(md.includes('**Command (run by operator)**: `echo 1`'), md);
+    } finally {
+      rmSync(dirname(jsonlPath), { recursive: true, force: true });
+    }
+  });
+
   it('command_displayed renders as "Command (run by operator)" in sidecar mode', () => {
     const withDisplayed = makeJsonl([
       {

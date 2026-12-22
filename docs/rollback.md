@@ -166,7 +166,8 @@ whatever the same YAML does on a step, it does on a rollback entry.
 
 - **Numbers and sections.** Entries are numbered like steps, sub-steps
   included (`[↩ Rollback 1.2 · 3/5]`, `Section : Rollback 1: Restore
-  traffic`). An entry with `sub_steps` is a section heading, not work.
+  traffic`). An entry with `sub_steps` and no work of its own is a section
+  heading, not work; one with a command runs it, then its sub-steps.
 - **`when:` at every level.** An entry or nested sub-step for other
   environments is left out. The others keep their numbers, as in the
   manuals.

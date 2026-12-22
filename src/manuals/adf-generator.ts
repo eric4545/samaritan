@@ -37,7 +37,11 @@ import {
 } from '../lib/global-rollback';
 import { indexToLetters } from '../lib/letter-sequence';
 import { groupByPhase } from '../lib/phase-grouping';
-import { hasRollbackContent, rollbackAppliesToEnv } from '../lib/rollback';
+import {
+  hasRollbackContent,
+  rollbackEntryIn,
+  withRollbackPerEnv,
+} from '../lib/rollback';
 import { withInheritedSessions } from '../lib/session-inheritance';
 import {
   mergeStepVariant,
@@ -51,6 +55,7 @@ import {
   isStepInScope,
   outOfScopeNote,
 } from '../lib/step-scope';
+import { flattenStepTree } from '../lib/step-walk';
 import { formatTimelineForDisplay } from '../lib/timeline-format';
 import type {
   Environment,
@@ -127,9 +132,8 @@ function buildRollbackCellNodes(
   // `when:` at every level: an entry for other environments has nothing in
   // this environment's cell (a nested one is skipped by the recursion below,
   // keeping its siblings' numbers).
-  const rb = authored;
-  if (!rollbackAppliesToEnv(rb, env.name))
-    return bare ? [] : [paragraph(text('-'))];
+  const rb = rollbackEntryIn(authored, env.name);
+  if (!rb) return bare ? [] : [paragraph(text('-'))];
   // The entry's own `variables:` over its owner's (a rollback entry is a step).
   const scopeVars = { ...stepVariables, ...rb.variables };
   const cellContent: any[] = [];
@@ -282,7 +286,7 @@ export function generateADF(
   operationDir?: string,
 ): object {
   // A sub-step with no `session:` shows its nearest ancestor's.
-  const operation = withInheritedSessions(authored);
+  const operation = withRollbackPerEnv(withInheritedSessions(authored));
   // Filter environments if specified
   let environments = operation.environments;
   if (targetEnvironment) {
@@ -447,7 +451,8 @@ export function generateADF(
     environmentNames,
   );
   // An entry with nothing to do is not a procedure: no heading for it.
-  const stepsWithRollback = scopedSteps.filter((step) =>
+  // Sub-steps too: the section must hold the whole recovery.
+  const stepsWithRollback = flattenStepTree(scopedSteps).steps.filter((step) =>
     (step.rollback ?? []).some(hasRollbackContent),
   );
   if (!aggregateRollbacks && stepsWithRollback.length > 0) {

@@ -2049,12 +2049,8 @@ describe('sidecar e2e (real tmux)', () => {
         await sleep(1000);
         d.type(launch(ws.dir, `run ${ws.op} --env staging --attach ${work}`));
         await d.waitFor('Wait for web-server', { timeoutMs: 40_000 });
-        assert.ok(
-          d
-            .capture()
-            .includes('Flow: ! pastes the command into the pane and runs it'),
-          'the run flow legend is spelled out once',
-        );
+        // Printed a few lines after the heading: wait for it, never read once.
+        await d.waitFor('Flow: ! pastes the command into the pane and runs it');
         d.key('p');
         await d.waitFor('[y] to run it', { timeoutMs: 15_000 });
         d.key('y');

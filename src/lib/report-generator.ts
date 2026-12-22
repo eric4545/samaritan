@@ -738,7 +738,9 @@ function renderStep(
     if (cmd.displayed) {
       lines.push(
         ...renderCommand(
-          '**Command (run by operator)**',
+          step.status === 'skipped' && !cmd.enterSent
+            ? '**Command (shown, step skipped)**'
+            : '**Command (run by operator)**',
           redact(cmd.command),
           cmd.enterSent ? ` — ⏎ ${ENTER_SENT_NOTE}` : '',
         ),

@@ -270,6 +270,61 @@ describe('run: needs runs an unmet prerequisite first, then comes back', () => {
   });
 });
 
+describe('run: needs a section', () => {
+  let dir: string;
+  let home: string;
+  let op: string;
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'samaritan-needs-section-'));
+    home = mkdtempSync(join(tmpdir(), 'samaritan-needs-section-home-'));
+    op = join(dir, 'op.yaml');
+    copyFileSync(getFixturePath('needsSection'), op);
+  });
+  afterEach(() => {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(home, { recursive: true, force: true });
+  });
+
+  // Flat order: 0 Prepare (1), 1 Drain, 2 Warm cache, 3 Page on-call
+  // (production only), 4 Snapshot, 5 Deploy (2).
+  it('runs every sub-step of it, not only the heading; a resume still says all', async () => {
+    // Enter → heading, Drain ↵, "cache cold?" n, then abort on Snapshot.
+    const out = await runSequenced(
+      ['run', op, '--env', 'staging', '--from-step', '2'],
+      ['', '', 'n', 'q'],
+      home,
+    );
+    assert.ok(out.includes('This step needs: Step 1: Prepare (skipped)'), out);
+    assert.ok(!out.includes('Page on-call'), 'not in this environment');
+    const { id } = runArtifacts(dir);
+    await runSequenced(['resume', id], ['', '', ''], home);
+
+    const { events, report } = runArtifacts(dir);
+    const order = events
+      .filter((e) => e.type === 'step_start')
+      .map((e) => e.step);
+    assert.deepStrictEqual(order, [0, 1, 2, 4, 4, 5]);
+    assert.ok(
+      report.includes(
+        '- ⛓ Its needs ran first: Step 1: Prepare, Step 1.1: Drain, Step 1.2: Warm cache, Step 1.4: Snapshot',
+      ),
+      report,
+    );
+  });
+
+  it('a sub-step its condition left out does not hold the need up', async () => {
+    // Drain ↵, "cache cold?" n, Snapshot ↵, Deploy ↵.
+    const out = await runSequenced(
+      ['run', op, '--env', 'staging'],
+      ['', 'n', '', '', ''],
+      home,
+    );
+    assert.ok(!out.includes('This step needs'), out);
+    assert.ok(runArtifacts(dir).report.includes('✅ completed'));
+  });
+});
+
 describe('run: needs on a sub-step', () => {
   // Flat order: 0 prepare (1), 1 rotate-web-server (2), 2 enter-workdir
   // (2.1), 3 restart (2.2), 4 rotate-api-gateway (3), 5 enter-workdir (3.1),

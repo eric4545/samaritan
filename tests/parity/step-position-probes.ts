@@ -341,12 +341,8 @@ export const PARITY_FIELDS: Record<string, ParityEntry> = {
         title: 'a rollback entry is shown',
         subject: { rollback: [{ command: 'echo undo' }] },
         layout: {
-          consumers: [
-            'ADF --env',
-            'manual (multi-env, --gantt)',
-            'manual (multi-env, --resolve-vars)',
-          ],
-          why: "a top-level step's rollback is drawn in Rollback Procedures, a sub-step's inline in its row (manuals.md)",
+          consumers: ['ADF --env', 'Confluence'],
+          why: "a sub-step's rollback is a row of the step table; a top-level step's has a table of its own (manuals.md)",
         },
       },
       {

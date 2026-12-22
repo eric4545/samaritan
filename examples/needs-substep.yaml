@@ -17,6 +17,9 @@ description: |
   name that matches no step, a later step, a cycle, the step that contains
   it, or a step `when:` leaves out of an environment.
 
+  Needing a step that has sub-steps means needing all of them
+  (`--from-step 4` walks both sections first).
+
 environments:
   - name: staging
     description: Staging environment
@@ -41,3 +44,9 @@ steps:
       - uses: ./templates/rotate-service.yaml
         with:
           SERVICE: api-gateway
+
+  # Needs both sections: everything under them, not only their headings.
+  - name: Announce the end
+    type: manual
+    needs: [Rotate web-server, Rotate api-gateway]
+    instruction: Post in the ops channel that both services are back.

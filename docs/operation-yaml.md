@@ -404,7 +404,10 @@ name resolves like a nested scope: among the step's **siblings** first, then
 among its parent's siblings, and so on up to the top-level steps; the first
 level with a match wins. So a sub-step can need an earlier sibling or an
 earlier step of any enclosing level, but not a sub-step of another parent,
-and a top-level step cannot name a sub-step. A step cannot need the step that
+and a top-level step cannot name a sub-step. Needing a step that has
+sub-steps means needing **all of them**: the run walks each one that has not
+completed. Sub-steps for another environment do not count, nor do those their
+own `if:` / `ask_if:` left out. A step cannot need the step that
 contains it (`validate` reports it as a self-reference). A step that comes
 from a `uses:` file resolves a name inside that file's copy first, then in
 the operation that imports it: one file used twice keeps its own derivation
@@ -584,6 +587,13 @@ steps:
           types: [screenshot]
 ```
 
+**A parent is a heading or a step.** In a run, a parent that only groups its
+sub-steps (at most an `instruction` for context) is a heading: it is printed
+and the run goes on to the first sub-step. A parent with work or a gate of its
+own (`command`, `script`, `expect`, `confirm`, `type: approval` or required
+`evidence`) is a step like any other: you do it first, then its sub-steps
+follow. Skipping it with `[s]` skips only its own work.
+
 **Nested Sub-steps (Multi-level):**
 
 Sub-steps can be nested up to 4 levels deep for organizing complex multi-tier deployments:
@@ -708,9 +718,9 @@ steps:
         timeout: 1800
 ```
 
-Fields you can override in `variants`: `instruction`, `command`, `timeout`, `pic`, `reviewer`, `evidence`.
+Fields you can override in `variants`: `instruction`, `command`, `timeout`, `pic`, `reviewer`, `evidence`, `expect`, `variables`, `rollback`.
 
-Variants apply everywhere an environment is chosen: `generate manual --env`, `run --env` (the command shown, pasted with `[p]`, and verified with `[v]`), `run --mock`, and `diff`.
+Variants apply in every manual, with `--env` or with one column per environment (a step's rollback included: each column shows that environment's variables and entries), and in `run --env` (the command shown, pasted with `[p]`, and verified with `[v]`), `run --mock`, and `diff`.
 
 See `tests/fixtures/operations/features/when-and-variants.yaml` for a complete example.
 

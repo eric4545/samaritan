@@ -1,0 +1,26 @@
+name: Needs Section
+version: 1.0.0
+description: A step that needs a whole section, one sub-step of it only in production
+
+environments:
+  - name: staging
+    description: Staging
+  - name: production
+    description: Production
+
+steps:
+  - name: Prepare
+    sub_steps:
+      - name: Drain
+        command: echo drain
+      - name: Warm cache
+        ask_if: Is the cache cold?
+        command: echo warm
+      - name: Page on-call
+        when: [production]
+        command: echo page
+      - name: Snapshot
+        command: echo snapshot
+  - name: Deploy
+    needs: [Prepare]
+    command: echo deploy

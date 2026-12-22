@@ -1,5 +1,5 @@
 import type { CaptureRule, Step } from '../../models/operation';
-import { stepDisplayName } from '../step-walk';
+import { isSectionHeading, stepDisplayName } from '../step-walk';
 import {
   baseName,
   describeCommand,
@@ -475,8 +475,7 @@ function commandIdentity(
 }
 
 /** A parent that only groups sub-steps: not something the operator does. */
-const groupsOnly = (info: StepInfo): boolean =>
-  !info.text && ((info.step as Step).sub_steps?.length ?? 0) > 0;
+const groupsOnly = (info: StepInfo): boolean => isSectionHeading(info.step);
 
 /** `NAME=$(read …)` in one step: the read that sets a shell variable. */
 interface Derivation {
@@ -582,11 +581,32 @@ const canNeed = (earlier: StepInfo, later: StepInfo): boolean =>
     : earlier.ancestors.every((a, k) => later.ancestors[k] === a) &&
       !later.ancestors.includes(earlier.step);
 
+/**
+ * Does `ref` on `later` name another step than `earlier`? The level nearest
+ * `later` with a match wins, so a sibling of the same name hides `earlier`.
+ */
+const isShadowed = (
+  ref: string,
+  earlier: StepInfo,
+  later: StepInfo,
+  steps: StepInfo[],
+): boolean =>
+  steps.some((s) => {
+    const { id, name } = (s.base ?? s).step as Step;
+    return (
+      (id === ref || name === ref) &&
+      canNeed(s, later) &&
+      s !== later &&
+      s.ancestors.length > earlier.ancestors.length
+    );
+  });
+
 /** The message for a derivation `later` repeats from `earlier`. */
 function rederiveMessage(
   d: Derivation,
   earlier: StepInfo,
   later: StepInfo,
+  steps: StepInfo[],
   tools: OperationRuleContext['tools'],
 ): string {
   const read = d.reads[0];
@@ -594,10 +614,11 @@ function rederiveMessage(
   const ref = needsRef(earlier);
   const head = `\`${d.name}=$(${describeCommand(read, tools)} …)\` derives \`${d.name}\` again, as ${noun} "${stepDisplayName(earlier.step)}" did, and nothing in between changes what it reads`;
   const needs = ((later.base ?? later).step as Step).needs ?? [];
-  if (needs.includes(ref)) {
+  const names = !!ref && !isShadowed(ref, earlier, later, steps);
+  if (names && needs.includes(ref)) {
     return `${head}; this ${noun} already \`needs\` it, so remove the copy`;
   }
-  if (canNeed(earlier, later) && ref) {
+  if (names && canNeed(earlier, later)) {
     return `${head}; derive it once and give this ${noun} \`needs: [${ref}]\` (the run walks that ${noun} first when it has not run), or list the command in the rule's \`allow\` option if the repeat is on purpose`;
   }
   return `${head}; derive it once and remove the copy, or list the command in the rule's \`allow\` option if the repeat is on purpose`;
@@ -636,7 +657,11 @@ function repeatedDerivations(
       if (!earlier || d.cmds.some(allowed) || found.has(at)) continue;
       found.set(
         at,
-        commandHit(info, at, rederiveMessage(d, earlier.info, info, tools)),
+        commandHit(
+          info,
+          at,
+          rederiveMessage(d, earlier.info, info, steps, tools),
+        ),
       );
     }
     derived = derived.filter(

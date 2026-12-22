@@ -1,0 +1,43 @@
+name: Parent With Work
+version: 1.0.0
+description: Parents that have work, a gate or a rollback of their own next to sub-steps
+
+environments:
+  - name: staging
+    description: Staging
+
+steps:
+  - name: Drain node
+    command: echo drain
+    sub_steps:
+      - name: Check drained
+        command: echo check
+    rollback:
+      - name: Undrain node
+        command: echo undrain
+        sub_steps:
+          - name: Check undrained
+            command: echo check-undrained
+      - name: Tell the team
+        sub_steps:
+          - name: Post a note
+            instruction: Post a note
+  - name: Record state
+    instruction: Record the state
+    evidence:
+      required: true
+      types: [text]
+    sub_steps:
+      - name: Compare state
+        command: echo compare
+  - name: Check dashboard
+    confirm: The dashboard is green
+    sub_steps:
+      - name: Close dashboard
+        command: echo close
+  - name: Sign off
+    type: approval
+    instruction: The lead signs off
+    sub_steps:
+      - name: Switch traffic
+        command: echo switch

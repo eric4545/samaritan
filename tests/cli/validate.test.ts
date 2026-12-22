@@ -613,7 +613,7 @@ describe('validate: a sub-step gets the checks a top-level step gets', () => {
   it('-v counts every step, sub-steps included, like the run banner', () => {
     const r = runCli(['validate', '-v', 'examples/needs-substep.yaml']);
     assert.strictEqual(r.status, 0, r.stdout);
-    assert.match(r.stdout, /🔧 Steps: 7 \(3 top-level\)/);
+    assert.match(r.stdout, /🔧 Steps: 8 \(4 top-level\)/);
   });
 
   after(() => rmSync(dir, { recursive: true, force: true }));

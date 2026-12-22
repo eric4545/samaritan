@@ -38,6 +38,24 @@ export function* walkOperationSteps(
   yield* walkSteps(operation.rollback?.steps);
 }
 
+/**
+ * A parent that only groups its sub-steps: a heading, with nothing of its own
+ * for the operator to do or answer. A parent WITH a command, a script, an
+ * approval, a check or a gate is a step like any other, and its sub-steps
+ * follow it. The one answer to "is this a section?" for every consumer.
+ */
+export function isSectionHeading(step: AnyStep): boolean {
+  return (
+    !!step.sub_steps?.length &&
+    !step.command &&
+    !step.script &&
+    step.type !== 'approval' &&
+    step.expect === undefined &&
+    step.confirm === undefined &&
+    !step.evidence?.required
+  );
+}
+
 /** Display name for a step; rollback steps may have none. */
 export function stepDisplayName(step: AnyStep): string {
   return step.name || '(rollback)';

@@ -1,4 +1,4 @@
-import type { ExpectConfig, Step } from '../models/operation';
+import type { ExpectConfig, RollbackStep, Step } from '../models/operation';
 import { isPrimitiveExpectShorthand } from './assertions';
 import { substituteTemplateLiterals } from './line-templates';
 import { resolveVariableChains } from './variable-resolver';
@@ -136,8 +136,12 @@ export function resolveDisplayText(
 /**
  * Merge step variants for a specific environment with base step properties.
  * Returns the merged step (base + variant overrides) for the given environment.
+ * A rollback entry is a step: it takes `variants` the same way.
  */
-export function mergeStepVariant(step: Step, environmentName: string): Step {
+export function mergeStepVariant<T extends Step | RollbackStep>(
+  step: T,
+  environmentName: string,
+): T {
   if (!step.variants || !step.variants[environmentName]) {
     return step;
   }

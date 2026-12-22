@@ -174,6 +174,9 @@ steps:
 - Accepted on steps, sub-steps, `uses:` entries and rollback steps.
 - Variable precedence: `common_variables` < group `variables` < environment
   `variables` < `step.variables`.
+- In a run, a parent with a `command`, `script`, `expect`, `confirm`,
+  `type: approval` or required `evidence` is a step (done first, its
+  sub-steps follow); any other parent is a heading the run passes by itself.
 - A sub-step sees its parent's (and each ancestor's) `variables:`; its own
   add to them or win. A parent's `variants.<env>.variables` reach its
   sub-steps in that env. A rollback entry's own `variables:` sit on top of
@@ -200,7 +203,9 @@ foreach step is matched by its original authored name → all expanded instances
 Forward flow: every step, sub-steps too. A name resolves like a nested scope:
 siblings first, then each enclosing level up to the top-level steps (first
 level with a match wins); a top-level step cannot name a sub-step, and a step
-needing the step that contains it is a self-ref error.
+needing the step that contains it is a self-ref error. Needing a step with
+sub-steps means needing all of them (not those for another environment or
+left out by their own condition).
 A step from a `uses:` file resolves inside its own copy of the file first, then
 in the importing operation. Rollback entries `needs` entries of the SAME list
 (a step's `rollback:`, `rollback.steps:`, an entry's `sub_steps:`), never a

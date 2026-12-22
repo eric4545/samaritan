@@ -30,7 +30,9 @@ import {
   filterRollbackStepsForEnvironment,
   hasRollbackContent,
   rollbackAppliesToEnv,
+  rollbackEntryIn,
   scopeStepRollbacksToEnv,
+  withRollbackPerEnv,
 } from '../lib/rollback';
 import { withInheritedSessions } from '../lib/session-inheritance';
 import {
@@ -41,7 +43,7 @@ import {
   substituteVariables,
 } from '../lib/step-resolution';
 import { isStepInScope, outOfScopeNote } from '../lib/step-scope';
-import { timelineSteps } from '../lib/step-walk';
+import { flattenStepTree, timelineSteps } from '../lib/step-walk';
 import { formatTimelineForDisplay } from '../lib/timeline-format';
 import type {
   Environment,
@@ -474,8 +476,8 @@ function renderRollbackCellMarkdown(
   // `when:` at every level: an entry for other environments has nothing in
   // this environment's cell (a nested one is skipped by the recursion below,
   // keeping its siblings' numbers).
-  const rb = authored;
-  if (!rollbackAppliesToEnv(rb, env.name)) return '-';
+  const rb = rollbackEntryIn(authored, env.name);
+  if (!rb) return '-';
   // The entry's own `variables:` over its owner's (a rollback entry is a step).
   const scopeVars = { ...stepVariables, ...rb.variables };
   let cellContent = '';
@@ -1549,7 +1551,7 @@ function generateManualContent(
   operationDir?: string,
 ): string {
   // A sub-step with no `session:` shows its nearest ancestor's.
-  const operation = withInheritedSessions(authored);
+  const operation = withRollbackPerEnv(withInheritedSessions(authored));
   // When aggregate_step_rollbacks is on, per-step rollbacks are centralized in
   // the bottom Rollback Plan; inline blocks collapse to jump-links and the
   // duplicate Rollback Procedures section is dropped.
@@ -1766,7 +1768,8 @@ function generateManualContent(
     operation.environments.map((e) => e.name),
   );
   // An entry with nothing to do is not a procedure: no heading for it.
-  const stepsWithRollback = scopedSteps.filter((step) =>
+  // Sub-steps too: the section must hold the whole recovery.
+  const stepsWithRollback = flattenStepTree(scopedSteps).steps.filter((step) =>
     (step.rollback ?? []).some(hasRollbackContent),
   );
   if (!aggregateRollbacks && stepsWithRollback.length > 0) {
@@ -2186,12 +2189,13 @@ export function generateSingleEnvManual(
   // steps are structurally like normal steps: optional name in the heading plus
   // nested sub_steps numbered <label>.N, <label>.N.M, …
   function renderRollbackStepSingleEnv(
-    rb: RollbackStep,
+    authored: RollbackStep,
     label: string,
     headingLevel: number,
     stepVariables: Record<string, any> = {},
     headingOverride?: string,
   ): void {
+    const rb = mergeStepVariant(authored, targetEnv);
     // The entry's own `variables:` over its owner's (a rollback entry is a step).
     const scopeVars = { ...stepVariables, ...rb.variables };
     const substituteVars = rb.options?.substitute_vars ?? true;
