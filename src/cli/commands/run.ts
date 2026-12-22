@@ -126,6 +126,7 @@ import {
 import { withInheritedSessions } from '../../lib/session-inheritance';
 import {
   buildStepRecords,
+  createEventLogReader,
   foldEvents,
   readEvents,
 } from '../../lib/session-log';
@@ -143,6 +144,9 @@ import {
 import { SessionState } from '../../lib/session-state';
 import {
   evidenceGateMessage,
+  FINISH_BELL_MS,
+  formatElapsed,
+  renderRunningLine,
   runCommandHeader,
   sidecarFlowLegend,
   stepActionHints,
@@ -1426,6 +1430,12 @@ class OperationRunner {
           for (const line of attachHintLines(tmuxName, !!process.env.TMUX))
             console.log(`   ${line}`);
         }
+        for (const name of boot.waitingForLogin) {
+          const env = Object.keys(operation.sessions[name]?.env ?? {});
+          console.warn(
+            `   🔑 Session ${name} is waiting for you to log in (password or host key): answer it in its window (tmux attach -t ${tmuxName}).${env.length > 0 ? ` Its env was not set there, set it after the login: ${env.join(', ')}` : ''}`,
+          );
+        }
         console.log('');
         return { tmuxSession: boot.tmux, captureBackend: boot.tmux };
       } catch (err: any) {
@@ -2063,6 +2073,7 @@ class OperationRunner {
     // save in SessionManager records a stale index — this explicit sync
     // persists the post-advance state so `samaritan resume` continues at the
     // right step instead of repeating the one just completed.
+    const readLoggedEvents = createEventLogReader(logger.path);
     const persistProgress = (): void => {
       sessionManager.updateSessionFromExecutor(
         state.context.sessionId,
@@ -2078,7 +2089,7 @@ class OperationRunner {
       // after every step.
       sessionManager.updateStepLog(
         state.context.sessionId,
-        buildStepRecords(readEvents(logger.path)),
+        buildStepRecords(readLoggedEvents()),
       );
     };
 
@@ -2392,9 +2403,25 @@ class OperationRunner {
       watch: RunWatch,
       verifyNext: boolean,
     ): Promise<'prompt' | 'quiet' | 'gone' | 'key'> => {
-      console.log(
-        `    ⏳ Running…${verifyNext ? ' verify follows when it finishes' : ''} · any key: stop waiting`,
-      );
+      // On a TTY the line counts up in place, so a slow command and a stuck
+      // one look different without going to the other pane.
+      const live = !!process.stdin.isTTY && !!process.stdout.isTTY;
+      const startedAt = Date.now();
+      let shownSeconds = 0;
+      const runningLine = (lastChange: number): string =>
+        renderRunningLine({
+          elapsedMs: Date.now() - startedAt,
+          quietMs: Date.now() - lastChange,
+          verifyNext,
+          columns: process.stdout.columns,
+        });
+      if (live) process.stdout.write(runningLine(startedAt));
+      else console.log(runningLine(startedAt));
+      let lineOpen = live;
+      const endRunningLine = (): void => {
+        if (lineOpen) process.stdout.write('\n');
+        lineOpen = false;
+      };
       let keyPressed = false;
       let stopKeys = (): void => {};
       if (process.stdin.isTTY) {
@@ -2407,6 +2434,7 @@ class OperationRunner {
         process.stdin.resume();
         const handler = (_ch: string | undefined, key: any) => {
           if (key?.ctrl && key.name === 'c') {
+            endRunningLine();
             stopKeys();
             process.kill(process.pid, 'SIGINT');
             return;
@@ -2440,7 +2468,20 @@ class OperationRunner {
             offset,
             Date.now() - lastChange,
           );
-          if (result === 'running') continue;
+          if (result === 'running') {
+            const seconds = Math.floor((Date.now() - startedAt) / 1000);
+            if (lineOpen && seconds !== shownSeconds) {
+              shownSeconds = seconds;
+              process.stdout.write(`\r\x1b[2K${runningLine(lastChange)}`);
+            }
+            continue;
+          }
+          endRunningLine();
+          const took = formatElapsed(Date.now() - startedAt);
+          // A long wait: ring the terminal bell (tmux marks the window), the
+          // operator is probably looking elsewhere.
+          if (live && Date.now() - startedAt >= FINISH_BELL_MS)
+            process.stdout.write('\x07');
           if (result === 'gone')
             console.log(
               '    ⚠️  Lost track of the pane — press [v] once the command is done.',
@@ -2454,14 +2495,16 @@ class OperationRunner {
             console.log(
               '    ⏸  No output for a few seconds, but the pane is not back at its prompt — the command may still be running.',
             );
-          else console.log('    ✔  Finished.');
+          else console.log(`    ✔  Finished. (${took})`);
           return result;
         }
+        endRunningLine();
         console.log(
           '    ↩  Stopped waiting — press [v] once the command is done.',
         );
         return 'key';
       } finally {
+        endRunningLine();
         stopKeys();
       }
     };
@@ -4650,8 +4693,15 @@ class OperationRunner {
             }
             const beforePaste = backend.paneState?.(sessionName);
             // Anchor [v] to this paste: only output after it counts.
+            const previousAnchor = captureRef.pasteAnchor;
             recordPasteAnchor(backend, sessionName, beforePaste);
-            backend.pasteCommand(sessionName, runnableCommand);
+            if (!backend.pasteCommand(sessionName, runnableCommand)) {
+              captureRef.pasteAnchor = previousAnchor;
+              console.log(
+                `    🛑 Nothing pasted: tmux did not accept it for ${backend.describeTarget(sessionName)}. If that pane was closed, press [t] to attach another one.`,
+              );
+              return false;
+            }
             const pending: PendingPaste = {
               backend,
               sessionName,
@@ -4988,10 +5038,6 @@ class OperationRunner {
                 );
                 continue;
               }
-              // Tear down a previous TmuxPaneCapture (never tear down a spawn-own TmuxSession)
-              if (captureRef.backend && captureRef.backend !== tmuxSession) {
-                captureRef.backend.teardown();
-              }
               const newCapture = new TmuxPaneCapture(
                 `${state.context.sessionId}-${i}`,
                 targetAns,
@@ -5002,6 +5048,12 @@ class OperationRunner {
                   '    ⚠️  That is the pane samaritan runs in — pick the pane where you run commands.',
                 );
                 continue;
+              }
+              // Only once the new pane is accepted: a refused pick keeps the
+              // capture it has. Tear down a previous TmuxPaneCapture (never
+              // a spawn-own TmuxSession).
+              if (captureRef.backend && captureRef.backend !== tmuxSession) {
+                captureRef.backend.teardown();
               }
               const { previousOwner } = newCapture.attach();
               if (previousOwner)

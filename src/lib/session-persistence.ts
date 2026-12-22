@@ -3,6 +3,8 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  renameSync,
+  rmSync,
   unlinkSync,
   writeFileSync,
 } from 'node:fs';
@@ -118,13 +120,16 @@ function reviveDates(session: OperationSession): OperationSession {
 }
 
 export function saveSession(session: OperationSession): void {
+  const path = sessionPath(session.id);
+  // Written beside the file, then renamed over it: a process killed in the
+  // middle of a save must not leave half a JSON file, which `resume` reads
+  // as "Session not found".
+  const partial = `${path}.${process.pid}.tmp`;
   try {
-    writeFileSync(
-      sessionPath(session.id),
-      JSON.stringify(session, null, 2),
-      'utf-8',
-    );
+    writeFileSync(partial, JSON.stringify(session, null, 2), 'utf-8');
+    renameSync(partial, path);
   } catch (err: any) {
+    rmSync(partial, { force: true });
     // Persistence is best-effort; don't crash the run if writes fail —
     // but surface the failure so a broken resume isn't a surprise later.
     console.error(`⚠️  Failed to persist session ${session.id}: ${err.message}`);

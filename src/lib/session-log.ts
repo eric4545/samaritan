@@ -8,6 +8,7 @@ import type {
   StepVerification,
   VerificationCheck,
 } from '../models/step-record';
+import { readFileFrom } from './read-file-from';
 
 export interface SessionEvent {
   ts: string;
@@ -31,6 +32,10 @@ export function readEvents(jsonlPath: string): SessionEvent[] {
     return [];
   }
 
+  return applyRunbookReconciles(parseEventLines(content));
+}
+
+function parseEventLines(content: string): SessionEvent[] {
   const events: SessionEvent[] = [];
   for (const line of content.trim().split('\n').filter(Boolean)) {
     try {
@@ -39,7 +44,31 @@ export function readEvents(jsonlPath: string): SessionEvent[] {
       // skip malformed line
     }
   }
-  return applyRunbookReconciles(events);
+  return events;
+}
+
+/**
+ * `readEvents` for a log that is still being written: each call parses only
+ * the complete lines appended since the last one. The run loop folds the log
+ * after every step; re-parsing all of it (verify output included) made each
+ * step slower than the one before. Same result as `readEvents`.
+ */
+export function createEventLogReader(jsonlPath: string): () => SessionEvent[] {
+  const events: SessionEvent[] = [];
+  let offset = 0;
+  return () => {
+    try {
+      const added = readFileFrom(jsonlPath, offset);
+      // A line still being written waits for its newline.
+      const end = added.lastIndexOf('\n') + 1;
+      for (const e of parseEventLines(added.toString('utf-8', 0, end)))
+        events.push(e);
+      offset += end;
+    } catch {
+      // no log (yet): nothing to add
+    }
+    return applyRunbookReconciles([...events]);
+  };
 }
 
 /** The manual's step number a `step_start`/`step_skip` event carries, if any. */
@@ -179,6 +208,7 @@ export function foldEvents(events: SessionEvent[]): {
           if (action === 'enter_sent') {
             const last = currentStep.commands.at(-1);
             if (last) last.enterSent = true;
+            delete currentStep.doneWithoutRun;
           } else if (action === 'verify_ok') {
             currentStep.verification ??= { pass: true, checks: [] };
             currentStep.verification.verifiedBy = event.actor as string;
@@ -201,6 +231,7 @@ export function foldEvents(events: SessionEvent[]): {
           } else if (action === 'paste_not_run') {
             // ↵ confirmed while the [p]-pasted command was still un-run on
             // the pane's input line (#115).
+            currentStep.doneWithoutRun = true;
             currentStep.notes.push(
               `⚠️ Marked done while the pasted command was not run: ${event.command as string}`,
             );
@@ -217,6 +248,7 @@ export function foldEvents(events: SessionEvent[]): {
           } else if (action === 'done_without_run') {
             // ↵ confirmed though nothing was pasted or ran in the attached
             // pane since the step started (stray-Enter guard).
+            currentStep.doneWithoutRun = true;
             currentStep.notes.push(
               '⚠️ Marked done with nothing pasted or run in the attached pane',
             );

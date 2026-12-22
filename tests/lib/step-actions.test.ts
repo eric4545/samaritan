@@ -2,6 +2,8 @@ import assert from 'node:assert';
 import { describe, it } from 'node:test';
 import {
   evidenceGateMessage,
+  formatElapsed,
+  renderRunningLine,
   runCommandHeader,
   type StepActionContext,
   sidecarFlowLegend,
@@ -267,5 +269,33 @@ describe('stepActionHints — a rollback entry (walked as a step)', () => {
     assert.ok(unavailableKeyMessage('g', ctx({ inRollback: true })));
     // A forward step: r is an action, not unavailable.
     assert.strictEqual(unavailableKeyMessage('r', ctx()), undefined);
+  });
+});
+
+describe('renderRunningLine', () => {
+  const line = (elapsedMs: number, quietMs: number, columns?: number) =>
+    renderRunningLine({ elapsedMs, quietMs, verifyNext: true, columns });
+
+  it('counts up, and says when the output went quiet', () => {
+    assert.strictEqual(
+      line(0, 0),
+      '    ⏳ Running… verify follows · any key: stop waiting',
+    );
+    assert.strictEqual(
+      line(65_000, 4_000),
+      '    ⏳ Running… verify follows · 1m 05s · no output for 4s · any key: stop waiting',
+    );
+  });
+
+  it('never wraps: a wrapped line cannot be redrawn in place', () => {
+    const cut = line(65_000, 4_000, 40);
+    assert.ok(cut.length < 40, cut);
+    assert.ok(cut.endsWith('…'), cut);
+  });
+
+  it('formats elapsed time', () => {
+    assert.strictEqual(formatElapsed(999), '0s');
+    assert.strictEqual(formatElapsed(59_999), '59s');
+    assert.strictEqual(formatElapsed(3_720_000), '1h 02m');
   });
 });

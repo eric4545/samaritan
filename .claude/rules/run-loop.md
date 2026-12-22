@@ -140,8 +140,8 @@ answering it (a `y` reaching the bar early is `[y]` run it).
 ## `[p]` send to pane — bracketed paste, never Enter
 
 Pastes the `${VAR}`-resolved command via a tmux paste **buffer** with
-**bracketed paste** (`set-buffer -b samaritan-send -- <cmd>` +
-`paste-buffer -d -p -b samaritan-send -t <pane>`, argv from `buildPasteBufferArgs()`,
+**bracketed paste** (`load-buffer -b <PASTE_BUFFER> -`, the command on STDIN, +
+`paste-buffer -d -p -b <PASTE_BUFFER> -t <pane>`, argv from `buildPasteBufferArgs()`,
 via `pasteBufferTo()` / `CaptureBackend.pasteCommand()`) and **never** appends
 Enter — the operator reviews and runs it (or presses `[y]`, below). The `-p` (bracketed paste) is
 load-bearing: without it tmux injects embedded newlines as literal Enter, so a
@@ -152,6 +152,12 @@ them). Emits a `user_input`/`action:'send_to_pane'` breadcrumb — deliberately 
 `command_sent` (which `foldEvents` would fold into a misleading duplicate
 "Command sent" row; sidecar never executes). Smoke-test in real tmux: the
 command lands WITHOUT a trailing newline.
+
+NEVER pass a command to tmux as an argument (`set-buffer -- <cmd>`): tmux
+takes an argument's final `;` as its separator (`{} \;` arrived as `{} ;`)
+and refuses one over ~16 KB. Typing (`send-keys`) goes through
+`buildSendTextArgs`. `PASTE_BUFFER` is per process (buffers are server-wide).
+`pasteCommand` returns false when nothing landed: say so, emit nothing.
 
 `buildPasteBufferArgs` stores `normalizePasteText(cmd)`: CRLF/CR → LF (tmux
 rewrites LF→CR, so `\r\n` became `\r\r` — a blank line after each `\`
@@ -901,7 +907,13 @@ closure; falls back to `cleanTerminalOutput(rawSlice)`.
 The name comes from `resolveTmuxSessionName(run.tmux_session, vars, {sessionId,
 env, operationId})` (default `samaritan-${SESSION_ID}`, sanitized). Before a
 session record exists, `assertTmuxSessionResolvable` throws on an unresolved
-`${VAR}`. `bootstrapSessions` returns `{ tmux, reused, adopted, created }`.
+`${VAR}`. `bootstrapSessions` returns `{ tmux, reused, adopted, created, waitingForLogin }`.
+It opens every window first, then waits for all of them together
+(`waitForFreshPane` → `freshPaneStatus`, pure: cursor row left of the cursor,
+a known prompt still for 150 ms, any other row still for 400 ms / 1.5 s over
+ssh, a login question = `question`: `env` is not typed). Never wait per
+session in the loop, or on a list of prompt characters alone: a custom prompt
+cost 10 s per wait.
 Windows are named after the session key and registered by **pane id** (`%N`,
 from `-P -F '#{pane_id}'`), never `<name>:<i>.0`, which breaks under
 `base-index 1`. An existing session is reused: same-named windows are adopted
@@ -939,7 +951,8 @@ selected); `renderReport` prints them as `- Operation:` / `- Environment:` /
 report sees ONLY events, never the `Operation`: a new axis or selection must
 be emitted here or the report cannot show it. Events are folded into records by
 `src/lib/session-log.ts` (`foldEvents`/`buildStepRecords`/`readEvents` — single
-source of truth for the persisted `step_log` and the report). When adding a
+source of truth; the run loop reads through `createEventLogReader`, which
+parses only the appended lines for the persisted `step_log` and the report). When adding a
 `StepRecord` field, update the `foldEvents` case that populates it AND the
 `renderStep` block that displays it. **Report sanitization:** every
 command/output/evidence body goes through `cleanTerminalOutput()` then

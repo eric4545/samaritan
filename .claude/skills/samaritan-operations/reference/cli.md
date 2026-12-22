@@ -331,7 +331,7 @@ directory or example ships with this repo today.
   `not run, condition false` and is not a skip; an `ask_if:` step with
   `expect` is skipped `human-condition:not-attested` and counts as skipped.
 - `--dry-run` — runs and sends nothing. Prints each step's command with variables resolved (`[dry-run] Would execute: …`), its session and any unresolved `${NAME}`, then the `validate --env <env>` findings (lint included) and what it did / did not check. Exit 1 only on a `validate` error; exit 0 does not mean the commands or `expect` values are right. A dry run is not saved (`sessions`/`resume` never see it).
-- Spawned `sessions:` (no `--attach`): one tmux session `samaritan-<id>`, one window per entry named after it; a step's `session:` (or, for a sub-step without one, its nearest ancestor's) picks the pane for `[p]`/`[y]`/`[v]`. Each session's `env` is exported in its pane after the `ssh` connect (` export NAME='value'`, literal, single-quoted; an invalid name stops the bootstrap); with `--attach` it is not set and samaritan says which names it skipped. Panes are addressed by tmux pane id (works with `base-index 1`). The view hint is `tmux attach -t …` outside tmux and, inside tmux, `tmux split-window -h "TMUX= tmux attach -t …"` or `tmux switch-client -t …` (`attachHintLines`)
+- Spawned `sessions:` (no `--attach`): one tmux session `samaritan-<id>`, one window per entry named after it; a step's `session:` (or, for a sub-step without one, its nearest ancestor's) picks the pane for `[p]`/`[y]`/`[v]`. Each session's `env` is exported in its pane after the `ssh` connect (` export NAME='value'`, literal, single-quoted; an invalid name stops the bootstrap; not set, with a 🔑 warning, when the login asks for a password or host key); with `--attach` it is not set and samaritan says which names it skipped. Panes are addressed by tmux pane id (works with `base-index 1`). The view hint is `tmux attach -t …` outside tmux and, inside tmux, `tmux split-window -h "TMUX= tmux attach -t …"` or `tmux switch-client -t …` (`attachHintLines`)
 - `--attach <tmux-target>` — attach to an existing tmux pane instead of spawning. It wins over `sessions:`: named sessions are not spawned and every step (whatever its `session:`) captures from / pastes into this one pane; `[t]` switches the pane mid-run; `resume` re-attaches it the same way. One samaritan run per pane: tmux allows one `pipe-pane`, so a second run on the same pane takes it over (warned); the first run detects that at its next step/`[v]`, re-attaches, and verifies from the pane scrollback (from the `[p]` paste line when there was one).
 - `--var KEY=VALUE` (repeatable) — override a variable; also feeds
   `run.tmux_session`.
@@ -377,7 +377,9 @@ directory or example ships with this repo today.
   `data:image/…;base64` (type sniffed from the bytes: PNG, JPEG, GIF, WebP),
   every other file still a relative link, an image that is missing or not an
   image a link marked `(not embedded: file missing or not an image)`. All
-  text HTML-escaped; no external resources. No PDF (print the HTML).
+  text HTML-escaped; no external resources, no script. Adds step links,
+  outcome colors and a step list to the same content. No PDF (print the
+  HTML: long output prints in full).
 
 ## Interactive run loop actions
 

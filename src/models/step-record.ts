@@ -116,6 +116,11 @@ export interface StepRecord {
   failedReason?: string;
   /** Why a step was skipped by its `if:` / `ask_if:` (absent for an operator skip). */
   skipReason?: string;
+  /**
+   * Marked done though the operator confirmed that its command was not run
+   * (an un-run paste, or nothing pasted or run in the attached pane).
+   */
+  doneWithoutRun?: boolean;
 }
 
 /**

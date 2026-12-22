@@ -16,13 +16,16 @@ import {
   BOOTSTRAP_PROMPT_PATTERN,
   bootstrapSessions,
   buildPasteBufferArgs,
+  buildSendTextArgs,
   capturePaneCursorLine,
   capturePaneScreen,
+  freshPaneStatus,
   isLocalSession,
   listTmuxPanes,
   listUnresolvedTmuxSessionVars,
   normalizePasteText,
   PANE_FIELD_SEP,
+  PASTE_BUFFER,
   paneDisplayName,
   paneNameOf,
   paneOwnerFile,
@@ -147,24 +150,19 @@ describe('TmuxSession (issue #6)', () => {
       '-d',
       '-p',
       '-b',
-      'samaritan-send',
+      PASTE_BUFFER,
       '-t',
       'mysession:0.0',
     ]);
   });
 
-  it('buildPasteBufferArgs keeps a multi-line command as one --terminated argument', () => {
+  it('buildPasteBufferArgs passes the whole command on stdin, never as an argument', () => {
     const multiline = 'cat <<EOF\nline one\nline two\nEOF';
-    const { setArgs } = buildPasteBufferArgs('%1', multiline);
-    // The command must be a single argv element after `--` — never split on
-    // newlines — so the whole block is stored in the buffer intact.
-    assert.strictEqual(setArgs[setArgs.length - 1], multiline);
-    assert.deepStrictEqual(setArgs.slice(0, -1), [
-      'set-buffer',
-      '-b',
-      'samaritan-send',
-      '--',
-    ]);
+    const { loadArgs, input } = buildPasteBufferArgs('%1', multiline);
+    // An argument ending in `;` is split by tmux, and one over ~16 KB fails.
+    assert.strictEqual(input, multiline);
+    assert.deepStrictEqual(loadArgs, ['load-buffer', '-b', PASTE_BUFFER, '-']);
+    assert.ok(PASTE_BUFFER.endsWith(`-${process.pid}`), 'one per process');
   });
 
   it('normalizePasteText turns CRLF into LF so a \\ continuation survives tmux LF→CR', () => {
@@ -186,8 +184,8 @@ describe('TmuxSession (issue #6)', () => {
   });
 
   it('buildPasteBufferArgs stores the normalized command', () => {
-    const { setArgs } = buildPasteBufferArgs('%1', 'echo a \\\r\n  b\n');
-    assert.strictEqual(setArgs[setArgs.length - 1], 'echo a \\\n  b');
+    const { input } = buildPasteBufferArgs('%1', 'echo a \\\r\n  b\n');
+    assert.strictEqual(input, 'echo a \\\n  b');
   });
 
   it('getPaneMap returns registered panes as a ReadonlyMap', () => {
@@ -1080,4 +1078,220 @@ describe('bootstrapSessions — real tmux', () => {
       /env name "BAD-NAME" in session "web" is not a shell variable name/,
     );
   });
+});
+
+describe('buildSendTextArgs', () => {
+  it('types the text literally and escapes a final ; for tmux', () => {
+    const text = (command: string) => buildSendTextArgs('%1', command).at(-1);
+    assert.deepStrictEqual(buildSendTextArgs('%1', 'Up').slice(0, -1), [
+      'send-keys',
+      '-t',
+      '%1',
+      '-l',
+      '--',
+    ]);
+    assert.strictEqual(text('echo a; echo b'), 'echo a; echo b');
+    assert.strictEqual(text('echo hi;'), 'echo hi\\;');
+    assert.strictEqual(
+      text('find . -exec ls {} \\;'),
+      'find . -exec ls {} \\\\;',
+    );
+  });
+});
+
+describe('freshPaneStatus', () => {
+  const at = (cursorLine: string, cursorX = cursorLine.length) => ({
+    cursorLine,
+    cursorX,
+  });
+  const local = { ssh: false };
+  const ssh = { ssh: true };
+
+  it('takes a known prompt once it holds still', () => {
+    assert.strictEqual(freshPaneStatus(at('~ $ '), 50, local), undefined);
+    assert.strictEqual(freshPaneStatus(at('~ $ '), 200, local), 'ready');
+    assert.strictEqual(freshPaneStatus(at('❯ '), 200, ssh), 'ready');
+  });
+
+  it('takes any other prompt too, after a longer still time', () => {
+    // Such a shell waited out the whole 10 s timeout, once per wait.
+    assert.strictEqual(freshPaneStatus(at('web ➜ '), 200, local), undefined);
+    assert.strictEqual(freshPaneStatus(at('web ➜ '), 450, local), 'ready');
+    assert.strictEqual(freshPaneStatus(at('web ➜ '), 450, ssh), undefined);
+    assert.strictEqual(freshPaneStatus(at('web ➜ '), 1600, ssh), 'ready');
+  });
+
+  it('ignores a right-hand prompt', () => {
+    assert.strictEqual(
+      freshPaneStatus(at('~ %                12:00', 4), 200, local),
+      'ready',
+    );
+  });
+
+  it('waits while the cursor row is blank (still connecting)', () => {
+    assert.strictEqual(freshPaneStatus(at(''), 9000, ssh), undefined);
+  });
+
+  it('reports a login question instead of a prompt', () => {
+    for (const row of [
+      "alice@example.com's password: ",
+      'Verification code: ',
+      'Are you sure you want to continue connecting (yes/no/[fingerprint])? ',
+    ])
+      assert.strictEqual(freshPaneStatus(at(row), 200, ssh), 'question', row);
+  });
+});
+
+describe('sidecar pane writes — real tmux', () => {
+  const hasTmux =
+    process.platform !== 'win32' &&
+    spawnSync('tmux', ['-V'], { encoding: 'utf8' }).status === 0;
+
+  /** A private tmux server, so nothing here meets the developer's own. */
+  const withServer = async (run: () => Promise<void>): Promise<void> => {
+    const socketDir = mkdtempSync(join(tmpdir(), 'sam-tmux-'));
+    const saved = { dir: process.env.TMUX_TMPDIR, tmux: process.env.TMUX };
+    process.env.TMUX_TMPDIR = socketDir;
+    delete process.env.TMUX;
+    try {
+      await run();
+    } finally {
+      spawnSync('tmux', ['kill-server'], { stdio: 'ignore' });
+      if (saved.dir === undefined) delete process.env.TMUX_TMPDIR;
+      else process.env.TMUX_TMPDIR = saved.dir;
+      if (saved.tmux !== undefined) process.env.TMUX = saved.tmux;
+      rmSync(socketDir, { recursive: true, force: true });
+    }
+  };
+  const openCat = (): string =>
+    spawnSync(
+      'tmux',
+      ['new-session', '-d', '-P', '-F', '#{pane_id}', '-x', '120', 'cat'],
+      { encoding: 'utf8' },
+    ).stdout.trim();
+  const screenWith = async (pane: string, text: string): Promise<string> => {
+    let screen = '';
+    for (let n = 0; n < 30 && !screen.includes(text); n++) {
+      await new Promise((r) => setTimeout(r, 100));
+      screen = capturePaneScreen(pane) ?? '';
+    }
+    return screen;
+  };
+
+  it(
+    'pastes and sends a command ending in ; or \\; exactly as written',
+    { skip: !hasTmux, timeout: 30_000 },
+    () =>
+      withServer(async () => {
+        const session = new TmuxSession('semi', 'semi');
+        for (const command of ['find . -exec ls {} \\;', 'echo hi;']) {
+          for (const write of ['paste', 'send'] as const) {
+            const pane = openCat();
+            session.registerPane('web', pane);
+            if (write === 'paste')
+              assert.strictEqual(session.pasteCommand('web', command), true);
+            else session.send('web', command, false);
+            const screen = await screenWith(pane, command);
+            assert.strictEqual(screen.trim(), command, write);
+          }
+        }
+      }),
+  );
+
+  it(
+    'pastes a command longer than tmux takes as an argument',
+    { skip: !hasTmux, timeout: 60_000 },
+    () =>
+      withServer(async () => {
+        // A real shell, not `cat`: a terminal in line mode drops echoed text
+        // when this much arrives at once.
+        const pane = spawnSync(
+          'tmux',
+          [
+            'new-session',
+            '-d',
+            '-P',
+            '-F',
+            '#{pane_id}',
+            "env PS1='ready$ ' bash --norc -i",
+          ],
+          { encoding: 'utf8' },
+        ).stdout.trim();
+        await screenWith(pane, 'ready$');
+        const session = new TmuxSession('long', 'long');
+        session.registerPane('web', pane);
+        const lines = Array.from(
+          { length: 250 },
+          (_, k) => `n=$((n + 1)) # ${k} ${'x'.repeat(100)}`,
+        );
+        const command = `n=0\n${lines.join('\n')}\necho "ran:$n:"`;
+        assert.strictEqual(session.pasteCommand('web', command), true);
+        await screenWith(pane, 'echo "ran:$n:"');
+        spawnSync('tmux', ['send-keys', '-t', pane, 'Enter']);
+        assert.match(await screenWith(pane, 'ran:250:'), /ran:250:/);
+      }),
+  );
+
+  it(
+    'says so when the pane is gone, and leaves no buffer behind',
+    { skip: !hasTmux, timeout: 30_000 },
+    () =>
+      withServer(async () => {
+        openCat();
+        const session = new TmuxSession('gone', 'gone');
+        session.registerPane('web', '%999');
+        assert.strictEqual(session.pasteCommand('web', 'echo hi'), false);
+        const buffers = spawnSync('tmux', ['list-buffers'], {
+          encoding: 'utf8',
+        }).stdout;
+        assert.strictEqual(buffers, '');
+      }),
+  );
+
+  it(
+    'opens sessions with an unusual prompt quickly, together',
+    { skip: !hasTmux, timeout: 60_000 },
+    () =>
+      withServer(async () => {
+        spawnSync('tmux', ['new-session', '-d', '-s', 'keepalive']);
+        spawnSync('tmux', [
+          'set-option',
+          '-g',
+          'default-command',
+          "env PS1='web ➜ ' sh -i",
+        ]);
+        const started = Date.now();
+        const boot = await bootstrapSessions(`quick-${process.pid}`, {
+          web: { env: { APP: 'web-server' } },
+          db: { env: { APP: 'example-db' } },
+        });
+        const took = Date.now() - started;
+        boot.tmux.teardown();
+        // It was 10 s per wait, two waits per session: 40 s.
+        assert.ok(took < 8000, `took ${took} ms`);
+        assert.deepStrictEqual(boot.waitingForLogin, []);
+      }),
+  );
+
+  it(
+    'does not type env into a login question',
+    { skip: !hasTmux, timeout: 30_000 },
+    () =>
+      withServer(async () => {
+        spawnSync('tmux', ['new-session', '-d', '-s', 'keepalive']);
+        spawnSync('tmux', [
+          'set-option',
+          '-g',
+          'default-command',
+          `printf "alice@example.com's password: "; exec cat`,
+        ]);
+        const boot = await bootstrapSessions(`login-${process.pid}`, {
+          web: { env: { APP: 'web-server' } },
+        });
+        const screen = boot.tmux.captureScreen('web') ?? '';
+        boot.tmux.teardown();
+        assert.deepStrictEqual(boot.waitingForLogin, ['web']);
+        assert.ok(!screen.includes('export'), screen);
+      }),
+  );
 });

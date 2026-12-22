@@ -340,3 +340,69 @@ describe('reportMarkdownToHtml', () => {
     assert.equal(reportMarkdownToHtml(md), reportMarkdownToHtml(md));
   });
 });
+
+describe('reportMarkdownToHtml: navigation and outcomes', () => {
+  const md = [
+    '# Evidence Report: op.yaml',
+    'Session: s1 | Date: today | Status: ✅ completed',
+    '',
+    '## Summary',
+    '',
+    '- Steps completed: 2/3',
+    '',
+    '## Steps at a glance',
+    '',
+    '| # | Step | Outcome | Checked | Evidence | Duration |',
+    '|---|---|---|---|---|---|',
+    '| 1 | Deploy <web> | ✅ completed | ✅ verify | — | 1s |',
+    '| 1.2 | Check | ✅ completed | ❌ verify | — | 1s |',
+    '| 2 | Notify | 🛑 aborted here | — | — | — |',
+    '',
+    '## Step 1: Deploy <web>',
+    '',
+    '```',
+    '## Step 2: not a heading',
+    '```',
+    '',
+    '## Step 1.2: Check',
+    '',
+    '## Step 2: Notify 🛑 (aborted here — in progress)',
+    '',
+    '## Approval Trail',
+    '',
+    '_(none)_',
+  ].join('\n');
+  const html = reportMarkdownToHtml(md);
+
+  it('every in-page link has its target, once', () => {
+    const targets = [...html.matchAll(/href="#([^"]+)"/g)].map((m) => m[1]);
+    assert.ok(targets.includes('step-1.2'));
+    for (const id of targets)
+      assert.equal(html.split(` id="${id}"`).length, 2, id);
+  });
+
+  it('a step carries its outcome, in words and in color', () => {
+    assert.ok(html.includes('<section class="step ok" id="step-1">'), html);
+    // Completed, but its verify failed.
+    assert.ok(html.includes('<section class="step warn" id="step-1.2">'));
+    assert.ok(
+      html.includes('<span class="pill warn">✅ completed · ❌ verify</span>'),
+    );
+    assert.ok(html.includes('<section class="step bad" id="step-2">'));
+    assert.ok(html.includes('<span class="pill bad">🛑 aborted here</span>'));
+  });
+
+  it('sections are balanced and escape step names', () => {
+    assert.equal(
+      html.split('<section').length,
+      html.split('</section>').length,
+    );
+    assert.ok(!html.includes('<web>'), html);
+    assert.ok(html.includes('<code>## Step 2: not a heading</code>'));
+  });
+
+  it('prints long output in full', () => {
+    const print = html.slice(html.indexOf('@media print'));
+    assert.match(print, /pre \{ max-height: none;/);
+  });
+});

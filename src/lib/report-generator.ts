@@ -130,7 +130,9 @@ export function renderReport(
   const firstTs = events[0]?.ts;
   const lastTs = events[events.length - 1]?.ts;
   const duration =
-    firstTs && lastTs ? calcDuration(firstTs, lastTs) : 'unknown';
+    firstTs && lastTs
+      ? (resumedDuration(events) ?? calcDuration(firstTs, lastTs))
+      : 'unknown';
 
   const stepsCompleted = steps.filter((s) => s.status === 'completed').length;
   const stepsSkipped = steps.filter((s) => s.status === 'skipped').length;
@@ -227,6 +229,13 @@ export function renderReport(
       `- Verification overridden: ${overridden.map((s) => `Step ${stepNumber(s)}`).join(', ')}`,
     );
   }
+
+  const attention = steps.flatMap((s) => {
+    const why = stepConcerns(s);
+    return why.length ? [`Step ${stepNumber(s)} (${why.join(', ')})`] : [];
+  });
+  if (attention.length > 0)
+    lines.push(`- ⚠️ Needs a look: ${attention.join('; ')}`);
 
   const attested = steps.filter((s) => s.condition?.answer);
   if (attested.length > 0) {
@@ -366,6 +375,24 @@ function stepOutcome(step: StepRecord, marks: StepMarks): string {
     return step.skipReason ? '⏭ skipped (condition)' : '⏭ skipped';
   if (step.status === 'failed') return '❌ failed';
   return '⏳ not finished';
+}
+
+/**
+ * Why a reviewer should open this step even though the run went on: it was
+ * marked done against its own check. The run status says only `completed`.
+ */
+function stepConcerns(step: StepRecord): string[] {
+  const v = step.verification;
+  const failedVerify = !!v && v.checks.length > 0 && !v.pass && !v.override;
+  return [
+    ...(step.status === 'failed' ? ['failed'] : []),
+    ...(step.status === 'completed' && failedVerify
+      ? ['done with a failed verify']
+      : []),
+    ...(step.status === 'completed' && step.doneWithoutRun
+      ? ['done without running its command']
+      : []),
+  ];
 }
 
 /** How the step was checked: verify result, out-of-band confirmation, approval. */
@@ -529,10 +556,12 @@ function renderRollback(
       const label = cmd.name ? `${cmd.name} — ` : '';
       const body = cmd.instruction
         ? redact(cmd.command)
-        : `\`${redact(cmd.command)}\``;
+        : rollbackCommandInline(redact(cmd.command));
       lines.push(
         `- ${outcome}: ${label}${body}${notes.length ? ` (${notes.join(', ')})` : ''}`,
       );
+      if (!cmd.instruction)
+        lines.push(...rollbackCommandBlock(redact(cmd.command)));
       if (cmd.condition)
         lines.push(...renderCondition(cmd.condition, redact, '  '));
       if (cmd.confirmation) {
@@ -541,13 +570,14 @@ function renderRollback(
       continue;
     }
     lines.push(
-      `**Command**: \`${redact(cmd.command)}\` (session: ${cmd.session})`,
+      ...renderCommand(
+        '**Command**',
+        redact(cmd.command),
+        ` (session: ${cmd.session})`,
+      ),
     );
-    if (cmd.output) {
-      lines.push('```');
-      lines.push(redact(cleanTerminalOutput(cmd.output)).trim());
-      lines.push('```');
-    }
+    if (cmd.output)
+      lines.push(...fenced(redact(cleanTerminalOutput(cmd.output)).trim()));
   }
   if (rb.status) {
     const applicable =
@@ -594,9 +624,10 @@ function renderRollbackEntry(
     ? ''
     : cmd.instruction
       ? ` — ${redact(cmd.command)}`
-      : ` — \`${redact(cmd.command)}\``;
+      : ` — ${rollbackCommandInline(redact(cmd.command))}`;
   const lines = [
     `- ${outcome}: ${title}${body}${flags.length ? ` (${flags.join(', ')})` : ''}`,
+    ...(cmd.instruction ? [] : rollbackCommandBlock(redact(cmd.command))),
   ];
   // Details nest under the entry's bullet.
   // Every line, also inside a multi-line body: a fence only nests when its
@@ -626,12 +657,21 @@ function renderRollbackEntry(
   }
   if (cmd.sent && cmd.output) {
     const output = redact(cleanTerminalOutput(cmd.output)).trim();
-    const fence = codeFence(output);
-    lines.push('', `  ${fence}`);
-    for (const line of output.split('\n')) lines.push(`  ${line}`);
-    lines.push(`  ${fence}`);
+    lines.push('', ...fenced(output, '', '  '));
   }
   return lines;
+}
+
+/** A rollback entry's command on its bullet; several lines go below it. */
+function rollbackCommandInline(command: string): string {
+  const text = command.trimEnd();
+  return text.includes('\n') ? 'command:' : inlineCode(text);
+}
+
+/** The block for a multi-line command, nested under the entry's bullet. */
+function rollbackCommandBlock(command: string): string[] {
+  const text = command.trimEnd();
+  return text.includes('\n') ? ['', ...fenced(text, 'bash', '  '), ''] : [];
 }
 
 function rollbackStatusLabel(status: string): string {
@@ -697,18 +737,18 @@ function renderStep(
     lines.push('');
     if (cmd.displayed) {
       lines.push(
-        `**Command (run by operator)**: \`${redact(cmd.command)}\`${cmd.enterSent ? ` — ⏎ ${ENTER_SENT_NOTE}` : ''}`,
+        ...renderCommand(
+          '**Command (run by operator)**',
+          redact(cmd.command),
+          cmd.enterSent ? ` — ⏎ ${ENTER_SENT_NOTE}` : '',
+        ),
       );
     } else {
-      lines.push(`**Command sent**: \`${redact(cmd.command)}\``);
+      lines.push(...renderCommand('**Command sent**', redact(cmd.command)));
     }
     if (cmd.output) {
-      lines.push('');
-      lines.push('**Output**');
-      lines.push('');
-      lines.push('```');
-      lines.push(redact(cleanTerminalOutput(cmd.output)).trim());
-      lines.push('```');
+      lines.push('', '**Output**', '');
+      lines.push(...fenced(redact(cleanTerminalOutput(cmd.output)).trim()));
     }
   }
 
@@ -789,11 +829,7 @@ function renderVerificationOf(
   }
   const output = v.output ? redact(cleanTerminalOutput(v.output)).trim() : '';
   if (output) {
-    lines.push('- output:');
-    lines.push('');
-    lines.push('  ```');
-    for (const line of output.split('\n')) lines.push(`  ${line}`);
-    lines.push('  ```');
+    lines.push('- output:', '', ...fenced(output, '', '  '));
   }
   return lines;
 }
@@ -814,7 +850,7 @@ function renderCheck(
   redact: Redact,
 ): string[] {
   const inlineParts: string[] = [];
-  if (expected) inlineParts.push(`expected: \`${redact(expected)}\``);
+  if (expected) inlineParts.push(`expected: ${inlineCode(redact(expected))}`);
 
   const cleanedActual = actual
     ? redact(cleanTerminalOutput(actual)).trim()
@@ -831,11 +867,7 @@ function renderCheck(
 
   if (cleanedActual && actualIsBlock) {
     // Indent the fenced block by two spaces so it nests under the bullet.
-    lines.push('  actual:');
-    lines.push('');
-    lines.push('  ```');
-    for (const line of cleanedActual.split('\n')) lines.push(`  ${line}`);
-    lines.push('  ```');
+    lines.push('  actual:', '', ...fenced(cleanedActual, '', '  '));
   }
   return lines;
 }
@@ -992,6 +1024,25 @@ function inlineCode(text: string): string {
   return `${fence}${pad}${text}${pad}${fence}`;
 }
 
+/** `body` as a fenced code block that nothing inside it can end early. */
+function fenced(body: string, lang = '', indent = ''): string[] {
+  const fence = codeFence(body);
+  return [`${fence}${lang}`, ...body.split('\n'), fence].map((l) =>
+    l ? `${indent}${l}` : l,
+  );
+}
+
+/**
+ * A command under its label: inline when it is one line, a code block when it
+ * is not. A code span cannot hold line breaks (a script read as one run-on
+ * line, and in HTML as stray backticks) and ends at the first backtick.
+ */
+function renderCommand(label: string, command: string, note = ''): string[] {
+  const text = command.trimEnd();
+  if (!text.includes('\n')) return [`${label}: ${inlineCode(text)}${note}`];
+  return [`${label}${note}:`, '', ...fenced(text, 'bash')];
+}
+
 /** A fence longer than any backtick run in the body, so it cannot end early. */
 function codeFence(body: string): string {
   const longest = Math.max(
@@ -1018,6 +1069,34 @@ function calcDuration(start: string, end: string): string {
   } catch {
     return 'unknown';
   }
+}
+
+/**
+ * The duration of a run that was resumed: the time it was actually open, then
+ * the time from its first start to its last end. A run stopped in the evening
+ * and resumed the next morning read as a 15 h change. Undefined for a run in
+ * one go, and for a merged report (its sessions overlap).
+ */
+function resumedDuration(events: SessionEvent[]): string | undefined {
+  if (new Set(events.map((e) => e.session_id)).size !== 1) return undefined;
+  const starts = events.flatMap((e, k) =>
+    e.type === 'session_start' ? [k] : [],
+  );
+  if (starts.length < 2) return undefined;
+  const at = (k: number): number => new Date(events[k].ts).getTime();
+  // A segment ends with its last event before the next start. The reconcile
+  // `resume` writes just before its own start belongs to the resume.
+  const endOf = (n: number): number => {
+    let k = (starts[n + 1] ?? events.length) - 1;
+    while (k > starts[n] && events[k].type === 'runbook_reconciled') k--;
+    return k;
+  };
+  const active = starts.reduce(
+    (sum, from, n) => sum + at(endOf(n)) - at(from),
+    0,
+  );
+  const times = starts.length - 1;
+  return `${formatDurationMs(active)} active (${formatDurationMs(at(events.length - 1) - at(0))} from start to end, resumed ${times === 1 ? 'once' : `${times} times`})`;
 }
 
 /** Format a millisecond span as `1h 2m 3s` / `2m 3s` / `3s`. */
