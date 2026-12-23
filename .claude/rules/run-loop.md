@@ -784,7 +784,7 @@ pane opens, and after the connect + prompt wait types one `envExportLine`
 per entry (leading space, single-quoted literal, `send-keys -l` then
 Enter), then waits for the prompt again; `attachSidecarPane` names the env
 it did NOT set. Real-tmux unit test + e2e `greeting=hi`. (4) The hint `tmux attach -t …` is
-refused inside tmux; `attachHintLines(name, insideTmux)` prints the nested
+refused inside tmux; `attachHintLines(name, insideTmux)` (one session; `sessionHintLines` for several) prints the nested
 split / `switch-client` forms there (`run` and `resume`). The real-tmux unit
 test runs on a private server (`TMUX_TMPDIR`) so it can set `base-index`.
 
@@ -930,17 +930,24 @@ closure; falls back to `cleanTerminalOutput(rawSlice)`.
 The name comes from `resolveTmuxSessionName(run.tmux_session, vars, {sessionId,
 env, operationId})` (default `samaritan-${SESSION_ID}`, sanitized). Before a
 session record exists, `assertTmuxSessionResolvable` throws on an unresolved
-`${VAR}`. `bootstrapSessions` returns `{ tmux, reused, adopted, created, waitingForLogin }`.
-It opens every window first, then waits for all of them together
+`${VAR}`. `bootstrapSessions` returns `{ tmux, reused, adopted, created, kept, targets, waitingForLogin }`.
+**One tmux SESSION per key** (`tmuxSessionNames`: `<base>-<key>`, numbered on a
+sanitize collision): operators who only know tmux sessions open one terminal tab
+each (`sessionHintLines`). `reused` = a session named exactly `<base>` already has a
+window named after a key (operator-prepared, or a run from an older version):
+then its windows are used, as before. A bare `<base>` without such a window is
+ignored.
+It opens every one first, then waits for all of them together
 (`waitForFreshPane` → `freshPaneStatus`, pure: cursor row left of the cursor,
 a known prompt still for 150 ms, any other row still for 400 ms / 1.5 s over
 ssh, a login question = `question`: `env` is not typed). Never wait per
 session in the loop, or on a list of prompt characters alone: a custom prompt
 cost 10 s per wait.
-Windows are named after the session key and registered by **pane id** (`%N`,
+Panes are registered by **pane id** (`%N`,
 from `-P -F '#{pane_id}'`), never `<name>:<i>.0`, which breaks under
-`base-index 1`. An existing session is reused: same-named windows are adopted
+`base-index 1`. An existing session or window is adopted
 (no `ssh`, no prompt wait), and pipes are replaced without `-o`. `TmuxSession.owned`
+(shared session) / `registerOwnSession` (per key)
 (the creator tags `@samaritan_owner` = run id, so a resume after Ctrl+C owns it
 again) decides teardown: owned → `kill-session`; adopted → only `pipe-pane`
 close. `paneFor()` falls back to the FIRST registered pane, never `:0.0`.

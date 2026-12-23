@@ -1,8 +1,9 @@
 # Named tmux Session Example (run.tmux_session + run.default_session)
 #
-# By default samaritan spawns a throwaway tmux session `samaritan-<run id>`.
-# `run.tmux_session` names it instead — here `${TICKET}-${ENV}`, so a run of
-# this operation against `staging` uses the tmux session `OPS-0000-staging`.
+# By default samaritan spawns one throwaway tmux session per `sessions:` entry,
+# `samaritan-<run id>-<name>`. `run.tmux_session` names them instead — here
+# `${TICKET}-${ENV}`, so a run of this operation against `staging` uses the
+# tmux sessions `OPS-0000-staging-remote` and `OPS-0000-staging-local`.
 # Putting the environment in the name keeps an staging command from ever being
 # pasted into a DEV pane when both are open.
 #
@@ -11,15 +12,12 @@
 #   ${ENV}         — the target environment (--env)
 #   ${OPERATION_ID}
 #
-# If a tmux session with that name ALREADY exists, samaritan reuses it:
-#   - a window named after a `sessions:` key is adopted as-is (no ssh typed —
-#     it is already yours and already connected),
-#   - a missing window is added,
-#   - and the session is never killed when the run ends.
-# So you can prepare the panes yourself first:
+# If a tmux session with one of those names ALREADY exists, samaritan reuses it
+# as-is (no ssh typed: it is yours and already connected) and never kills it.
+# So you can prepare them yourself first, one per terminal tab:
 #
-#   tmux new-session -d -s OPS-0000-staging -n remote   # ssh in yourself
-#   tmux new-window  -t OPS-0000-staging: -n local
+#   tmux new -s OPS-0000-staging-remote   # ssh in yourself
+#   tmux new -s OPS-0000-staging-local
 #
 # `run.default_session` routes every step (and rollback step) that has no
 # `session:` of its own to that pane, so [p] send-to-pane and [v] verify work

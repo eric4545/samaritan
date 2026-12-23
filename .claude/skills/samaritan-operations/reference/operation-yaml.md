@@ -458,13 +458,15 @@ against **common variables** at parse time (same scope as `foreach`; unmatched
 keys that start with `${`. Remote-vs-local is **config-driven, not name-driven**.
 Example: `examples/sessions-with-vars.yaml`.
 
-`run.tmux_session` names the tmux session holding the windows (one per
-`sessions:` key, named after it). Default `samaritan-${SESSION_ID}`. `${VAR}`
+`run.tmux_session` is the base name of the tmux sessions: one tmux session per
+`sessions:` key, named `<base>-<key>`. Default `samaritan-${SESSION_ID}`. `${VAR}`
 resolves at **run time**, with built-ins `${ENV}` / `${SESSION_ID}` /
 `${OPERATION_ID}` (user vars win), e.g. `${TICKET}-${ENV}`. An unresolved var
-stops `run`/`resume`; `validate` warns. An existing session with that name is
-**reused**: same-named windows are adopted untouched, and it is never killed
-unless samaritan created it.
+stops `run`/`resume`; `validate` warns. An existing `<base>-<key>` is
+**reused** untouched and never killed unless samaritan created it (so is a
+session named exactly `<base>` that has a window named after a key).
+Run in one session, confirm in another = two steps with different `session:`
+(`examples/confirm-in-second-session.yaml`); `expect` reads its own step's pane.
 `run.default_session` is the `sessions:` key for steps/sub-steps/operation-level
 rollback steps without `session:` (a step's rollback still follows its step).
 It is run-time only (manuals unchanged); `validate` errors if it's undeclared.

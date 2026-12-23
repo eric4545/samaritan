@@ -475,11 +475,14 @@ describe('sidecar e2e (real tmux)', () => {
         d.type(launch(ws.dir, `run ${ws.op} --env staging`));
         await d.waitFor('Bootstrapping tmux sessions', { timeoutMs: 40_000 });
         await d.waitFor('substep v1 E2E_SUBSTEP_OK', { timeoutMs: 20_000 });
-        const spawned = TmuxDriver.listSessions().find((s) =>
-          s.startsWith('samaritan-'),
-        );
-        assert.ok(spawned, 'bootstrap must spawn a samaritan-* session');
-        const appPane = `${spawned}:app`;
+        // One tmux session per `sessions:` entry.
+        const spawned = (key: string) =>
+          TmuxDriver.listSessions().find(
+            (s) => s.startsWith('samaritan-') && s.endsWith(`-${key}`),
+          );
+        const appPane = spawned('app');
+        const firstPane = spawned('first');
+        assert.ok(appPane && firstPane, 'one tmux session per entry');
 
         // The sub-step has no `session:`; it inherits `app` from its parent,
         // so [p] pastes into the app window (before: the first, active one).
@@ -489,7 +492,7 @@ describe('sidecar e2e (real tmux)', () => {
           timeoutMs: 15_000,
         });
         assert.ok(
-          !d.capture(`${spawned}:first`).includes('E2E_SUBSTEP_OK'),
+          !d.capture(firstPane).includes('E2E_SUBSTEP_OK'),
           'nothing is pasted into the first session',
         );
         d.enter(appPane);
@@ -518,6 +521,77 @@ describe('sidecar e2e (real tmux)', () => {
   );
 
   it(
+    'spawn-own sessions: run in session a, abort, resume, confirm in session b',
+    { skip, timeout: 120_000 },
+    async () => {
+      const ws = workspace('e2e-two-sessions.yaml');
+      const d = TmuxDriver.create();
+      const find = (key: string): string => {
+        const name = TmuxDriver.listSessions().find(
+          (s) => s.startsWith('samaritan-') && s.endsWith(`-${key}`),
+        );
+        assert.ok(name, `a tmux session for ${key}`);
+        return name;
+      };
+      try {
+        d.type(launch(ws.dir, `run ${ws.op} --env staging`));
+        await d.waitFor('Open each one in its own terminal tab', {
+          timeoutMs: 40_000,
+        });
+        await d.waitFor('! paste + run', { timeoutMs: 20_000 });
+        await d.waitFor(`a: tmux attach -t ${find('a')}`);
+        await d.waitFor(`b: tmux attach -t ${find('b')}`);
+        d.key('!');
+        await d.waitFor(/^E2E_RUN_IN_A$/m, { pane: find('a') });
+        await d.waitFor('Finished.', { timeoutMs: 15_000 });
+        assert.ok(!d.capture(find('b')).includes('E2E_RUN_IN_A'));
+        await sleep(ENTER_DEBOUNCE_MS + 100);
+        d.enter();
+        await d.waitFor('AUTOMATIC: Confirm in b', { timeoutMs: 15_000 });
+        d.type('abort');
+        const aborted = await d.waitFor(RESUME_HINT, { timeoutMs: 15_000 });
+        const id = aborted.match(RESUME_HINT)?.[1] as string;
+
+        tmux(['clear-history', '-t', d.main]);
+        d.type(`clear; ${launch(ws.dir, `resume ${id}`)}`);
+        await d.waitFor(
+          (s) =>
+            s.includes('AUTOMATIC: Confirm in b') &&
+            s.includes('! paste + run'),
+          { timeoutMs: 40_000 },
+        );
+        d.key('!');
+        await d.waitFor(/^E2E_CONFIRM_IN_B$/m, { pane: find('b') });
+        await d.waitFor('✅ contains: E2E_CONFIRM_IN_B', { timeoutMs: 15_000 });
+        assert.ok(!d.capture(find('a')).includes('E2E_CONFIRM_IN_B'));
+        await sleep(ENTER_DEBOUNCE_MS + 100);
+        d.enter();
+        await d.waitFor('Operation completed successfully', {
+          timeoutMs: 15_000,
+        });
+        const report = readReport(ws.dir);
+        assert.match(
+          report,
+          /## Step 1: Run in a\n\n[^\n]*\*\*Session\*\*: a /,
+        );
+        assert.match(
+          report,
+          /## Step 2: Confirm in b\n\n[^\n]*\*\*Session\*\*: b /,
+        );
+        const left = await TmuxDriver.waitUntil(
+          () =>
+            TmuxDriver.listSessions().filter((s) => s.startsWith('samaritan-')),
+          (sessions) => sessions.length === 0,
+        );
+        assert.deepStrictEqual(left, [], 'both sessions are closed at the end');
+      } finally {
+        d.kill();
+        ws.cleanup();
+      }
+    },
+  );
+
+  it(
     "spawn-own sessions: [r] pastes a rollback entry into its step's session",
     { skip, timeout: 120_000 },
     async () => {
@@ -527,11 +601,14 @@ describe('sidecar e2e (real tmux)', () => {
         d.type(launch(ws.dir, `run ${ws.op} --env staging`));
         await d.waitFor('Bootstrapping tmux sessions', { timeoutMs: 40_000 });
         await d.waitFor('deploy E2E_RBS_DEPLOY', { timeoutMs: 20_000 });
-        const spawned = TmuxDriver.listSessions().find((s) =>
-          s.startsWith('samaritan-'),
-        );
-        assert.ok(spawned, 'bootstrap must spawn a samaritan-* session');
-        const appPane = `${spawned}:app`;
+        // One tmux session per `sessions:` entry.
+        const spawned = (key: string) =>
+          TmuxDriver.listSessions().find(
+            (s) => s.startsWith('samaritan-') && s.endsWith(`-${key}`),
+          );
+        const appPane = spawned('app');
+        const firstPane = spawned('first');
+        assert.ok(appPane && firstPane, 'one tmux session per entry');
 
         // The rollback entry sets no `session:`; it inherits `app` from its
         // step. Before, the sidecar rollback bar offered no [p] at all.
@@ -551,7 +628,7 @@ describe('sidecar e2e (real tmux)', () => {
           timeoutMs: 15_000,
         });
         assert.ok(
-          !d.capture(`${spawned}:first`).includes('E2E_RBS_UNDO'),
+          !d.capture(firstPane).includes('E2E_RBS_UNDO'),
           'nothing is pasted into the first session',
         );
         d.enter(appPane);
@@ -658,12 +735,12 @@ describe('sidecar e2e (real tmux)', () => {
         await d.waitFor('Bootstrapping tmux sessions', { timeoutMs: 20_000 });
         await d.waitFor(`-t ${ticket}-staging`, { timeoutMs: 20_000 });
         await d.waitFor('echo "E2E_RUNTIME_TMUX_OK"', { timeoutMs: 20_000 });
-        assert.ok(TmuxDriver.listSessions().includes(`${ticket}-staging`));
+        assert.ok(TmuxDriver.listSessions().includes(`${ticket}-staging-work`));
         d.type('abort');
         await d.waitFor(RESUME_HINT, { timeoutMs: 15_000 });
       } finally {
         d.kill();
-        tmux(['kill-session', '-t', `=${ticket}-staging`]);
+        tmux(['kill-session', '-t', `=${ticket}-staging-work`]);
         ws.cleanup();
       }
     },

@@ -1,0 +1,20 @@
+name: Two Sessions
+version: 1.0.0
+description: Run in session a, confirm in session b (one tmux session each).
+sessions:
+  a: {}
+  b: {}
+environments:
+  - name: staging
+    description: staging
+steps:
+  - name: Run in a
+    type: automatic
+    session: a
+    command: echo "E2E_RUN_IN_A"
+  - name: Confirm in b
+    type: automatic
+    session: b
+    command: echo "E2E_CONFIRM_IN_B"
+    expect:
+      contains: E2E_CONFIRM_IN_B

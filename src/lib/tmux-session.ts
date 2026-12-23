@@ -385,6 +385,8 @@ export class TmuxSession implements CaptureBackend {
   private tmuxName: string;
   private owned: boolean;
   private paneMap: Map<string, string> = new Map();
+  /** Per-entry tmux sessions this run created: session key -> tmux name. */
+  private ownSessions: Map<string, string> = new Map();
 
   /**
    * @param owned true when samaritan created this tmux session (teardown kills
@@ -395,6 +397,11 @@ export class TmuxSession implements CaptureBackend {
     this.sessionId = sessionId;
     this.tmuxName = tmuxName;
     this.owned = owned;
+  }
+
+  /** Record a per-entry tmux session this run created (teardown kills it). */
+  registerOwnSession(sessionName: string, tmuxName: string): void {
+    this.ownSessions.set(sessionName, tmuxName);
   }
 
   /** True when samaritan created the tmux session (and will kill it). */
@@ -532,13 +539,14 @@ export class TmuxSession implements CaptureBackend {
   teardown(): void {
     try {
       if (this.owned) {
-        spawnSync('tmux', ['kill-session', '-t', `=${this.tmuxName}`], {
-          stdio: 'ignore',
-        });
+        killTmuxSession(this.tmuxName);
       } else {
+        for (const tmuxName of this.ownSessions.values())
+          killTmuxSession(tmuxName);
         // Adopted operator session: close only samaritan's pipes (pipe-pane
         // with no command), leaving every window, pane and scrollback alive.
-        for (const pane of this.paneMap.values()) {
+        for (const [name, pane] of this.paneMap) {
+          if (this.ownSessions.has(name)) continue;
           spawnSync('tmux', ['pipe-pane', '-t', pane], { stdio: 'ignore' });
         }
       }
@@ -553,6 +561,12 @@ export class TmuxSession implements CaptureBackend {
       }
     }
   }
+}
+
+function killTmuxSession(tmuxName: string): void {
+  spawnSync('tmux', ['kill-session', '-t', `=${tmuxName}`], {
+    stdio: 'ignore',
+  });
 }
 
 /** Read a tmux format string for a pane; undefined when tmux/the pane is gone. */
@@ -1068,12 +1082,19 @@ function listWindowPanes(tmuxName: string): Map<string, string> {
 
 export interface BootstrapResult {
   tmux: TmuxSession;
-  /** True when an existing tmux session with that name was adopted. */
+  /**
+   * True when a tmux session named exactly `tmuxName` already had a window
+   * named after a key: its windows are used, not one tmux session per key.
+   */
   reused: boolean;
-  /** `sessions:` keys whose same-named window already existed (used as-is). */
+  /** `sessions:` keys whose tmux session (or window) already existed. */
   adopted: string[];
-  /** `sessions:` keys samaritan opened a new window for. */
+  /** `sessions:` keys samaritan opened a new tmux session (or window) for. */
   created: string[];
+  /** Adopted keys whose tmux session is not this run's: never killed. */
+  kept: string[];
+  /** `sessions:` key -> the tmux session to attach to for it. */
+  targets: Map<string, string>;
   /**
    * Keys whose login asks the operator something (a password, a host key):
    * their `env` is NOT set, it would have been typed into that question.
@@ -1082,20 +1103,45 @@ export interface BootstrapResult {
 }
 
 /**
- * Bring up one tmux window per `sessions:` key, named after the key, inside
- * the tmux session `tmuxName` (the resolved `run.tmux_session`).
+ * The tmux session name of each `sessions:` key: `<base>-<key>`. Two keys that
+ * sanitize to the same name (`db.a`, `db_a`) get a numbered suffix, so one
+ * never lands in the other's session. Same input, same names: `resume` finds
+ * the sessions again.
+ */
+export function tmuxSessionNames(
+  base: string,
+  keys: string[],
+): Map<string, string> {
+  const names = new Map<string, string>();
+  const used = new Set<string>();
+  for (const key of keys) {
+    const wanted = `${base}-${sanitizeSessionName(key)}`;
+    let name = wanted;
+    for (let n = 2; used.has(name); n++) name = `${wanted}_${n}`;
+    used.add(name);
+    names.set(key, name);
+  }
+  return names;
+}
+
+/**
+ * Bring up one tmux SESSION per `sessions:` key, named `<tmuxName>-<key>`
+ * (`tmuxName` is the resolved `run.tmux_session`), so the operator can keep
+ * each one open in its own terminal tab: no tmux window or pane to switch.
  *
- * - No such tmux session → create it, tag it with the run's id
+ * - No such tmux session -> create it, tag it with the run's id
  *   (`@samaritan_owner`), and kill it on teardown.
  * - It already exists (the operator's own, or this run's from before an
- *   abort) → REUSE it: a window already named after a key is adopted as-is
- *   (samaritan never types into it — no `ssh`, it's already connected); a
- *   missing one is added. Teardown kills it only when this run created it.
+ *   abort) -> REUSE it: samaritan never types into it (no `ssh`, it's already
+ *   connected). Teardown kills it only when this run created it.
+ * - A tmux session named exactly `tmuxName` has a window named after a key ->
+ *   the operator prepared one session with a window per key: those windows
+ *   are adopted, and a missing one is added there.
  *
- * Each window is NAMED after its entry and every pane is addressed by the id
- * tmux returns for it, never by position (`<name>:0.0` is not there under a
- * `base-index 1` tmux.conf). Panes are registered under the name as written
- * in the YAML, which is what a step's `session:` holds.
+ * Every pane is addressed by the id tmux returns for it, never by position
+ * (`<name>:0.0` is not there under a `base-index 1` tmux.conf). Panes are
+ * registered under the name as written in the YAML, which is what a step's
+ * `session:` holds.
  */
 export async function bootstrapSessions(
   sessionId: string,
@@ -1115,44 +1161,55 @@ export async function bootstrapSessions(
       }
     }
   }
-  const reused = tmuxHasSession(tmuxName);
-  const owned = !reused || tmuxSessionOwner(tmuxName) === sessionId;
+  const existing: Map<string, string> = tmuxHasSession(tmuxName)
+    ? listWindowPanes(tmuxName)
+    : new Map();
+  // Only a session prepared for this run counts, not any session that happens
+  // to have the name (the one samaritan was started in, say).
+  const reused = Object.keys(sessions).some((name) =>
+    existing.has(sanitizeSessionName(name)),
+  );
+  const owned = reused && tmuxSessionOwner(tmuxName) === sessionId;
   const tmuxSession = new TmuxSession(sessionId, tmuxName, owned);
-  const existing = reused ? listWindowPanes(tmuxName) : new Map();
   const adopted: string[] = [];
   const created: string[] = [];
+  const kept: string[] = [];
+  const names = tmuxSessionNames(tmuxName, Object.keys(sessions));
+  const targets = new Map<string, string>();
   const opened: Array<{ name: string; pane: string; config: SessionConfig }> =
     [];
 
   for (const [name, config] of Object.entries(sessions)) {
     const windowName = sanitizeSessionName(name);
-    let paneId = existing.get(windowName);
-    const isNew = paneId === undefined;
-    if (isNew) {
-      const first = !reused && created.length === 0;
-      paneId = createPane(
-        first
-          ? ['new-session', '-d', '-s', tmuxName, '-n', windowName]
-          : ['new-window', '-d', '-t', `=${tmuxName}:`, '-n', windowName],
-      );
-      if (!paneId) {
-        tmuxSession.teardown();
-        throw new Error(`tmux could not open a pane for session "${name}"`);
-      }
-      if (first) {
-        spawnSync('tmux', [
-          'set-option',
-          '-t',
-          tmuxName,
-          OWNER_OPTION,
-          sessionId,
-        ]);
-      }
-      created.push(name);
-    } else {
-      adopted.push(name);
+    const ownName = names.get(name) as string;
+    targets.set(name, reused ? tmuxName : ownName);
+    const existed = !reused && tmuxHasSession(ownName);
+    const existingPane = existed
+      ? paneFormat(`=${ownName}:`, '#{pane_id}')
+      : existing.get(windowName);
+    const isNew = existingPane === undefined;
+    const paneId = isNew
+      ? createPane(
+          reused
+            ? ['new-window', '-d', '-t', `=${tmuxName}:`, '-n', windowName]
+            : ['new-session', '-d', '-s', ownName, '-n', windowName],
+        )
+      : existingPane;
+    if (!paneId) {
+      tmuxSession.teardown();
+      throw new Error(`tmux could not open a pane for session "${name}"`);
     }
-    const pane = paneId as string;
+    if (!reused && isNew) {
+      spawnSync('tmux', ['set-option', '-t', ownName, OWNER_OPTION, sessionId]);
+    }
+    const ours = reused
+      ? owned
+      : isNew || tmuxSessionOwner(ownName) === sessionId;
+    if (!reused && ours) tmuxSession.registerOwnSession(name, ownName);
+    if (isNew) created.push(name);
+    else adopted.push(name);
+    if (!isNew && !ours) kept.push(name);
+    const pane = paneId;
 
     // Start pipe-pane capture; the pipe file name is sanitized, so no shell
     // injection. No `-o`: replace any stale pipe (left by an aborted run in a
@@ -1166,7 +1223,7 @@ export async function bootstrapSessions(
     ]);
     tmuxSession.registerPane(name, pane);
 
-    // An adopted window is the operator's, already connected and set up:
+    // An adopted session or window is the operator's, already connected and set up:
     // samaritan never types into it (no `ssh`, no `env`).
     if (!isNew) continue;
 
@@ -1212,7 +1269,15 @@ export async function bootstrapSessions(
     }),
   );
 
-  return { tmux: tmuxSession, reused, adopted, created, waitingForLogin };
+  return {
+    tmux: tmuxSession,
+    reused,
+    adopted,
+    created,
+    kept,
+    targets,
+    waitingForLogin,
+  };
 }
 
 const SHELL_VAR_NAME = /^[A-Za-z_][A-Za-z0-9_]*$/;
@@ -1243,6 +1308,31 @@ export function attachHintLines(
     `Beside this pane: tmux split-window -h "TMUX= tmux attach -t ${tmuxName}"`,
     `Or switch to it:  tmux switch-client -t ${tmuxName}   (prefix + L comes back)`,
   ];
+}
+
+/**
+ * How to look at every spawned session. One tmux session: `attachHintLines`.
+ * Several: one `tmux attach` per session, each for its own terminal tab. That
+ * command also works for an operator inside tmux, since a new terminal tab is
+ * not; the split form stays as the alternative there.
+ */
+export function sessionHintLines(
+  targets: ReadonlyMap<string, string>,
+  insideTmux: boolean,
+): string[] {
+  const names = new Set(targets.values());
+  if (names.size === 1) return attachHintLines([...names][0], insideTmux);
+  const lines = ['Open each one in its own terminal tab:'];
+  for (const [key, name] of targets)
+    lines.push(`  ${key}: tmux attach -t ${name}`);
+  if (insideTmux) {
+    lines.push('Or beside this pane:');
+    for (const [key, name] of targets)
+      lines.push(
+        `  ${key}: tmux split-window -h "TMUX= tmux attach -t ${name}"`,
+      );
+  }
+  return lines;
 }
 
 function sleep(ms: number): Promise<void> {

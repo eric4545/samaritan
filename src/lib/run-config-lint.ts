@@ -32,7 +32,7 @@ export function lintRunConfig(operation: Operation): RunConfigFindings {
   if (run.tmux_session === undefined) return findings;
   if (declared.length === 0) {
     findings.warnings.push(
-      'run.tmux_session has no effect without sessions: (it names the tmux session holding their windows)',
+      'run.tmux_session has no effect without sessions: (it names their tmux sessions)',
     );
     return findings;
   }

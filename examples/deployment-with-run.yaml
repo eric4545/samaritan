@@ -23,7 +23,7 @@ description: |
                    (this is what makes "Verify rollout"'s `expect` actually run)
 
 # ─── Named tmux sessions ───────────────────────────────────────────────────────
-# SAMARITAN bootstraps one tmux pane per session. SSH sessions open automatically.
+# SAMARITAN opens one tmux session per entry. SSH sessions open automatically.
 # Local sessions (no host) run on the operator's machine.
 sessions:
   execution:

@@ -34,15 +34,21 @@ Pressing `[t]` fires immediately (no Enter needed) and shows a numbered picker o
 
 | Scenario | What happens |
 |---|---|
-| `sessions:` defined in YAML | Samaritan bootstraps (or [reuses](#tmux-session-name-and-reuse)) a tmux session, `samaritan-<id>` unless `run.tmux_session` names it, with one window per entry, named after it, and prints how to look at it (see below) |
+| `sessions:` defined in YAML | Samaritan bootstraps (or [reuses](#tmux-session-name-and-reuse)) one tmux session per entry, `samaritan-<id>-<name>` (`run.tmux_session` changes the part before `-<name>`), and prints how to open each one (see below) |
 | `--attach <target>` flag | Samaritan attaches a pipe-pane capture to your existing pane without touching your session |
 | No sessions, no `--attach` | Prompt-only mode; `[v]` will indicate that you need `[t]` to attach a pane first |
 
 **Caveats:**
-- **Looking at spawned `sessions:`.** Outside tmux, samaritan prints `tmux attach -t samaritan-<id>`. Inside tmux that command is refused by tmux itself (`sessions should be nested with care`), so samaritan prints the two that work there:
-  - `tmux split-window -h "TMUX= tmux attach -t samaritan-<id>"` opens the session in a split beside samaritan.
-  - `tmux switch-client -t samaritan-<id>` moves your client to it; `prefix` + `L` comes back.
-- **Several sessions.** Each `sessions:` entry is its own window (`samaritan-<id>:web`, `samaritan-<id>:db`). A step's `session:` decides which pane its `[p]`, `[y]` and `[v]` use, and the paste message names that pane. Panes are found by their tmux id, so `base-index` / `pane-base-index` set to 1 in your `tmux.conf` does not matter, and a session name may hold characters such as `.` (the window is then named with `_`).
+- **Looking at spawned `sessions:`.** Each entry is its own tmux session, so you need no tmux windows or panes: open one terminal tab per session with the command samaritan prints for it.
+
+  ```
+  Open each one in its own terminal tab:
+    web: tmux attach -t samaritan-<id>-web
+    db: tmux attach -t samaritan-<id>-db
+  ```
+
+  These do not work in a terminal that is already inside tmux (tmux refuses: `sessions should be nested with care`). When samaritan itself runs inside tmux it also prints `tmux split-window -h "TMUX= tmux attach -t …"` for each, which opens the session beside samaritan.
+- **Several sessions.** A step's `session:` decides which tmux session its `[p]`, `[y]` and `[v]` use, and the paste message names it. To run a command in one session and confirm it in another, use two steps (see [below](#run-in-one-session-confirm-in-another)). Panes are found by their tmux id, so `base-index` / `pane-base-index` set to 1 in your `tmux.conf` does not matter, and a session name may hold characters such as `.` (tmux then shows `_`).
 - `--attach` mode uses a **single capture target** for all steps. It takes precedence over `sessions:`: the named sessions are **not** spawned, per-step `session:` routing is ignored, and every step's `[v]`/`[p]` uses the attached pane. Samaritan prints a one-line notice when the operation declares `sessions:`. Press `[t]` to point a step at a different pane (the new pane is used from then on). `resume` keeps the same precedence: it re-attaches the saved pane and does not spawn `sessions:`. To get one pane per named session, run without `--attach` and samaritan spawns them.
 - tmux allows **one** `pipe-pane` per pane, so attaching replaces any existing pipe on it. Run one samaritan per pane. If a second run attaches to the same pane anyway:
   - it warns at attach (`This pane was captured by samaritan session <id> (pid N)`)
@@ -65,15 +71,15 @@ Pressing `[t]` fires immediately (no Enter needed) and shows a numbered picker o
 
 ```
 samaritan run deployment-with-sessions.yaml --env production
-  1. Creates a tmux session (samaritan-<id>, or run.tmux_session) — or reuses
-     an existing one with that name
-  2. Bootstraps one window per named session, named after it (local or SSH)
+  1. Creates one tmux session per sessions: entry (samaritan-<id>-<name>, or
+     <run.tmux_session>-<name>), or reuses an existing one with that name
+  2. Connects each one (local or SSH)
   3. Starts pipe-pane background capture on every pane
   4. Launches the interactive TUI in the current terminal
   5. Writes all events to /tmp/samaritan-<id>.jsonl
 ```
 
-In iTerm2, panes open as native vertical splits automatically. In any other terminal with tmux, panes are split inside the current window.
+Open each session in its own terminal tab with the `tmux attach` command samaritan prints for it.
 
 ## Interactive prompts
 
@@ -703,10 +709,35 @@ In a sidecar or manual run, a passing `expect` verify (after `[!]`, `[y]` or `[v
 | required evidence is missing | `[e]` first |
 | it has a `confirm:` gate | the question is asked before it completes |
 
+## Run in one session, confirm in another
+
+A step runs in one session, and its `expect` checks only what that session printed. To run a command in one
+session and check the result in another, use two steps (or two sub-steps):
+
+```yaml
+sessions:
+  a: {}
+  b: {}
+
+steps:
+  - name: Restart web-server
+    type: automatic
+    session: a
+    command: kubectl rollout restart deployment/web-server
+  - name: Confirm the pods run
+    type: automatic
+    session: b
+    command: kubectl get pods -l app=web-server
+    expect:
+      contains: Running
+```
+
+Full example: `examples/confirm-in-second-session.yaml`.
+
 ## tmux session name and reuse
 
-By default the `sessions:` windows live in a throwaway tmux session called `samaritan-<run id>`.
-`run.tmux_session` gives it a name you choose. Put the environment in it so that, with staging and production
+By default each `sessions:` entry gets a throwaway tmux session called `samaritan-<run id>-<name>`.
+`run.tmux_session` replaces the `samaritan-<run id>` part with a name you choose. Put the environment in it so that, with staging and production
 both open, a staging command can never land in a production pane:
 
 ```yaml
@@ -718,7 +749,7 @@ sessions:
   local: {}
 
 run:
-  tmux_session: ${TICKET}-${ENV}   # → OPS-0000-staging with --env staging
+  tmux_session: ${TICKET}-${ENV}   # → OPS-0000-staging-remote, OPS-0000-staging-local
   default_session: remote          # steps without session: run here
 ```
 
@@ -728,37 +759,39 @@ Your own variable of the same name wins:
 | Built-in | Value |
 |---|---|
 | `${ENV}` | target environment (`--env`) |
-| `${SESSION_ID}` | the run id (the default name is `samaritan-${SESSION_ID}`) |
+| `${SESSION_ID}` | the run id (the default is `samaritan-${SESSION_ID}`) |
 | `${OPERATION_ID}` | the operation id |
 
 A variable that can't be resolved stops `run`/`resume` before anything starts, because a wrong name could
 pick the wrong session. `validate` warns about it for each environment. Characters tmux doesn't allow
 (`.`, `:`, spaces) become `_`.
 
-**Reusing an existing session.** If a tmux session with that name already exists, Samaritan uses it
-instead of creating another one:
+**Reusing existing sessions.** Samaritan looks for each `<tmux_session>-<name>` first:
 
-| In the existing session | What Samaritan does |
+| tmux session | What Samaritan does |
 |---|---|
-| A window named after a `sessions:` key | **Adopts it as-is.** It types nothing into it, not even `ssh`, because it is yours and already connected |
-| No window for a key | Adds a window with that name (and runs `ssh` if the session has `host:`) |
-| Any other window | Never touches it |
+| Already exists | **Uses it as-is.** It types nothing into it, not even `ssh`, because it is yours and already connected |
+| Does not exist | Creates it (and runs `ssh` if the entry has `host:`) |
 | When the run ends | Closes Samaritan's capture pipes. **Never kills** a session it didn't create |
 
-New windows are opened together, and the run starts once each one shows a shell prompt (any prompt; at most 10 seconds). When a login asks for a password or a host key, samaritan says which session is waiting (`🔑 Session db is waiting for you to log in`) and does not type that session's `env` into the question: answer it in its window, then set the variables it lists.
+New sessions are opened together, and the run starts once each one shows a shell prompt (any prompt; at most 10 seconds). When a login asks for a password or a host key, samaritan says which session is waiting (`🔑 Session db is waiting for you to log in`) and does not type that session's `env` into the question: answer it there, then set the variables it lists.
 
-So you can open and connect the panes yourself first, then run:
+So you can open and connect the sessions yourself first, one per terminal tab, then run:
 
 ```bash
-tmux new-session -d -s OPS-0000-staging -n remote   # then ssh in yourself
-tmux new-window  -t OPS-0000-staging: -n local
-samaritan run op.yaml --env staging
+tmux new -s OPS-0000-staging-remote   # tab 1, then ssh in yourself
+tmux new -s OPS-0000-staging-local    # tab 2
+samaritan run op.yaml --env staging   # tab 3
 ```
 
+One tmux session with a window per entry also still works: when a tmux session named exactly
+`OPS-0000-staging` has a window named after an entry, samaritan uses its windows (and adds a missing one there)
+instead of separate sessions.
+
 A session Samaritan creates is tagged with the run id (tmux option `@samaritan_owner`). After a `Ctrl+C`,
-`samaritan resume` finds the same session, re-adopts its windows (your SSH connections are still there),
-and kills it when the run finishes. If you resume with `--attach` instead, that earlier session is left
-alone; close it with `tmux kill-session -t <name>`.
+`samaritan resume` finds the same sessions, uses them again (your SSH connections are still there),
+and kills them when the run finishes. If you resume with `--attach` instead, those earlier sessions are left
+alone; close them with `tmux kill-session -t <name>`.
 
 **`run.default_session`** must name a `sessions:` key (`validate` errors otherwise). Steps, sub-steps
 and operation-level rollback steps that have no `session:` (their own or, for a sub-step, an

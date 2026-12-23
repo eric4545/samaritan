@@ -35,8 +35,10 @@ import {
   readPaneState,
   resolveTmuxSessionName,
   sanitizeSessionName,
+  sessionHintLines,
   TmuxPaneCapture,
   TmuxSession,
+  tmuxSessionNames,
   validateTmuxTarget,
 } from '../../src/lib/tmux-session';
 
@@ -932,6 +934,53 @@ describe('attachHintLines — how to look at spawned sessions', () => {
   });
 });
 
+describe('sessionHintLines: one terminal tab per session', () => {
+  const two = new Map([
+    ['a', 'ops-a'],
+    ['b', 'ops-b'],
+  ]);
+
+  it('names the attach command of every session', () => {
+    assert.deepStrictEqual(sessionHintLines(two, false), [
+      'Open each one in its own terminal tab:',
+      '  a: tmux attach -t ops-a',
+      '  b: tmux attach -t ops-b',
+    ]);
+  });
+
+  it('inside tmux adds the form that works there', () => {
+    assert.ok(
+      sessionHintLines(two, true).includes(
+        '  b: tmux split-window -h "TMUX= tmux attach -t ops-b"',
+      ),
+    );
+  });
+
+  it('one tmux session for all keys: one hint', () => {
+    const shared = new Map([
+      ['a', 'ops'],
+      ['b', 'ops'],
+    ]);
+    assert.deepStrictEqual(
+      sessionHintLines(shared, false),
+      attachHintLines('ops', false),
+    );
+  });
+});
+
+describe('tmuxSessionNames', () => {
+  it('is <base>-<key>, and never one name for two keys', () => {
+    assert.deepStrictEqual(
+      [...tmuxSessionNames('ops', ['web', 'db.a', 'db_a'])],
+      [
+        ['web', 'ops-web'],
+        ['db.a', 'ops-db_a'],
+        ['db_a', 'ops-db_a_2'],
+      ],
+    );
+  });
+});
+
 describe('BOOTSTRAP_PROMPT_PATTERN', () => {
   it('matches the usual prompt endings, not only `$`', () => {
     const re = new RegExp(BOOTSTRAP_PROMPT_PATTERN, 'm');
@@ -980,22 +1029,25 @@ describe('bootstrapSessions — real tmux', () => {
           panes.every((pane) => /^%\d+$/.test(pane)),
           panes.join(','),
         );
-        // Both panes exist, are piped, and sit in windows named after them.
+        // Both panes exist, are piped, each in a tmux session of its own.
         const listed = spawnSync(
           'tmux',
           [
             'list-panes',
-            '-s',
-            '-t',
-            `samaritan-${id}`,
+            '-a',
+            '-f',
+            '#{m:samaritan-*,#{session_name}}',
             '-F',
-            '#{pane_id} #{pane_pipe} #{window_name}',
+            '#{pane_id} #{pane_pipe} #{session_name}',
           ],
           { encoding: 'utf8' },
         ).stdout.trim();
         assert.deepStrictEqual(
           listed.split('\n').sort(),
-          [`${panes[0]} 1 web`, `${panes[1]} 1 db_primary`].sort(),
+          [
+            `${panes[0]} 1 samaritan-${id}-web`,
+            `${panes[1]} 1 samaritan-${id}-db_primary`,
+          ].sort(),
         );
         assert.match(session.describeTarget('db.primary'), /:db_primary\.1$/);
 
@@ -1061,6 +1113,59 @@ describe('bootstrapSessions — real tmux', () => {
         );
       } finally {
         session?.teardown();
+        spawnSync('tmux', ['kill-server'], { stdio: 'ignore' });
+        if (saved.dir === undefined) delete process.env.TMUX_TMPDIR;
+        else process.env.TMUX_TMPDIR = saved.dir;
+        if (saved.tmux !== undefined) process.env.TMUX = saved.tmux;
+        rmSync(socketDir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it(
+    'reuses the sessions that exist, opens the others, and kills only its own',
+    { skip: !hasTmux, timeout: 60_000 },
+    async () => {
+      const socketDir = mkdtempSync(join(tmpdir(), 'sam-tmux-'));
+      const saved = { dir: process.env.TMUX_TMPDIR, tmux: process.env.TMUX };
+      process.env.TMUX_TMPDIR = socketDir;
+      delete process.env.TMUX;
+      const list = () =>
+        spawnSync('tmux', ['list-sessions', '-F', '#{session_name}'], {
+          encoding: 'utf8',
+        })
+          .stdout.trim()
+          .split('\n')
+          .sort();
+      const id = `mix-${process.pid}`;
+      const open = () =>
+        bootstrapSessions(id, { a: {}, b: {} }, { tmuxName: 'ops' });
+      try {
+        // `ops` has no window named after a key: just a name in use.
+        spawnSync('tmux', ['new-session', '-d', '-s', 'ops', '-n', 'other']);
+        spawnSync('tmux', ['new-session', '-d', '-s', 'ops-a']);
+        const first = await open();
+        assert.strictEqual(first.reused, false);
+        assert.deepStrictEqual(first.adopted, ['a']);
+        assert.deepStrictEqual(first.kept, ['a']);
+        assert.deepStrictEqual(first.created, ['b']);
+        assert.deepStrictEqual(list(), ['ops', 'ops-a', 'ops-b']);
+        assert.match(first.tmux.describeTarget('a'), /pane ops-a:/);
+        assert.match(first.tmux.describeTarget('b'), /pane ops-b:/);
+
+        // The same run again (resume after Ctrl+C): `b` is still its own.
+        const again = await open();
+        assert.deepStrictEqual(again.adopted, ['a', 'b']);
+        assert.deepStrictEqual(again.kept, ['a']);
+        again.tmux.teardown();
+        assert.deepStrictEqual(list(), ['ops', 'ops-a']);
+        const piped = spawnSync(
+          'tmux',
+          ['list-panes', '-a', '-F', '#{pane_pipe}'],
+          { encoding: 'utf8' },
+        ).stdout;
+        assert.ok(!piped.includes('1'), 'the kept session has no pipe left');
+      } finally {
         spawnSync('tmux', ['kill-server'], { stdio: 'ignore' });
         if (saved.dir === undefined) delete process.env.TMUX_TMPDIR;
         else process.env.TMUX_TMPDIR = saved.dir;

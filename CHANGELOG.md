@@ -5,6 +5,17 @@ All notable changes to this project are documented here. This project follows
 
 ## [Unreleased]
 
+### Changed
+
+- **Each `sessions:` entry is its own tmux session.** They used to be windows
+  of one tmux session, so seeing two of them meant switching tmux windows. Now
+  samaritan opens `samaritan-<id>-<name>` (or `<run.tmux_session>-<name>`) per
+  entry and prints a `tmux attach` command for each: one terminal tab per
+  session. A session of that name you already have open is reused and never
+  killed. One tmux session with a window per entry that you prepared yourself
+  still works. New example: `examples/confirm-in-second-session.yaml` (run in
+  one session, confirm in another).
+
 ### Added
 
 - **The sidecar shows how long a command has run.** The `⏳ Running…` line

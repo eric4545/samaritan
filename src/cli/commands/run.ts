@@ -176,11 +176,11 @@ import {
 } from '../../lib/step-resolution';
 import { isSectionHeading } from '../../lib/step-walk';
 import {
-  attachHintLines,
   bootstrapSessions,
   listTmuxPanes,
   listUnresolvedTmuxSessionVars,
   resolveTmuxSessionName,
+  sessionHintLines,
   TmuxPaneCapture,
   type TmuxSession,
   validateTmuxTarget,
@@ -1280,8 +1280,8 @@ class OperationRunner {
   /**
    * Choose the run's capture backend (shared by `run` and `resume`):
    * - sidecar + `--attach <pane>` → pipe the operator's own pane;
-   * - `sessions:` → bootstrap one window per session inside the tmux session
-   *   named by `run.tmux_session` (reusing it when it already exists);
+   * - `sessions:` → bootstrap one tmux session per entry, named
+   *   `<run.tmux_session>-<key>` (reusing what already exists);
    * - neither → prompt-only (`[t]` can attach a pane mid-run).
    * Never throws: a tmux failure falls back to prompt-only mode.
    */
@@ -1351,6 +1351,14 @@ class OperationRunner {
             console.log(`   Added windows: ${boot.created.join(', ')}`);
           if (!boot.tmux.isOwned())
             console.log('   (not killed when the run ends — it is yours)');
+        } else if (boot.adopted.length > 0) {
+          console.log(
+            `   ♻️  Reusing existing tmux sessions: ${boot.adopted.map((k) => boot.targets.get(k)).join(', ')}`,
+          );
+          if (boot.kept.length > 0)
+            console.log(
+              `   (not killed when the run ends, yours: ${boot.kept.join(', ')})`,
+            );
         }
         console.log(
           `   Sessions: ${Object.keys(operation.sessions).join(', ')}`,
@@ -1361,13 +1369,13 @@ class OperationRunner {
           );
         }
         if (mode === 'sidecar') {
-          for (const line of attachHintLines(tmuxName, !!process.env.TMUX))
+          for (const line of sessionHintLines(boot.targets, !!process.env.TMUX))
             console.log(`   ${line}`);
         }
         for (const name of boot.waitingForLogin) {
           const env = Object.keys(operation.sessions[name]?.env ?? {});
           console.warn(
-            `   🔑 Session ${name} is waiting for you to log in (password or host key): answer it in its window (tmux attach -t ${tmuxName}).${env.length > 0 ? ` Its env was not set there, set it after the login: ${env.join(', ')}` : ''}`,
+            `   🔑 Session ${name} is waiting for you to log in (password or host key): answer it there (tmux attach -t ${boot.targets.get(name)}).${env.length > 0 ? ` Its env was not set there, set it after the login: ${env.join(', ')}` : ''}`,
           );
         }
         console.log('');

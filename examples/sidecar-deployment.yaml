@@ -31,7 +31,7 @@ description: |
   you run it yourself, then press [v] to verify the expected output.
 
 sessions:
-  # Define a session so samaritan bootstraps a tmux window you can attach to.
+  # Define a session so samaritan opens a tmux session you can attach to.
   # After starting, samaritan prints:
   #   Attach with: tmux attach -t samaritan-<session-id>
   execution:

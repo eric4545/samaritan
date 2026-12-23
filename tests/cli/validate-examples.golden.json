@@ -11,6 +11,10 @@
     "valid": true,
     "errors": 0
   },
+  "examples/confirm-in-second-session.yaml": {
+    "valid": true,
+    "errors": 0
+  },
   "examples/confirm-out-of-band.yaml": {
     "valid": true,
     "errors": 0
