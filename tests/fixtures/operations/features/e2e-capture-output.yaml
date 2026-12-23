@@ -1,0 +1,27 @@
+name: E2E Capture Output
+version: 1.0.0
+description: >-
+  Fixture for run.capture_output and a replay of the run. Each command builds
+  its marker at runtime, so the token appears only if it really ran.
+
+run:
+  capture_output: true
+
+environments:
+  - name: staging
+    description: Staging environment
+    variables:
+      APP: web-server
+
+steps:
+  - name: Roll out ${APP}
+    type: automatic
+    command: printf '%s_%s\n' ROLLOUT ${APP}
+    expect:
+      contains: ROLLOUT_${APP}
+  - name: Count replicas
+    type: automatic
+    command: printf '%s_%s\n' REPLICAS THREE
+  - name: Never pasted
+    type: automatic
+    command: printf '%s_%s\n' NEVER RAN

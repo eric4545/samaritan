@@ -71,6 +71,11 @@ export interface RunConfig {
   default_session?: string;
   /** Sidecar: a verify PASS completes the step (other gates still ask). */
   advance_on_pass?: boolean;
+  /**
+   * Sidecar/manual: record the output of a step completed without a verify,
+   * so `run --mock --from-run` can judge an `expect` added later.
+   */
+  capture_output?: boolean;
 }
 
 // ─── Supporting Types and Enums ───────────────────────────────────────────────

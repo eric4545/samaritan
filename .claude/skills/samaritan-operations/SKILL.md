@@ -95,7 +95,7 @@ steps:
 SAMARITAN's roadmap matters. **Do not** assume execution features exist.
 Implemented: parsing, manual/Confluence generation, JSON-schema validation,
 shellcheck lint, procedure lint (`samaritan lint`: named command rules,
-team `lint:` config), interactive `run`/`resume`/`sessions`, `run --mock`, templates,
+team `lint:` config), interactive `run`/`resume`/`sessions`, `run --mock` (`--from-run` replays a recorded run), templates,
 `foreach`/matrix, evidence embedding, **built-in run-time variables**
 (`${CURRENT_DATE}`, `${RUN_START_TIME}`, `${ELAPSED_TIME}`, …), **postmortem /
 incident report (RCA) documents** (`generate postmortem`, `postmortem

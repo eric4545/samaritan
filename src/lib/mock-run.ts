@@ -33,6 +33,8 @@ export interface MockStepResult {
   status: 'pass' | 'fail' | 'skipped' | 'condition_false';
   /** Why the step was skipped or not run. */
   reason?: string;
+  /** What to know before trusting the verdict (`--from-run`). */
+  notes?: string[];
   /** The env-resolved expect that was evaluated. */
   expect?: ExpectConfig | ExpectConfig[] | string;
   /** Full per-check detail (only set when the step was actually evaluated). */

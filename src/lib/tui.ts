@@ -4,11 +4,10 @@ import {
   assertOutput,
   assertOutputDetailed,
   cleanTerminalOutput,
+  commandOutputOf,
   compileRegex,
   isPrimitiveExpectShorthand,
   renderExpectParts,
-  stripCommandEcho,
-  stripTrailingPrompt,
 } from './assertions';
 import type { EventLogger } from './event-logger';
 import { substituteTemplateLiterals } from './line-templates';
@@ -246,10 +245,7 @@ export class StepController {
     // \r overwrites so assertions match what the operator actually sees, then
     // drop the echoed command so checks/highlights hit the output, not the echo,
     // and the trailing shell prompt so line-based checks count output lines only.
-    const cleaned = stripTrailingPrompt(
-      stripCommandEcho(cleanTerminalOutput(output), command),
-      promptLine,
-    );
+    const cleaned = commandOutputOf(output, command, promptLine);
     const result = assertOutput(cleaned, expect);
     const detailed = assertOutputDetailed(cleaned, expect);
     const checkedOutput = cleaned.trim();

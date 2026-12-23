@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import {
   copyFileSync,
   existsSync,
@@ -27,6 +27,7 @@ import {
 import {
   cleanTerminalOutput,
   commandEchoedIn,
+  commandOutputOf,
   renderExpectDescription,
   sliceFromLastCommandEcho,
   sliceFromPaneLine,
@@ -55,7 +56,6 @@ import {
   normalizeConfirm,
   type ResolvedConfirm,
 } from '../../lib/confirm';
-import { applyDefaultSession } from '../../lib/default-session';
 import {
   buildDryRunPlan,
   type DryRunPlan,
@@ -75,9 +75,11 @@ import {
   wantedEvidenceTypes,
 } from '../../lib/evidence-input';
 import { OperationExecutor } from '../../lib/executor';
+import { exitAfterFlush } from '../../lib/exit-after-flush';
 import { findShellVarRefs } from '../../lib/expect-lint';
 import { type FlatStep, flattenForEnv } from '../../lib/flat-steps';
 import { buildEffectiveRollback } from '../../lib/global-rollback';
+import { loadReplay } from '../../lib/load-replay';
 import { type MockRunResult, runMockExpect } from '../../lib/mock-run';
 import { MultilineBuffer } from '../../lib/multiline-input';
 import { currentOperator } from '../../lib/operator';
@@ -98,6 +100,10 @@ import {
   unrunPaste,
 } from '../../lib/paste-guard';
 import {
+  prepareFlatOperation,
+  recordedStepsOf,
+} from '../../lib/prepare-operation';
+import {
   generateReport,
   REPORT_EXTENSIONS,
   REPORT_FORMATS,
@@ -111,7 +117,6 @@ import {
   pendingReturns,
   prerequisitesGoneTo,
   type ReconcileRow,
-  type RecordedStep,
   type ReturnFrame,
   type RunbookMismatch,
   type RunbookReconcile,
@@ -125,6 +130,7 @@ import {
   filterRollbackByEnv,
   findNearestRollbackSource,
 } from '../../lib/rollback';
+import { COMPLETION_CAPTURE } from '../../lib/run-replay';
 import { withInheritedSessions } from '../../lib/session-inheritance';
 import {
   buildStepRecords,
@@ -312,6 +318,8 @@ interface RunOptions {
   mock?: boolean;
   failOnSkipped?: boolean;
   minEvaluated?: string;
+  /** With `mock`: judge the outputs this recorded run captured. */
+  fromRun?: string;
   mode?: ExecutionMode;
   attach?: string;
   variables?: string[];
@@ -412,25 +420,6 @@ function readRunEvents(operationFile: string, sessionId: string) {
     existsSync(p),
   );
   return path ? readEvents(path) : [];
-}
-
-/** The flat step list as a run shows it, recorded on `session_start`. */
-function recordedStepsOf(flatSteps: FlatStep[]): RecordedStep[] {
-  return flatSteps.map((f) => {
-    const what = [f.step.command, f.step.script].filter(Boolean).join('\n');
-    return {
-      label: f.label,
-      name: f.step.name,
-      ...(what
-        ? {
-            command_hash: createHash('sha256')
-              .update(what)
-              .digest('hex')
-              .slice(0, 12),
-          }
-        : {}),
-    };
-  });
 }
 
 /** What the reconciliation table says about one step. */
@@ -617,10 +606,15 @@ class OperationRunner {
 
     const result = runMockExpect(operation, targetEnv, dirname(absFile));
     this.printMockReport(result);
+    await this.exitForMock(result, options);
+  }
 
-    if (result.failed > 0) {
-      process.exit(1);
-    }
+  /** The exit code of a mock run: failures, then the CI gates. */
+  private async exitForMock(
+    result: MockRunResult,
+    options: RunOptions,
+  ): Promise<void> {
+    if (result.failed > 0) return exitAfterFlush(1);
     if (options.minEvaluated !== undefined) {
       const min = Number(options.minEvaluated);
       if (!Number.isInteger(min) || min < 0) {
@@ -630,7 +624,7 @@ class OperationRunner {
         console.log(
           `❌ --min-evaluated ${min}: only ${result.evaluated} expect(s) evaluated`,
         );
-        process.exit(1);
+        return exitAfterFlush(1);
       }
     }
     // A mock run that checked nothing proves nothing: with --fail-on-skipped
@@ -644,8 +638,51 @@ class OperationRunner {
           ? '❌ --fail-on-skipped: no expect was evaluated'
           : `❌ --fail-on-skipped: ${result.skipped} step(s) skipped`,
       );
-      process.exit(1);
+      return exitAfterFlush(1);
     }
+    if (result.evaluated === 0)
+      console.log('⚠️  No expect was evaluated: this run proves nothing.');
+  }
+
+  /**
+   * `--mock --from-run`: judge the outputs a recorded run captured against
+   * the runbook's current `expect`s. Reads files only: no session is created,
+   * no tmux, no command, no event.
+   */
+  async runReplay(
+    operationFile: string | undefined,
+    options: RunOptions,
+  ): Promise<void> {
+    const replay = await loadReplay(options.fromRun as string, {
+      operationFile,
+      environment: options.env || options.environment,
+      group: options.group,
+      vars: this.parseVariables([
+        ...(options.variables ?? []),
+        ...(options.var ?? []),
+      ]),
+    });
+    console.log(`🧪 Mock run (expect replay): ${replay.operationFile}`);
+    console.log(`⏪ Recorded run: ${replay.jsonlPath}`);
+    console.log(`🎯 Target environment: ${replay.environment}`);
+    if (replay.operation.group)
+      console.log(`👥 Group: ${replay.operation.group}`);
+    for (const warning of replay.warnings) console.log(`⚠️  ${warning}`);
+    console.log('');
+
+    const { result } = replay;
+    this.printMockReport(result);
+    if (result.removed.length > 0) {
+      console.log(
+        `ℹ️  Recorded, but not in the runbook now (removed or renamed): ${result.removed.join(', ')}`,
+      );
+    }
+    if (result.rollbackVerified > 0) {
+      console.log(
+        `ℹ️  ${result.rollbackVerified} verified rollback entry(ies) not replayed: only the steps are.`,
+      );
+    }
+    await this.exitForMock(result, options);
   }
 
   private printMockReport(result: MockRunResult): void {
@@ -662,6 +699,7 @@ class OperationRunner {
       }
       const icon = step.status === 'pass' ? '✅' : '❌';
       console.log(`${icon} ${step.stepName}`);
+      for (const note of step.notes ?? []) console.log(`⚠️  ${note}`);
       if (step.detailed) {
         console.log(renderVerifyOutcome(step.detailed, step.expect));
       }
@@ -762,6 +800,18 @@ class OperationRunner {
       absFile,
       operation.group,
     );
+    // What this run set over the file (`--var`, answers to the start prompt):
+    // `session_start` records it, so the log alone can be replayed later.
+    const fileVars: Record<string, any> = {
+      ...(operation.common_variables ?? {}),
+      ...operation.variables[targetEnv],
+    };
+    session.var_overrides = Object.fromEntries(
+      Object.entries(resolvedVars).filter(
+        ([name, value]) => name in additionalVars || fileVars[name] !== value,
+      ),
+    );
+    saveSession(session);
 
     const context = {
       operationId: operation.id,
@@ -2065,6 +2115,10 @@ class OperationRunner {
       // only: `resume` and `report merge` compare against it to refuse a
       // runbook whose steps moved under the recorded ones.
       steps: recordedStepsOf(flatSteps),
+      // `--var` values and start-prompt answers, for `--mock --from-run`.
+      // Only those: the file's own variables are read from the file.
+      var_overrides: sessionManager.getSession(state.context.sessionId)
+        ?.var_overrides,
     });
 
     if (tmuxSession && operation.sessions) {
@@ -2086,6 +2140,11 @@ class OperationRunner {
     // `run.advance_on_pass`: a verify PASS completes the step (the remaining
     // gates — evidence, confirm — still ask). Off by default.
     const advanceOnPass = operation.run?.advance_on_pass ?? false;
+    // `run.capture_output`: keep the output of a step completed without a
+    // verify. Off by default: output can hold secrets.
+    const captureOutput = operation.run?.capture_output ?? false;
+    // A verify recorded this step's output since its last paste.
+    let outputRecorded = false;
     // The step (site key) whose latest [v] passed, for advance_on_pass.
     let verifyPassedStep: string | undefined;
     const autoSend = operation.run?.auto_send ?? false;
@@ -3515,6 +3574,7 @@ class OperationRunner {
 
         if (!assertResult || !detailed) return;
         verifyResults.set(site.key, assertResult.pass);
+        outputRecorded = true;
 
         console.log(
           renderVerifyOutcome(detailed, displayExpect ?? step.expect, {
@@ -4545,6 +4605,7 @@ class OperationRunner {
           repairCapture(sessionName);
           captureRef.interrupted = false;
           captureRef.pasteAnchor = undefined;
+          outputRecorded = false;
           captureRef.stepOffset = captureRef.backend?.hasTarget(sessionName)
             ? captureRef.backend.currentOffset(sessionName)
             : 0;
@@ -4642,6 +4703,7 @@ class OperationRunner {
             // Anchor [v] to this paste: only output after it counts.
             const previousAnchor = captureRef.pasteAnchor;
             recordPasteAnchor(backend, sessionName, beforePaste);
+            outputRecorded = false;
             if (!backend.pasteCommand(sessionName, runnableCommand)) {
               captureRef.pasteAnchor = previousAnchor;
               console.log(
@@ -4690,6 +4752,38 @@ class OperationRunner {
                   : `    ⌨️  Pasted into ${target} — review it, press Enter there to run, then [v] to verify.`,
               );
             return true;
+          };
+          // `run.capture_output`: at completion, record the command's output
+          // when no verify recorded it since the last paste. Only output that
+          // belongs to THIS step's command: pasted, or its echo is in the
+          // pane; an un-run paste has none.
+          const recordOutputAtCompletion = (): void => {
+            if (!captureOutput || outputRecorded || !runnableCommand) return;
+            if (unrunPaste(lastPaste)?.where === site.where) return;
+            const backend = captureRef.backend;
+            const raw = captureSinceStepStart();
+            if (!backend || raw === undefined) return;
+            if (
+              !captureRef.pasteAnchor &&
+              !commandEchoedIn(raw, runnableCommand)
+            )
+              return;
+            const partial = paneLooksBusy(
+              captureRef.pasteAnchor,
+              backend.paneState?.(sessionName),
+            );
+            logger.emit({
+              type: 'pane_captured',
+              ...site.tag,
+              session: sessionName,
+              source: COMPLETION_CAPTURE,
+              output: commandOutputOf(
+                raw,
+                runnableCommand,
+                backend.promptLine?.(sessionName),
+              ).trim(),
+              ...(partial ? { partial: true } : {}),
+            });
           };
           // [y] — the guarded Enter for this step's armed paste, then wait for
           // the command to finish. `undefined` = Enter not sent.
@@ -5250,6 +5344,7 @@ class OperationRunner {
             console.log('    ⏭  Skipped.');
             continue;
           }
+          recordOutputAtCompletion();
           // Evidence-required completion is gated inline in the action loop
           // above (stay-on-the-bar warning) — nothing to check here.
           await executor.executeStepManually(
@@ -5683,46 +5778,6 @@ function paneTakeoverWarning(owner: PaneOwner): string {
 }
 
 /**
- * The run's working copy of an operation: every step flattened in authored
- * order (env-filtered ones flagged, so step numbers stay stable), step names
- * resolved, `variants.<env>` merged, and `run.default_session` applied.
- */
-export function prepareFlatOperation(
-  operation: Operation,
-  targetEnv: string,
-  vars: Record<string, any> = {},
-): {
-  flatSteps: FlatStep[];
-  execOperation: Operation;
-} {
-  // All steps are included in flatSteps (with filteredByEnv flag) so that
-  // authored step numbers are stable — `--from-step N` always means the Nth
-  // step the author wrote, not the Nth step after env filtering.
-  // A run always has one environment (and one group), so every `${VAR}` in
-  // a step NAME can be resolved up front: the heading, `Next :`, the [b]/[j]
-  // picker, `step_start` and so report.md all show `Deploy web-server`, not
-  // `Deploy ${APP}`. The authored name is kept for `needs` matching.
-  // `operation` comes from `parseOperationFile`, which already applied
-  // `withInheritedSessions`: a sub-step's or rollback entry's `session` is
-  // the one `[p]` uses, the manual shows and lint checks.
-  const flatSteps = flattenForEnv(operation.steps, targetEnv).map((flat) => {
-    const name = substituteVariables(flat.step.name, vars, flat.step.variables);
-    return name === flat.step.name
-      ? flat
-      : {
-          ...flat,
-          authoredName: flat.step.name,
-          step: { ...flat.step, name },
-        };
-  });
-  const execOperation = { ...operation, steps: flatSteps.map((f) => f.step) };
-  // After the variant merge, so a `variants.<env>.rollback` entry gets the
-  // default too. Run-time only: `generate` never sees this copy.
-  applyDefaultSession(execOperation);
-  return { flatSteps, execOperation };
-}
-
-/**
  * The pane a sidecar run captures from instead of spawning `sessions:`:
  * `--attach`, else the one saved on a resumed session. Non-sidecar runs never
  * attach. One rule for `setupCapture` and the fail-fast name check.
@@ -5770,7 +5825,10 @@ const VALID_MODES: ExecutionMode[] = [
 
 const runCommand = new Command('run')
   .description('Execute an operation')
-  .argument('<operation>', 'Operation file path')
+  .argument(
+    '[operation]',
+    'Operation file path (only --mock --from-run may leave it out: the file the run recorded)',
+  )
   .option('-e, --env <environment>', 'Target environment')
   .option('--environment <environment>', 'Target environment (alias for --env)')
   .option(
@@ -5785,6 +5843,10 @@ const runCommand = new Command('run')
   .option(
     '--mock',
     'Replay each step expect against its evidence.results output (no tmux); non-zero exit on failure',
+  )
+  .option(
+    '--from-run <session-or-run>',
+    'With --mock: replay against the outputs a recorded run captured (session id, run directory or events.jsonl) instead of evidence.results; environment and group come from the run',
   )
   .option(
     '--fail-on-skipped',
@@ -5840,8 +5902,14 @@ const runCommand = new Command('run')
     '--no-skip-others',
     "In --pic focus mode, keep other operators' steps visible/runnable instead of auto-skipping",
   )
-  .action(async (operation: string, options: RunOptions) => {
+  .action(async (operation: string | undefined, options: RunOptions) => {
     try {
+      if (options.fromRun !== undefined && !options.mock) {
+        console.error(
+          '❌ --from-run replays a recorded run without executing anything: add --mock.',
+        );
+        process.exit(1);
+      }
       if (
         options.mode &&
         !VALID_MODES.includes(options.mode as ExecutionMode)
@@ -5858,7 +5926,12 @@ const runCommand = new Command('run')
         process.exit(1);
       }
       const runner = new OperationRunner();
-      if (options.mock) {
+      if (options.fromRun !== undefined) {
+        await runner.runReplay(operation, options);
+      } else if (operation === undefined) {
+        console.error("error: missing required argument 'operation'");
+        process.exit(1);
+      } else if (options.mock) {
         await runner.runMock(operation, options);
       } else {
         await runner.runOperation(operation, options);
@@ -5907,4 +5980,4 @@ const resumeCommand = new Command('resume')
     }
   });
 
-export { resumeCommand, runCommand };
+export { prepareFlatOperation, resumeCommand, runCommand };

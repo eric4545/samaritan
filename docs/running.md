@@ -485,6 +485,65 @@ samaritan run examples/mock-run-expect.yaml --env staging --mock
 This reuses `evidence.results` read-only; it doesn't change what evidence is
 for. See [examples/mock-run-expect.yaml](https://github.com/eric4545/samaritan/blob/main/examples/mock-run-expect.yaml).
 
+### Replay a recorded run (`--mock --from-run`)
+
+You edited an `expect` after a run. Would it have passed on the output that run really produced?
+
+```bash
+samaritan run --mock --from-run <session-id>
+samaritan run ops/release.yaml --mock --from-run ops/.samaritan-runs/<session-id>
+```
+
+The current `expect` of every step is checked on the output the run recorded, with the evaluator `[v]` uses. Nothing is executed and nothing is written: no session, no tmux, no event. The run is a session id (or a unique start of it), a run directory or an `events.jsonl` file. Without an operation file, the one the run recorded is used.
+
+| | What replay uses |
+|---|---|
+| Output | the latest `[v]` of the step, or the output `run.capture_output` kept (below) |
+| Environment, group | the run's own; another `--env` / `--group` is refused |
+| Variables | the file as it is now, then the run's `--var` values and start-prompt answers, then `--var` given here |
+| Clock variables (`${CURRENT_DATE}`, …) | the time the output was captured |
+| Steps | matched by name, as `resume` does: added, removed and moved steps do not shift the outputs. A renamed step is a new one |
+
+What you see per step:
+
+| Result | Meaning |
+|---|---|
+| ✅ / ❌ | the current `expect` passes / fails on the recorded output |
+| `⚠️  the command changed…` | the output came from another command, so the verdict says little about the new one. A change inside a `script:` file is not detected |
+| `skipped` | nothing to judge: no output recorded, the step is new or renamed, or the run never reached it |
+| `not run, condition false` | its `if:` / `ask_if:` left it out of the run |
+
+The exit code is 1 when an `expect` fails. A skipped step alone exits 0, so in CI add `--fail-on-skipped` or `--min-evaluated <n>`.
+
+Limits:
+
+- Rollback entries are not replayed (the output says how many the run verified).
+- The recorded output is already cleaned: terminal codes, the echoed command and the prompt are gone. Replay does not test that cleaning.
+- A log written before samaritan recorded `--var` values uses the saved session's variables instead, and says so.
+
+#### Keep the output of steps you did not verify (`run.capture_output`)
+
+Only a verify records a step's output. A step with no `expect`, or completed with `↵` alone, leaves nothing to replay. To keep it too:
+
+```yaml
+run:
+  capture_output: true   # default false
+```
+
+In a sidecar or manual run with a pane attached, completing a step then records its command's output in `events.jsonl`, and `report.md` shows it. Nothing is recorded for a skipped step, a paste that was never run, or a step whose command never appeared in the pane. It is off by default because command output can hold secrets.
+
+#### Make it a permanent sample (`report evidence`)
+
+```bash
+samaritan report evidence <session-id> -o evidence.yaml
+```
+
+prints each step's recorded output as an `evidence.results` block to paste into that step. From then on a plain `--mock` checks it in CI without the run directory. Local paths are stripped, but **it is real output: remove secrets, hosts and account ids before you commit it.** Note that `evidence.results` also appears in the generated manuals.
+
+Do not copy the "Auto-captured on passing verify" evidence of a report for this. That is the whole pane screen, earlier steps' output included, so a wrong `expect` can pass on it.
+
+Example: `examples/replay-recorded-run.yaml`.
+
 ## The run record (durable, beside the operation)
 
 Every `samaritan run`/`resume` writes a **run record next to the operation file**, so the audit trail travels with the operation you ran (operations-as-code) and can be committed or attached to a change ticket:

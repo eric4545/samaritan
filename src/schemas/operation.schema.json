@@ -193,6 +193,11 @@
           "type": "boolean",
           "default": false,
           "description": "Sidecar/manual run: when a step's `expect` verify passes, complete the step without waiting for Enter. A step with no `expect`, a failed verify, missing required evidence or a `confirm:` gate still waits for the operator."
+        },
+        "capture_output": {
+          "type": "boolean",
+          "default": false,
+          "description": "Sidecar/manual run: when a step's command is completed without a verify, record its pane output in `events.jsonl` and `report.md`, so `run --mock --from-run` can judge an `expect` added later. Off by default: output can hold secrets."
         }
       },
       "additionalProperties": false

@@ -7,6 +7,27 @@ All notable changes to this project are documented here. This project follows
 
 ### Added
 
+- **Replay a recorded run against the edited runbook.** From a feature
+  request, checked with a real run first: after editing an `expect`, the only
+  way to know whether it would pass was to run the operation again.
+  `run --mock --from-run <session-or-run>` judges every step's current
+  `expect` on the output that run recorded, and executes nothing. It takes
+  the environment, group and `--var` values from the run, matches steps by
+  name, flags a step whose command changed, and lists the ones with no
+  recorded output (`--fail-on-skipped` makes those fail). Example:
+  `examples/replay-recorded-run.yaml`.
+  - `run.capture_output: true` (off by default: output can hold secrets)
+    records the output of a step completed without a verify, so an `expect`
+    added later can be judged.
+  - `report evidence <session-or-run>` prints a run's outputs as
+    `evidence.results` YAML, for a permanent `run --mock` sample.
+  - `session_start` gains `var_overrides`: the `--var` values and
+    start-prompt answers of the run, and nothing else.
+  - `postmortem from-run` also takes a run directory or the start of a
+    session id.
+  - `run --mock` says so when no `expect` was evaluated, and no longer cuts
+    its output short on a failure when piped.
+
 - **The sidecar shows how long a command has run.** The `⏳ Running…` line
   counts up in place and says how long the output has been quiet
   (`· 1m 05s · no output for 4s`), `✔  Finished.` says how long it took, and

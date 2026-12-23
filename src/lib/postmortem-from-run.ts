@@ -1,13 +1,19 @@
 import { existsSync, statSync } from 'node:fs';
-import { basename } from 'node:path';
+import { basename, join } from 'node:path';
 import type { Postmortem, TimelineEntry } from '../models/postmortem';
 import { foldEvents, readEvents, type SessionEvent } from './session-log';
-import { candidateRunLogPaths, loadSession } from './session-persistence';
+import {
+  candidateRunLogPaths,
+  listSavedSessions,
+  loadSession,
+  resolveSessionIdPrefix,
+} from './session-persistence';
 
 /**
- * Resolve a `from-run` argument to a JSONL events path. Accepts either a direct
- * path to an `events.jsonl` file, or a saved session id (looked up via the
- * session store to find its run log). Returns the path plus any operation file
+ * Resolve a `from-run` argument to a JSONL events path. Accepts a direct path
+ * to an `events.jsonl` file, a run directory (`.samaritan-runs/<id>/`), or a
+ * saved session id or a unique leading part of it (looked up via the session
+ * store to find its run log). Returns the path plus any operation file
  * discovered from the session (used to back-reference the operation).
  */
 export function resolveRunLog(arg: string): {
@@ -19,8 +25,21 @@ export function resolveRunLog(arg: string): {
     return { jsonlPath: arg };
   }
 
-  // Otherwise treat it as a session id.
-  const session = loadSession(arg);
+  if (existsSync(arg) && statSync(arg).isDirectory()) {
+    const jsonlPath = join(arg, 'events.jsonl');
+    if (!existsSync(jsonlPath))
+      throw new Error(`No events.jsonl in the directory '${arg}'.`);
+    return { jsonlPath };
+  }
+
+  // Otherwise treat it as a session id, in full or a unique start of it.
+  const found = resolveSessionIdPrefix(
+    arg,
+    listSavedSessions().map((s) => s.id),
+  );
+  if (found && 'error' in found) throw new Error(found.error);
+  const id = found && 'id' in found ? found.id : arg;
+  const session = loadSession(id);
   if (!session) {
     throw new Error(
       `No events log or saved session found for '${arg}'. Pass a path to events.jsonl or a valid session id (see 'samaritan sessions --all').`,
@@ -36,14 +55,14 @@ export function resolveRunLog(arg: string): {
   // A run may have written beside the operation OR to the
   // ~/.samaritan/sessions/<id>/ fallback; check both (read-only) and use
   // whichever actually exists rather than recomputing a single write-time path.
-  const candidates = candidateRunLogPaths(operationFile, arg);
-  const found = candidates.find((p) => existsSync(p));
-  if (!found) {
+  const candidates = candidateRunLogPaths(operationFile, id);
+  const jsonlPath = candidates.find((p) => existsSync(p));
+  if (!jsonlPath) {
     throw new Error(
       `No run log (events.jsonl) found for session '${arg}'. Looked in:\n  ${candidates.join('\n  ')}`,
     );
   }
-  return { jsonlPath: found, operationFile };
+  return { jsonlPath, operationFile };
 }
 
 /** Build a chronological timeline from the raw event stream (uses event `ts`). */

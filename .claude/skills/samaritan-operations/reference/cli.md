@@ -298,7 +298,7 @@ directory or example ships with this repo today.
   `{markdown}` macro (same pattern as the operation Gantt).
 - `--timezone <tz>` — render every timestamp in this IANA zone (default `UTC`);
   an unknown zone is an error.
-- `postmortem from-run <session-id|events.jsonl>` seeds a postmortem YAML from a
+- `postmortem from-run <session-id|run-dir|events.jsonl>` seeds a postmortem YAML from a
   captured run record: timeline, participants, incident window, and
   `operation`/`run` back-references are auto-filled; narrative fields are `TODO`.
 - `postmortem init` writes a blank template. This is a documentation feature —
@@ -330,6 +330,17 @@ directory or example ships with this repo today.
   failed, no evidence → skipped, no expect → completed); a false `if:` prints
   `not run, condition false` and is not a skip; an `ask_if:` step with
   `expect` is skipped `human-condition:not-attested` and counts as skipped.
+- `--mock --from-run <session-id|run-dir|events.jsonl>` — judge the current
+  `expect`s on the outputs a recorded run captured (after editing a runbook).
+  Operation file optional (default: the recorded one). Env and group come from
+  the run (another one is refused); the run's `--var` values are reapplied,
+  `--var` here wins. Steps match by name. Flags steps whose command changed;
+  no recorded output → skipped (`--fail-on-skipped` / `--min-evaluated`
+  apply). Rollback entries are not replayed. Reads only.
+- `report evidence <session-id|run-dir|events.jsonl> [operation] [-o file]` —
+  a recorded run's outputs as `evidence.results` YAML, one document per step,
+  to review for secrets and paste in as a permanent `--mock` sample. Never
+  copy a report's auto-captured evidence instead: it is the whole pane screen.
 - `--dry-run` — runs and sends nothing. Prints each step's command with variables resolved (`[dry-run] Would execute: …`), its session and any unresolved `${NAME}`, then the `validate --env <env>` findings (lint included) and what it did / did not check. Exit 1 only on a `validate` error; exit 0 does not mean the commands or `expect` values are right. A dry run is not saved (`sessions`/`resume` never see it).
 - Spawned `sessions:` (no `--attach`): one tmux session `samaritan-<id>`, one window per entry named after it; a step's `session:` (or, for a sub-step without one, its nearest ancestor's) picks the pane for `[p]`/`[y]`/`[v]`. Each session's `env` is exported in its pane after the `ssh` connect (` export NAME='value'`, literal, single-quoted; an invalid name stops the bootstrap; not set, with a 🔑 warning, when the login asks for a password or host key); with `--attach` it is not set and samaritan says which names it skipped. Panes are addressed by tmux pane id (works with `base-index 1`). The view hint is `tmux attach -t …` outside tmux and, inside tmux, `tmux split-window -h "TMUX= tmux attach -t …"` or `tmux switch-client -t …` (`attachHintLines`)
 - `--attach <tmux-target>` — attach to an existing tmux pane instead of spawning. It wins over `sessions:`: named sessions are not spawned and every step (whatever its `session:`) captures from / pastes into this one pane; `[t]` switches the pane mid-run; `resume` re-attaches it the same way. One samaritan run per pane: tmux allows one `pipe-pane`, so a second run on the same pane takes it over (warned); the first run detects that at its next step/`[v]`, re-attaches, and verifies from the pane scrollback (from the `[p]` paste line when there was one).

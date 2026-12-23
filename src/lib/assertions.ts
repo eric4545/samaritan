@@ -280,6 +280,22 @@ export function stripTrailingPrompt(
   return kept.join('\n');
 }
 
+/**
+ * A pane capture reduced to the command's own output: terminal codes
+ * resolved, the echoed command and the trailing prompt removed. The one
+ * cleaning a verify judges and `run.capture_output` records.
+ */
+export function commandOutputOf(
+  raw: string,
+  command?: string,
+  promptLine?: string,
+): string {
+  return stripTrailingPrompt(
+    stripCommandEcho(cleanTerminalOutput(raw), command),
+    promptLine,
+  );
+}
+
 export interface AssertResult {
   pass: boolean;
   actual: string;

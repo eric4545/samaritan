@@ -94,7 +94,7 @@ expression + `ask_if:` operator question, decided before the command is shown,
 fail-closed, recorded in events/report; `src/lib/condition.ts`), Git metadata, evidence models +
 embedding (`evidence.results`), `schema` export, interactive `run` (sidecar /
 manual / automatic / hybrid), session persistence + `resume`/`sessions` (an edited runbook is reconciled by step name with one confirmation: `runbook_reconciled` event applied by `readEvents`, `src/lib/resume-state.ts`),
-`run --mock`, sidecar `[p]` paste + guarded `[y]` Enter (operator key per
+`run --mock` (`--from-run <run>` judges the current `expect`s on a recorded run's outputs, `src/lib/run-replay.ts`; opt-in `run.capture_output`; `report evidence` exports them as `evidence.results`), sidecar `[p]` paste + guarded `[y]` Enter (operator key per
 command, pane-state checked — `src/lib/pane-enter-guard.ts`), auto-capture on verify, retryable verification (`expect.retry`),
 multi-operator `--pic` focus + `report merge`, rollback (step + operation-level,
 full parity), postmortem / incident-report (RCA) documents, procedure lint
