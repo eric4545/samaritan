@@ -1,0 +1,59 @@
+name: Shared steps per environment
+version: 1.0.0
+description: >
+  One shared file, imported for every environment in one place and for some
+  environments in another. `when:` on the `uses:` entry applies to every step
+  of the file, together with the `when:` a step in the file already has.
+
+environments:
+  - name: dev
+    description: Development cluster
+    variables:
+      BUCKET: example-bucket-dev
+  - name: staging
+    description: Staging cluster
+    variables:
+      BUCKET: example-bucket-staging
+  - name: production
+    description: Production cluster
+    variables:
+      BUCKET: example-bucket-production
+
+steps:
+  # Every environment; the checksum step stays production-only (its own when:).
+  - uses: ./templates/upload-artifact.yaml
+    with:
+      BUCKET: ${BUCKET}
+
+  # dev and staging only. The production-only checksum step shares no
+  # environment with this list, so this import does not add it. `validate`
+  # points that out; the comment below says it is meant.
+  - uses: ./templates/upload-artifact.yaml
+    # samaritan-lint-disable-next-line flow/uses-leaves-out
+    when: [dev, staging]
+    with:
+      BUCKET: ${BUCKET}
+      ARTIFACT: debug-symbols.tar.gz
+
+  - name: Deploy web-server
+    command: kubectl rollout restart deploy/web-server
+    expect:
+      contains: restarted
+    rollback:
+      # The same on a rollback entry.
+      - uses: ./templates/rollback-restore.yaml
+        when: [dev, staging]
+        with:
+          SERVICE: web-server
+    variants:
+      production:
+        # Production has its own rollback; it can import the same file, here
+        # as the second part of one entry.
+        rollback:
+          - name: Restore production
+            sub_steps:
+              - name: Tell the release manager
+                instruction: Post in the release channel that a restore starts.
+              - uses: ./templates/rollback-restore.yaml
+                with:
+                  SERVICE: web-server

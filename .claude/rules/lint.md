@@ -47,6 +47,11 @@ must be typed, and a resolved text contains the env's own values, which can
 hold another env's value (false positive). It uses `resolved()` only for the
 envs a step's command runs in (variants replace the base).
 
+`ctx.environments` is only the group's environments: a check for "is this
+name declared" reads `ctx.operation.environments` (`flow/when-undeclared`
+once reported `production` as undeclared under `lint --env staging`). A hit on
+a `uses:` entry has no step: set `hit.source` from `getUsesImports`.
+
 ## Rules never name a tool's verbs or options
 
 Ask `ctx.tools` (a `ToolRegistry`: built-in profiles + the team's

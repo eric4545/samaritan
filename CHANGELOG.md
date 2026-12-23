@@ -5,7 +5,30 @@ All notable changes to this project are documented here. This project follows
 
 ## [Unreleased]
 
+### Behavior change (next release: minor)
+
+- **`when:` on a `uses:` entry now takes effect.** It was accepted and passed
+  `validate`, then ignored: steps imported with `when: [dev, staging]` were in
+  the production manual and run. If a runbook has one, check it before you
+  upgrade:
+  - The listed environments keep the imported steps and rollback entries, the
+    others lose them.
+  - An imported step whose own `when:` shares no environment with it is not
+    added, so later step numbers move up and a `needs:` on it is an error.
+    `validate` names each such step (`flow/uses-leaves-out`).
+  - A name that is not under `environments:`, an empty list and a malformed
+    value are errors in every command, so a typo cannot remove steps silently.
+
 ### Added
+
+- **`when:` on a `uses:` entry** scopes the whole import (see "Behavior
+  change" above), on steps, sub-steps and rollback entries. It is intersected
+  with each imported step's own `when:`: an import narrows, never widens.
+  Example: `examples/uses-per-environment.yaml`.
+  - New lint rule `flow/uses-leaves-out` (a `validate` warning) names each step
+    an import leaves out.
+  - `compat/unused-field` warns about keys on a `uses:` entry that do nothing
+    (`if`, `needs`, `pic`, a typo such as `wehn`).
 
 - **The sidecar shows how long a command has run.** The `⏳ Running…` line
   counts up in place and says how long the output has been quiet
@@ -631,6 +654,20 @@ All notable changes to this project are documented here. This project follows
   put them back in their natural order.
 
 ### Fixed
+
+- **No rollback list loses its entries.** In a rollback entry's `sub_steps:`
+  a `uses:` was not expanded, and in `variants.<env>.rollback` neither
+  `uses:`, a bare command (`- kubectl rollout undo …`) nor `foreach` was: the
+  manual and the run showed an empty rollback, with only a `rollback/empty`
+  warning. Both now work like every other rollback list.
+- **A sub-step under a step that `when:` leaves out no longer shows its
+  command.** In the manuals with one column per environment (Markdown,
+  Confluence, ADF) a sub-step without its own `when:` printed its command in
+  the columns its parent is not in, and `diff` compared it there. The run and
+  the `--env` manuals were right already.
+- **`flow/when-undeclared` with per-environment lint config.** Under `lint
+  --env` or an `environments:` override, a declared environment outside that
+  pass was reported as undeclared.
 
 - **A parent step's own work is no longer skipped in a run.** A step with
   `sub_steps` was always taken for a section heading: its command was never

@@ -9,6 +9,12 @@
  * and evidence are never printed for an environment it does not run in.
  */
 
+/**
+ * Stands in `when:` for "no environment at all": a sub-step whose list shares
+ * no name with its parent's. An empty list cannot say it: that is every one.
+ */
+export const NO_SHARED_ENVIRONMENT = '(none shared with its parent step)';
+
 export interface ScopedStep {
   when?: string[];
 }
@@ -30,6 +36,8 @@ export function outOfScopeNote(step: ScopedStep, envNames: string[]): string {
     envNames.length === 1
       ? `Not in ${envNames[0]}`
       : 'Not in any environment of this operation';
+  if (step.when?.includes(NO_SHARED_ENVIRONMENT))
+    return `${where}: runs in none of its parent step's environments`;
   return `${where}: runs only in ${(step.when ?? []).join(', ')}`;
 }
 

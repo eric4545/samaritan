@@ -722,6 +722,8 @@ Fields you can override in `variants`: `instruction`, `command`, `timeout`, `pic
 
 Variants apply in every manual, with `--env` or with one column per environment (a step's rollback included: each column shows that environment's variables and entries), and in `run --env` (the command shown, pasted with `[p]`, and verified with `[v]`), `run --mock`, and `diff`.
 
+`when` also works on a `uses:` entry, for every step of the imported file: see [Reusable steps](./reusable-steps.md#import-for-some-environments-only-when). A sub-step runs only where every step around it runs.
+
 See `tests/fixtures/operations/features/when-and-variants.yaml` for a complete example.
 
 **Step numbers stay the same in every manual.** `Step 4` is the fourth step you

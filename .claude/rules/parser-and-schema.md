@@ -110,6 +110,14 @@ that BOTH the normal-step `uses:` branch and `resolveRollbackReferences` call â€
 do NOT re-duplicate the uses-loading logic (that duplication is the exact
 parity trap).
 
+**Every rollback list goes through `resolveRollbackReferences`**: a step's
+`rollback`, `rollback.steps`, an entry's `sub_steps` (it recurses) and
+`variants.<env>.rollback` (`resolveVariantRollbacks`). The last two once
+bypassed it, so `uses:`, a bare command and `foreach` there were lost and the
+rollback was empty. A new place that holds a rollback list calls it too.
+Tests: `tests/operations/uses-when.test.ts` ("a rollback list means the same
+wherever it is written").
+
 **Global rollback grouping** (`operation.rollback.aggregate_step_rollbacks`) is
 one pure helper `buildGlobalRollback(globalSteps, stepsToAggregate, { aggregate })`
 (`src/lib/global-rollback.ts`): explicit `rollback.steps` followed by every
@@ -125,6 +133,27 @@ iterate its output unchanged. Fixtures: `global-rollback-substeps.yaml`,
 `aggregated-global-rollback.yaml` (the sub-step jump-link case reuses
 `nested-substep-with-rollback.yaml` with the flag set in-test).
 
+## `when:` on a `uses:` entry (`import-scope.ts`)
+
+Two phases. `importSteps` (both `uses:` branches) records the entry and puts its
+list on each expanded step as `importScopes`; `applyImportScopes` runs once on
+the finished tree, after `foreach`, and intersects. Never intersect at the
+`uses:` itself: `when: ["${T}"]` under a loop has no value yet, and a `[dev]`
+step was dropped from every item.
+
+**`when: []` means EVERY environment**, so an empty intersection must never be
+stored: the step is dropped, like one of another group. For the same reason a
+malformed or empty list on an entry in an imported file, which the schema never
+sees, throws (`malformedImportWhen`, after `with:` substitution).
+
+`importScopeErrors`: an undeclared name on an entry of the operation's own file
+is a parse error (like an unknown group), in a shared file only
+`flow/when-undeclared`; an unfilled `${VAR}` is an error in both. The step's own
+list is kept as `authoredWhen` on its `StepSource`, and each entry on the
+operation (`getUsesImports`, non-enumerable): that is all lint can see of an
+entry. A new key that acts on a `uses:` entry goes in `IMPORT_KEYS`, else
+`compat/unused-field` reports it. Tests: `tests/operations/uses-when.test.ts`.
+
 ## Per-step provenance (`step-source.ts`) â€” keep it on every step you build
 
 `src/operations/step-source.ts`: the parser stamps every Step / RollbackStep
@@ -132,8 +161,8 @@ with `{file, path}` (absolute file or URL, YAML path such as
 `['steps', 2, 'rollback', 0]`) as a NON-ENUMERABLE symbol property, so
 deep-equality, JSON, snapshots and session files never see it, and object
 spreads drop it. Set in `resolveStepReferences` (regular steps, path
-`[...basePath, i]`), `resolveRollbackReferences` (`stampRollbackSources`,
-sub-steps included; object-form `rollback:` has no index), and carried by
+`[...basePath, i]`), `resolveRollbackReferences`
+(every depth; object-form `rollback:` has no index), and carried by
 `copyStepSource` in `expandForeachItem` and `expandRollbackForeach`.
 `expandUsesEntry` switches `importContext.sourceFile` to the `uses:` file and
 passes its steps path (`[]` for a bare list, `['steps']` for an operation
@@ -150,8 +179,8 @@ Top-level `groups:` + step-level `groups: [name]` are a second axis next to
 environments. `parseOperation(file, { group })` projects the operation onto one
 group: `inSelectedGroup()` drops other groups' entries at the top of BOTH
 `resolveStepReferences` and `resolveRollbackReferences` (before `uses:`
-expansion, so another group's file is never loaded), `pruneRollbackSubSteps`
-handles rollback `sub_steps` (they bypass the resolver), the group's
+expansion, so another group's file is never loaded; both recurse into
+`sub_steps`), the group's
 `variables` are merged over `commonVariables`, and `operation.name` gets a
 ` (<group>)` suffix. Generators, validate checks and the run loop therefore
 need NO group FILTERING: do not add group filtering to a renderer. The run

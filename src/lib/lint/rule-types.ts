@@ -1,4 +1,5 @@
 import type { Operation, RollbackStep, Step } from '../../models/operation';
+import type { StepSource } from '../../operations/step-source';
 import type { NormalizedCommand } from './command-model';
 import type { LintConfig, RuleOptionsSpec, RuleSetting } from './config';
 import type { ToolRegistry } from './tools/registry';
@@ -24,6 +25,8 @@ export interface RuleHit {
   commandLine?: number;
   /** YAML path in the operation file, when no step object is at hand. */
   path?: (string | number)[];
+  /** Where it is, for something that is no longer a step (a `uses:` entry). */
+  source?: StepSource;
   /**
    * The one environment the finding is about (a check on `info.resolved()`).
    * Unset: every environment the step runs in.

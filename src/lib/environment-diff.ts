@@ -6,6 +6,7 @@ import {
   shouldRenderStepForEnvironment,
   substituteVariables,
 } from './step-resolution';
+import { withInheritedWhen } from './when-inheritance';
 
 export interface FieldDiff {
   field: string;
@@ -176,7 +177,8 @@ export function diffEnvironments(
 
   const entries: StepDiffEntry[] = [];
   const identicalCount = diffSteps(
-    operation.steps,
+    // A sub-step is in an environment only when its parent is.
+    withInheritedWhen(operation).steps,
     envA,
     envB,
     environmentA.variables ?? {},

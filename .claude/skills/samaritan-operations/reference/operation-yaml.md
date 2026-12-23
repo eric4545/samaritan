@@ -31,7 +31,8 @@ separate, bare array of rollback steps.
 
 A rollback step **IS a normal step** — the `rollbackStep` schema is kept at full
 field parity with a normal step (enforced by `tests/schemas/rollback-parity.test.ts`),
-so anything you can author on a step you can author on a rollback step: its
+so anything you can author on a step you can author on a rollback step, at any
+depth (`sub_steps`) and in `variants.<env>.rollback`: its
 `StepContent` body plus `name`, nested `sub_steps` (a recursive list of rollback
 steps, for multi-part rollbacks), **`foreach`/`matrix`**, and **`uses`/`with`**
 file composition. A rollback step with `foreach` expands at parse time into one
@@ -107,7 +108,17 @@ for an environment `when:` leaves out shows that step as one line
 (`## Step 1: <name> (not in staging)` / `⏭ Step 1: <name>` row with `—`
 cells), never its command, checks or rollback. A `when:` naming an
 undeclared environment is `flow/when-undeclared` (lint error, validate
-warning).
+warning). A sub-step runs only where every step around it runs.
+
+`when:` on a `uses:` entry (steps, `sub_steps`, rollback entries) scopes the
+whole import. It is intersected with each imported step's own `when:`; a step
+sharing no environment is not added (no number; warning
+`flow/uses-leaves-out`). An undeclared name there is an ERROR in the operation
+file (a warning in a shared file), as is an empty or malformed list; a loop
+variable is allowed. Only `with`, `when` and `groups` act on a
+`uses:` entry (`name` / `description` are labels): `if`, `needs`, `pic`, … there
+do nothing (`compat/unused-field`). Example:
+`examples/uses-per-environment.yaml`.
 
 ### Short forms (each parses to exactly its long form)
 
@@ -117,7 +128,8 @@ warning).
   `needs` it or the name should say why.
 - `type` may be left out: it defaults to `manual` (a `uses:` entry stays a
   `uses:` entry; `uses` + `type` is still rejected).
-- `when: production` = `when: [production]` (steps and rollback steps).
+- `when: production` = `when: [production]` (steps, rollback steps, `uses:`
+  entries).
 - A rollback entry that is only a command (`rollback: [kubectl rollout
   undo …]`, `rollback.steps`, rollback `sub_steps`, or `rollback: <command>`)
   = `{ command: <command> }`.

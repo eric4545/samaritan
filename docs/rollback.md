@@ -109,7 +109,9 @@ rollback:
         SERVICE: api
 ```
 
-The same required-variable rule as normal-step `uses:` applies: every `${VAR}` in the imported file must be supplied via `with:` (or a template default). A `uses:`-imported rollback step can itself contain `foreach`/`matrix`, which expands after import. See `examples/rollback-with-uses.yaml` (and `examples/templates/rollback-restore.yaml`).
+`uses:`, a bare command and `foreach` work the same in a rollback entry's `sub_steps:` and in `variants.<env>.rollback`.
+
+The same required-variable rule as normal-step `uses:` applies: every `${VAR}` in the imported file must be supplied via `with:` (or a template default). A `uses:`-imported rollback step can itself contain `foreach`/`matrix`, which expands after import. `when:` on the entry limits the whole import to some environments ([details](./reusable-steps.md#import-for-some-environments-only-when)). See `examples/rollback-with-uses.yaml` (and `examples/templates/rollback-restore.yaml`).
 
 ### Group per-step rollbacks into the global rollback (`aggregate_step_rollbacks`)
 
