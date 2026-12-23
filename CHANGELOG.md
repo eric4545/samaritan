@@ -647,6 +647,11 @@ All notable changes to this project are documented here. This project follows
 
 ### Fixed
 
+- **No rollback list loses its entries.** In a rollback entry's `sub_steps:`
+  a `uses:` was not expanded, and in `variants.<env>.rollback` neither
+  `uses:`, a bare command (`- kubectl rollout undo …`) nor `foreach` was: the
+  manual and the run showed an empty rollback, with only a `rollback/empty`
+  warning. Both now work like every other rollback list.
 - **A sub-step under a step that `when:` leaves out no longer shows its
   command.** In the manuals with one column per environment (Markdown,
   Confluence, ADF) a sub-step without its own `when:` printed its command in

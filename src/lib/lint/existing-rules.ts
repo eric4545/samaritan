@@ -178,7 +178,7 @@ function unusedFields(step: {
 }
 
 /** Why a key on a `uses:` entry changes nothing, and what to write instead. */
-function ignoredImportKeyMessage(key: string, rollback: boolean): string {
+function ignoredImportKeyMessage(key: string): string {
   const does = `\`${key}:\` on a \`uses:\` entry does nothing`;
   if (key === 'variables') return `${does}. Pass the values with \`with:\`.`;
   if (!STEP_KEYS.includes(key)) {
@@ -189,9 +189,7 @@ function ignoredImportKeyMessage(key: string, rollback: boolean): string {
       ? `${does} (did you mean \`${near.k}\`?)`
       : `${does}: it is not a field samaritan knows`;
   }
-  return rollback
-    ? `${does}. Set it on the steps in the file.`
-    : `${does}. Set it on the steps in the file, or on a step that holds this import in its \`sub_steps:\`.`;
+  return `${does}. Set it on the steps in the file, or on a step that holds this import in its \`sub_steps:\`.`;
 }
 
 /** Top-level keys of the operation file that nothing reads (`x-…` allowed). */
@@ -708,7 +706,7 @@ export const EXISTING_RULES: OperationRule[] = [
       ),
       ...getUsesImports(ctx.operation).flatMap((entry) =>
         entry.ignoredKeys.map((key) => ({
-          message: `uses: ${entry.uses}: ${ignoredImportKeyMessage(key, entry.rollback)}`,
+          message: `uses: ${entry.uses}: ${ignoredImportKeyMessage(key)}`,
           source: entry.source,
           field: key,
         })),

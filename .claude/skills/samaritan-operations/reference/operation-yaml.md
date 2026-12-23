@@ -31,7 +31,8 @@ separate, bare array of rollback steps.
 
 A rollback step **IS a normal step** — the `rollbackStep` schema is kept at full
 field parity with a normal step (enforced by `tests/schemas/rollback-parity.test.ts`),
-so anything you can author on a step you can author on a rollback step: its
+so anything you can author on a step you can author on a rollback step, at any
+depth (`sub_steps`) and in `variants.<env>.rollback`: its
 `StepContent` body plus `name`, nested `sub_steps` (a recursive list of rollback
 steps, for multi-part rollbacks), **`foreach`/`matrix`**, and **`uses`/`with`**
 file composition. A rollback step with `foreach` expands at parse time into one

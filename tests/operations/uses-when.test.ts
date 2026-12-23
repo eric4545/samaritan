@@ -179,6 +179,124 @@ steps:
   });
 });
 
+describe('a rollback list means the same wherever it is written', () => {
+  // `uses:` with `when:`, a bare command and foreach, as one YAML list.
+  const LIST = (indent: string) =>
+    [
+      '- uses: ./frag.yaml',
+      '  when: [dev, production]',
+      '- echo bare',
+      '- name: Undo',
+      '  command: echo undo ${X}',
+      '  foreach: { var: X, values: [a, b] }',
+    ]
+      .map((line) => indent + line)
+      .join('\n');
+  const EXPECTED = ['echo upload', 'echo checksum', 'echo bare'];
+
+  const PLACES: Record<
+    string,
+    [body: string, pick: (op: Awaited<ReturnType<typeof parse>>) => unknown]
+  > = {
+    'step rollback': [
+      `steps:\n  - name: S\n    command: echo s\n    rollback:\n${LIST('      ')}\n`,
+      (op) => op.steps[0].rollback,
+    ],
+    'sub_steps of a step rollback entry': [
+      `steps:\n  - name: S\n    command: echo s\n    rollback:\n      - name: Block\n        sub_steps:\n${LIST('          ')}\n`,
+      (op) => op.steps[0].rollback?.[0].sub_steps,
+    ],
+    'sub_steps two levels down in the operation rollback': [
+      `steps:\n  - echo s\nrollback:\n  steps:\n    - name: Block\n      sub_steps:\n        - name: Inner\n          sub_steps:\n${LIST('            ')}\n`,
+      (op) => op.rollback?.steps?.[0].sub_steps?.[0].sub_steps,
+    ],
+    'variants.<env>.rollback': [
+      `steps:\n  - name: S\n    command: echo s\n    variants:\n      production:\n        rollback:\n${LIST('          ')}\n`,
+      (op) => op.steps[0].variants?.production.rollback,
+    ],
+    'sub_steps in variants.<env>.rollback': [
+      `steps:\n  - name: S\n    command: echo s\n    variants:\n      production:\n        rollback:\n          - name: Block\n            sub_steps:\n${LIST('              ')}\n`,
+      (op) => op.steps[0].variants?.production.rollback?.[0].sub_steps,
+    ],
+  };
+
+  for (const [place, [body, pick]] of Object.entries(PLACES))
+    it(place, async () => {
+      const file = write(body);
+      const op = await parseOperation(file);
+      const list = pick(op) as {
+        command?: string;
+        when?: string[];
+        variables?: Record<string, unknown>;
+      }[];
+      assert.deepEqual(
+        list.map((s) => s.command),
+        [...EXPECTED, 'echo undo a', 'echo undo b'],
+      );
+      assert.deepEqual(
+        list.map((s) => s.when),
+        [
+          ['dev', 'production'],
+          ['production'],
+          undefined,
+          undefined,
+          undefined,
+        ],
+      );
+      assert.deepEqual(
+        list.slice(3).map((s) => s.variables?.X),
+        ['a', 'b'],
+      );
+      const manual = generateSingleEnvManual(op, 'production');
+      const table = generateManualWithMetadata(op);
+      const adf = generateADFString(op);
+      const wiki = generateConfluenceContent(op);
+      for (const command of EXPECTED)
+        for (const out of [manual, table, adf, wiki])
+          assert.ok(out.includes(command), `${command}\n${out}`);
+      assert.ok(
+        !(await lint(file)).some((f) => f.id === 'rollback/empty'),
+        'nothing was lost',
+      );
+    });
+
+  it('drops another group and rejects an unknown one at every depth', async () => {
+    const body = (group: string) => `groups: [{ name: web }, { name: api }]
+steps:
+  - name: S
+    command: echo s
+    rollback:
+      - name: Block
+        sub_steps:
+          - name: Web only
+            groups: [web]
+            command: echo web
+          - uses: ./frag.yaml
+            groups: [${group}]
+`;
+    const op = await parseOperation(write(body('api')), { group: 'web' });
+    assert.deepEqual(
+      op.steps[0].rollback?.[0].sub_steps?.map((s) => s.name),
+      ['Web only'],
+    );
+    await assert.rejects(
+      parse(body('nope')),
+      /Unknown group\(s\) nope|validation/,
+    );
+  });
+
+  it('locates a finding in the file it was written in', async () => {
+    const found = await lint(
+      write(
+        'steps:\n  - name: S\n    command: echo s\n    variants:\n      production:\n        rollback:\n          - name: Block\n            sub_steps:\n              - uses: ./typo.yaml\n',
+        { 'typo.yaml': '- name: T\n  command: echo t\n  when: prod\n' },
+      ),
+    );
+    const hit = found.find((f) => f.id === 'flow/when-undeclared');
+    assert.equal(hit?.at, '3:3', JSON.stringify(found));
+  });
+});
+
 describe('intersectWhen', () => {
   it('no list or an empty one is every environment', () => {
     assert.deepEqual(intersectWhen(undefined, ['a']), ['a']);

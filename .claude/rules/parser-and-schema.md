@@ -110,6 +110,14 @@ that BOTH the normal-step `uses:` branch and `resolveRollbackReferences` call â€
 do NOT re-duplicate the uses-loading logic (that duplication is the exact
 parity trap).
 
+**Every rollback list goes through `resolveRollbackReferences`**: a step's
+`rollback`, `rollback.steps`, an entry's `sub_steps` (it recurses) and
+`variants.<env>.rollback` (`resolveVariantRollbacks`). The last two once
+bypassed it, so `uses:`, a bare command and `foreach` there were lost and the
+rollback was empty. A new place that holds a rollback list calls it too.
+Tests: `tests/operations/uses-when.test.ts` ("a rollback list means the same
+wherever it is written").
+
 **Global rollback grouping** (`operation.rollback.aggregate_step_rollbacks`) is
 one pure helper `buildGlobalRollback(globalSteps, stepsToAggregate, { aggregate })`
 (`src/lib/global-rollback.ts`): explicit `rollback.steps` followed by every
@@ -144,8 +152,8 @@ with `{file, path}` (absolute file or URL, YAML path such as
 `['steps', 2, 'rollback', 0]`) as a NON-ENUMERABLE symbol property, so
 deep-equality, JSON, snapshots and session files never see it, and object
 spreads drop it. Set in `resolveStepReferences` (regular steps, path
-`[...basePath, i]`), `resolveRollbackReferences` (`stampRollbackSources`,
-sub-steps included; object-form `rollback:` has no index), and carried by
+`[...basePath, i]`), `resolveRollbackReferences`
+(every depth; object-form `rollback:` has no index), and carried by
 `copyStepSource` in `expandForeachItem` and `expandRollbackForeach`.
 `expandUsesEntry` switches `importContext.sourceFile` to the `uses:` file and
 passes its steps path (`[]` for a bare list, `['steps']` for an operation
@@ -162,8 +170,8 @@ Top-level `groups:` + step-level `groups: [name]` are a second axis next to
 environments. `parseOperation(file, { group })` projects the operation onto one
 group: `inSelectedGroup()` drops other groups' entries at the top of BOTH
 `resolveStepReferences` and `resolveRollbackReferences` (before `uses:`
-expansion, so another group's file is never loaded), `pruneRollbackSubSteps`
-handles rollback `sub_steps` (they bypass the resolver), the group's
+expansion, so another group's file is never loaded; both recurse into
+`sub_steps`), the group's
 `variables` are merged over `commonVariables`, and `operation.name` gets a
 ` (<group>)` suffix. Generators, validate checks and the run loop therefore
 need NO group FILTERING: do not add group filtering to a renderer. The run

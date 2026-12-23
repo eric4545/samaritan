@@ -94,27 +94,6 @@ function inSelectedGroup(
   return !importContext.group || groups.includes(importContext.group);
 }
 
-/**
- * Drop the nested rollback `sub_steps` that belong to other groups. Rollback
- * sub-steps are normalized without going back through
- * `resolveRollbackReferences`, so they are pruned on the raw entry here.
- */
-function pruneRollbackSubSteps(
-  entry: any,
-  fieldPath: string,
-  importContext: ImportContext,
-): any {
-  if (!Array.isArray(entry?.sub_steps)) return entry;
-  const subSteps = entry.sub_steps
-    .filter((sub: any, i: number) =>
-      inSelectedGroup(sub, `${fieldPath}.sub_steps[${i}]`, importContext),
-    )
-    .map((sub: any, i: number) =>
-      pruneRollbackSubSteps(sub, `${fieldPath}.sub_steps[${i}]`, importContext),
-    );
-  return { ...entry, sub_steps: subSteps };
-}
-
 const FORBIDDEN_VARIABLE_KEYS = ['__proto__', 'constructor', 'prototype'];
 
 /**
@@ -836,7 +815,6 @@ function applyImportScope<T extends Step | RollbackStep>(
   entry: any,
   imported: T[],
   path: (string | number)[],
-  rollback: boolean,
   importContext: ImportContext,
 ): T[] {
   const when = Array.isArray(entry.when) ? entry.when : undefined;
@@ -844,7 +822,6 @@ function applyImportScope<T extends Step | RollbackStep>(
   importContext.usesImports.push({
     uses: entry.uses,
     source: { file: importContext.sourceFile, path },
-    rollback,
     when,
     ignoredKeys: ignoredImportKeys(entry),
     total: imported.length,
@@ -918,7 +895,6 @@ async function resolveStepReferences(
             resolveStepReferences(substitutedSteps, ctx, path),
         ),
         [...basePath, i],
-        false,
         importContext,
       );
 
@@ -1014,20 +990,6 @@ function normalizeRollbackStep(entry: any): RollbackStep {
   };
 }
 
-/** Stamp a normalized rollback step and its sub-steps with their YAML paths. */
-function stampRollbackSources(
-  step: RollbackStep,
-  source: { file: string; path: (string | number)[] },
-): void {
-  setStepSource(step, source);
-  step.sub_steps?.forEach((sub, k) => {
-    stampRollbackSources(sub, {
-      file: source.file,
-      path: [...source.path, 'sub_steps', k],
-    });
-  });
-}
-
 // Expand `foreach`/`matrix` on a list of already-normalized rollback steps,
 // recursing into `sub_steps` — the SAME expansion a normal step gets, via the
 // shared `expandForeachItem`. Runs after normalization so every rollback step
@@ -1079,24 +1041,23 @@ async function resolveRollbackReferences(
   basePath: (string | number)[] = ['rollback', 'steps'],
   /** The YAML held one rollback object, not a list: no index in its path. */
   single = false,
+  /** What an error calls the list. */
+  field = 'rollback.steps',
 ): Promise<RollbackStep[]> {
   const resolved: RollbackStep[] = [];
   for (let i = 0; i < rollbackData.length; i++) {
     // A bare command string is `{ command }`; `when: <env>` a one-name list.
-    const raw = expandRollbackShorthand(rollbackData[i]);
-    if (!inSelectedGroup(raw, `rollback.steps[${i}]`, importContext)) continue;
-    const entry = pruneRollbackSubSteps(
-      raw,
-      `rollback.steps[${i}]`,
-      importContext,
-    );
+    const entry = expandRollbackShorthand(rollbackData[i]);
+    const entryField = `${field}[${i}]`;
+    const entryPath = single ? basePath : [...basePath, i];
+    if (!inSelectedGroup(entry, entryField, importContext)) continue;
     if (entry?.use !== undefined || entry?.template !== undefined) {
       const bad = entry.use !== undefined ? 'use' : 'template';
       throw new OperationParseError(
         `'${bad}:' is not supported on rollback steps — use 'uses: ./path/to/file.yaml'`,
         [
           {
-            field: `rollback.steps[${i}].${bad}`,
+            field: `${entryField}.${bad}`,
             message: `Replace '${bad}:' with 'uses: ./path/to/file.yaml'`,
           },
         ],
@@ -1111,24 +1072,38 @@ async function resolveRollbackReferences(
         entry,
         await expandUsesEntry<RollbackStep>(
           entry,
-          `rollback.steps[${i}]`,
+          entryField,
           importContext,
           (substitutedSteps, ctx, path) =>
             resolveRollbackReferences(substitutedSteps, ctx, contextVars, path),
         ),
-        single ? basePath : [...basePath, i],
-        true,
+        entryPath,
         importContext,
       );
       stampUsesScope(imported);
       resolved.push(...imported);
     } else {
-      const normalized = normalizeRollbackStep(entry);
-      stampRollbackSources(normalized, {
-        file: importContext.sourceFile,
-        path: single ? basePath : [...basePath, i],
-      });
-      resolved.push(...expandRollbackForeach([normalized], contextVars));
+      // Sub-steps go through this resolver too, like a normal step's: `uses:`,
+      // `when:`, `groups:` and foreach mean the same at every depth.
+      const { sub_steps: subSteps, ...own } = entry ?? {};
+      const step = normalizeRollbackStep(own);
+      if (Array.isArray(subSteps))
+        step.sub_steps = await resolveRollbackReferences(
+          subSteps,
+          importContext,
+          contextVars,
+          [...entryPath, 'sub_steps'],
+          false,
+          `${entryField}.sub_steps`,
+        );
+      setStepSource(step, { file: importContext.sourceFile, path: entryPath });
+      resolved.push(
+        ...expandForeachItem(
+          step,
+          contextVars,
+          `rollback step "${step.name ?? '(unnamed)'}"`,
+        ),
+      );
     }
   }
   return resolved;
@@ -1151,6 +1126,42 @@ function assertNoDeprecatedEvidenceFields(data: any, stepName?: string): void {
       message: 'removed — use evidence.required / evidence.types instead',
     })),
   );
+}
+
+/**
+ * A `variants.<env>.rollback` replaces the step's own rollback there, so it is
+ * the same kind of list and goes through the same resolver.
+ */
+async function resolveVariantRollbacks(
+  stepData: any,
+  importContext: ImportContext | undefined,
+  path: (string | number)[],
+): Promise<Step['variants']> {
+  if (!importContext || !stepData.variants) return stepData.variants;
+  const variants: NonNullable<Step['variants']> = {};
+  for (const [env, variant] of Object.entries<any>(stepData.variants)) {
+    if (!variant?.rollback) {
+      variants[env] = variant;
+      continue;
+    }
+    const single = !Array.isArray(variant.rollback);
+    variants[env] = {
+      ...variant,
+      rollback: await resolveRollbackReferences(
+        single ? [variant.rollback] : variant.rollback,
+        importContext,
+        {
+          ...importContext.commonVariables,
+          ...(stepData.variables ?? {}),
+          ...(variant.variables ?? {}),
+        },
+        [...path, 'variants', env, 'rollback'],
+        single,
+        `variants.${env}.rollback`,
+      ),
+    };
+  }
+  return variants;
 }
 
 async function parseStep(
@@ -1267,7 +1278,7 @@ async function parseStep(
     options: options,
     when: stepData.when,
     groups: stepData.groups,
-    variants: stepData.variants,
+    variants: await resolveVariantRollbacks(stepData, importContext, path),
   };
 }
 

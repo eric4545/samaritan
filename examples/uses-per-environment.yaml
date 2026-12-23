@@ -38,11 +38,20 @@ steps:
     expect:
       contains: restarted
     rollback:
-      # The same on a rollback entry: production restores from its own plan.
+      # The same on a rollback entry.
       - uses: ./templates/rollback-restore.yaml
         when: [dev, staging]
         with:
           SERVICE: web-server
-      - name: Ask the release manager to restore production
-        when: production
-        instruction: Page the release manager. They run the production restore.
+    variants:
+      production:
+        # Production has its own rollback; it can import the same file, here
+        # as the second part of one entry.
+        rollback:
+          - name: Restore production
+            sub_steps:
+              - name: Tell the release manager
+                instruction: Post in the release channel that a restore starts.
+              - uses: ./templates/rollback-restore.yaml
+                with:
+                  SERVICE: web-server

@@ -52,7 +52,7 @@ steps:
 - A step that shares no environment with the import is not added (it takes no step number). `validate` and `lint` warn when that leaves nothing of the file (`flow/uses-never-runs`), and report a name that is not under `environments:` (`flow/when-undeclared`).
 - It works the same on rollback entries, inside `sub_steps:`, in nested files, and together with `groups:`.
 
-`uses:`, `with:`, `when:` and `groups:` are the only keys that act on the import; `name:` and `description:` are labels. Any other key there, such as `if:`, `needs:` or `pic:`, changes nothing, and `validate` warns about it (`compat/unused-field`). Set those on the steps in the file, or on a step that holds the import in its `sub_steps:`.
+`uses:`, `with:`, `when:` and `groups:` are the only keys that act on the import; `name:` and `description:` are labels. Any other key there, such as `if:`, `needs:` or `pic:`, changes nothing, and `validate` warns about it (`compat/unused-field`). Set those on the steps in the file, or on a step (or rollback entry) that holds the import in its `sub_steps:`.
 
 See `examples/uses-per-environment.yaml`.
 

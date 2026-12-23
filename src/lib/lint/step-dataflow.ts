@@ -315,7 +315,8 @@ const whenUndeclared: OperationRule = {
     const hits: RuleHit[] = [];
     for (const info of ctx.all) {
       // A variant repeats its base step's `when`: checked once, on the base.
-      if (info.onlyEnv !== undefined) continue;
+      // Its rollback entries have their own.
+      if (info.base !== undefined) continue;
       const message = problem(authoredWhenOf(info.step), 'step runs');
       if (message) hits.push(hit(info, message, 'when'));
     }

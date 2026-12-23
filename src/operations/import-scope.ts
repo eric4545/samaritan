@@ -23,7 +23,6 @@ export interface UsesImport {
   /** The path or URL as written. */
   uses: string;
   source: StepSource;
-  rollback: boolean;
   when?: string[];
   /** Keys written on the entry that the expansion does not read. */
   ignoredKeys: string[];
