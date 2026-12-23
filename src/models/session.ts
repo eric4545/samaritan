@@ -28,6 +28,7 @@ export interface OperationSession {
   checkpoints: SessionCheckpoint[];
   mode: ExecutionMode;
   variables?: Record<string, any>; // Runtime variable overrides
+  var_overrides?: Record<string, any>; // Only what --var / the start prompt set over the file (session_start.var_overrides)
   operator?: string; // Primary operator running the session
   completion_percentage?: number; // Calculated progress
   step_log?: StepRecord[]; // Structured per-step record derived from the JSONL event log

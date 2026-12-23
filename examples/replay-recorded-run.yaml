@@ -1,0 +1,49 @@
+# Replay a recorded run against the edited runbook
+#
+# After a run, change an `expect` here and ask whether it would have passed on
+# the output the run really produced. Nothing is executed:
+#
+#   samaritan run examples/replay-recorded-run.yaml --env staging
+#   samaritan run --mock --from-run <session-id>
+#
+# `run.capture_output: true` also records the output of a step completed
+# without [v], so an `expect` added to it later can be judged. It is off by
+# default: command output can hold secrets.
+#
+#   samaritan report evidence <session-id>
+#
+# prints the recorded outputs as `evidence.results`, for a permanent
+# `run --mock` sample.
+name: Replay Recorded Run Demo
+version: 1.0.0
+description: Judge an edited expect on the output of an earlier run
+author: sre-team@example.com
+category: deployment
+
+run:
+  capture_output: true
+
+environments:
+  - name: staging
+    description: Staging environment
+    variables:
+      APP: web-server
+      REPLICAS: 3
+    restrictions: []
+    approval_required: false
+    validation_required: false
+
+steps:
+  - name: Check ${APP} rollout
+    type: manual
+    command: echo "deployment ${APP} successfully rolled out at 2026-01-01T00:00:00Z"
+    # `rolled out at 2026-01-01$` would never match: the line goes on with the
+    # time. Edit it and replay to see the verdict change.
+    expect:
+      any_line_matches: 'successfully rolled out at \d{4}-\d{2}-\d{2}T'
+
+  - name: List replicas
+    type: manual
+    command: echo "ready ${REPLICAS}/${REPLICAS}"
+    # No expect yet. The output is recorded all the same (capture_output), so
+    # `expect: {contains: 3/3}` can be added and replayed after the run.

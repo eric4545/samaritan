@@ -286,11 +286,15 @@ skips it. See "Evidence-required gate" in `reference/cli.md`. A run never writes
 ```yaml
 run:
   advance_on_pass: true   # default false
+  capture_output: true    # default false
 ```
 
 `advance_on_pass`: in a sidecar/manual run a passing `expect` verify completes
 the step without `↵` (evidence and `confirm:` gates still ask; no `expect` or
-a failed verify still waits). `auto_send` / `auto_exec` are older settings for
+a failed verify still waits). `capture_output`: a step completed without a
+verify records its command's output (`events.jsonl`, `report.md`), so
+`run --mock --from-run` can judge an `expect` added later; output can hold
+secrets. `auto_send` / `auto_exec` are older settings for
 the non-sidecar tmux mode.
 
 ## Confirm gate (`confirm`)
@@ -506,3 +510,4 @@ Example: `examples/builtin-variables.yaml`.
 - `examples/sidecar-deployment.yaml` — interactive `run` (sidecar)
 - `examples/expect-retry.yaml` — retryable verification
 - `examples/mock-run-expect.yaml` — `run --mock`
+- `examples/replay-recorded-run.yaml` — `run --mock --from-run`, `run.capture_output`

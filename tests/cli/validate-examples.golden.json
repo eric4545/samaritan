@@ -147,6 +147,10 @@
     "valid": true,
     "errors": 0
   },
+  "examples/replay-recorded-run.yaml": {
+    "valid": true,
+    "errors": 0
+  },
   "examples/report-with-runtime-date.yaml": {
     "valid": true,
     "errors": 0

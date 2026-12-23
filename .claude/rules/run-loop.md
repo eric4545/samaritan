@@ -902,6 +902,32 @@ either location). `resumeSession` order matters: parse → `prepareFlatOperation
   FAIL) and "resume after a [p] paste that was never run"
   (`e2e-resume-sent.yaml`). CLI: `tests/cli/resume-safety.test.ts`.
 
+## Replaying a run (`--mock --from-run`, `run.capture_output`)
+
+`loadReplay` (`src/lib/load-replay.ts`: run log, environment/group, variables)
+→ `replayRun` (`src/lib/run-replay.ts`, pure). Shared by `runReplay` in run.ts
+and `report evidence` (`src/lib/evidence-export.ts`). Read-only: it must never
+create a session or emit an event.
+- **Output source:** `assert_result.output`, or `pane_captured` with
+  `source: 'completion'`. NEVER `evidence_captured`: on a passing verify it is
+  the whole pane screen, and in a real run a wrong `expect` passed on an
+  earlier step's output. The other `pane_captured` (automatic mode) is raw.
+- **Steps** match through `reconcileRunbook` (names), never by index.
+- **Variables:** `session_start.var_overrides` = only what `--var` / the start
+  prompt set over the file (kept on the session, so `resume` emits it again);
+  the rest is read from the file as it is now. An older log falls back to
+  `session.variables`, with a warning.
+- **Changed command:** compare the RESOLVED command with `command_displayed`;
+  `command_hash` is over the authored text and misses another `--var`.
+- **`recordOutputAtCompletion`** (step bar, just before a step completes) runs
+  only with `run.capture_output`, and only when `outputRecorded` is false: a
+  verify sets it, a paste and a new step clear it. No un-run paste, and the
+  command must have been pasted or echoed, else an earlier step's output is
+  recorded as this one's. `commandOutputOf` (assertions.ts) is the ONE
+  cleaning shared with `verifyOutput`.
+Tests: `tests/lib/run-replay.test.ts`, `tests/cli/replay-run.test.ts`, e2e
+"run.capture_output" (`e2e-capture-output.yaml`).
+
 ## Retryable verification (`expect.retry`)
 
 `StepController.runVerify` polls on a failed assertion: waits `interval`

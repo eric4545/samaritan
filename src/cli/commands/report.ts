@@ -1,6 +1,8 @@
 import { writeFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { Command, Option } from 'commander';
+import { evidenceSnippets } from '../../lib/evidence-export';
+import { loadReplay } from '../../lib/load-replay';
 import {
   generateReport,
   REPORT_FORMATS,
@@ -87,5 +89,49 @@ reportCommand
         process.exit(1);
       }
       writeOrPrint(text, options, 'Merged report');
+    },
+  );
+
+// `report evidence <run>`: a recorded run's outputs as `evidence.results`, to
+// paste into the runbook as a permanent `run --mock` sample.
+reportCommand
+  .command('evidence')
+  .description(
+    "Print a recorded run's step outputs as evidence.results YAML, to paste into the operation for run --mock",
+  )
+  .argument(
+    '<session-or-run>',
+    'Session id, run directory or events.jsonl of the run',
+  )
+  .argument(
+    '[operation]',
+    'Operation file path (default: the file the run recorded)',
+  )
+  .option('-o, --output <file>', 'Output file path (default: stdout)')
+  .action(
+    async (
+      run: string,
+      operation: string | undefined,
+      _options: ReportCliOptions,
+      command: Command,
+    ) => {
+      // Both levels, as for `merge`: the parent takes `-o` for itself.
+      const options = command.optsWithGlobals<ReportCliOptions>();
+      try {
+        const replay = await loadReplay(run, { operationFile: operation });
+        for (const warning of replay.warnings) console.error(`⚠️  ${warning}`);
+        const { yaml, steps } = evidenceSnippets(replay);
+        if (steps === 0)
+          throw new Error(
+            'This run recorded no output for a step of this operation (only [v] and run.capture_output record it).',
+          );
+        writeOrPrint(yaml, options, `Evidence of ${steps} step(s)`);
+        console.error(
+          '⚠️  This is real output. Remove secrets, hosts and account ids before you commit it.',
+        );
+      } catch (err: any) {
+        console.error(`❌ ${err.message}`);
+        process.exitCode = 1;
+      }
     },
   );

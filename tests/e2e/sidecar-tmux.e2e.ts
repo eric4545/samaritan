@@ -10,6 +10,7 @@
 // Run with: npm run test:e2e   (needs a real tmux binary).
 
 import assert from 'node:assert';
+import { spawnSync } from 'node:child_process';
 import {
   chmodSync,
   cpSync,
@@ -2707,6 +2708,93 @@ describe('sidecar e2e (real tmux)', () => {
         );
         assert.match(report, /\| 3 \| No expect \| ✅ completed \| — \|/);
         assert.match(report, /Enter sent from samaritan/);
+      } finally {
+        d.kill();
+        ws.cleanup();
+      }
+    },
+  );
+
+  it(
+    'run.capture_output keeps unverified output; run --mock --from-run judges an expect added later',
+    { skip, timeout: 120_000 },
+    async () => {
+      const ws = workspace('e2e-capture-output.yaml');
+      const d = TmuxDriver.create({ split: true });
+      try {
+        const work = d.work as string;
+        d.type(
+          launch(
+            ws.dir,
+            `run ${ws.op} --env staging --var APP=api-gateway --attach ${work}`,
+          ),
+        );
+        await d.waitFor(/! paste \+ run .*↵ done .*p paste/, {
+          timeoutMs: 40_000,
+        });
+        d.key('!');
+        await d.waitFor('Verify passed', { timeoutMs: 20_000 });
+        d.enter();
+        // Completed without a verify: only capture_output records it.
+        await d.waitFor('[Step 2');
+        d.key('!');
+        await d.waitFor(/^REPLICAS_THREE$/m, { pane: work });
+        await d.waitFor(/REPLICAS[\s\S]*Finished\./);
+        await sleep(ENTER_DEBOUNCE_MS + 100);
+        d.enter();
+        // Nothing run on this one: no output may be made up for it.
+        await d.waitFor('[Step 3');
+        await sleep(ENTER_DEBOUNCE_MS + 100);
+        d.enter();
+        await d.waitFor('Mark done anyway?');
+        d.key('y');
+        await d.waitFor('Operation completed successfully', {
+          timeoutMs: 20_000,
+        });
+
+        const log = findFile(ws.dir, 'events.jsonl') as string;
+        const kept = readFileSync(log, 'utf8')
+          .trim()
+          .split('\n')
+          .map((l) => JSON.parse(l))
+          .filter((e) => e.type === 'pane_captured');
+        assert.deepStrictEqual(
+          kept.map((e) => [e.step, e.output, e.partial]),
+          [[1, 'REPLICAS_THREE', undefined]],
+        );
+        assert.match(
+          readReport(ws.dir),
+          /\*\*Output\*\*\s+```\w*\s+REPLICAS_THREE\s+```/,
+        );
+
+        // Edit the runbook after the run, then replay by session id.
+        const id = JSON.parse(readFileSync(log, 'utf8').split('\n')[0])
+          .session_id as string;
+        const authored = readFileSync(ws.op, 'utf8');
+        const replayWith = (expect: string) => {
+          writeFileSync(
+            ws.op,
+            authored.replace(
+              'REPLICAS THREE',
+              `REPLICAS THREE\n    expect: {contains: ${expect}}`,
+            ),
+          );
+          return spawnSync(
+            TSX,
+            [CLI, 'run', '--mock', '--from-run', id, '--fail-on-skipped'],
+            {
+              cwd: ROOT,
+              encoding: 'utf8',
+              env: { ...process.env, HOME: ws.dir },
+            },
+          );
+        };
+        const pass = replayWith('REPLICAS_THREE');
+        assert.strictEqual(pass.status, 0, pass.stdout + pass.stderr);
+        assert.match(pass.stdout, /Step 1: Roll out api-gateway/);
+        assert.match(pass.stdout, /2 passed, 0 failed, 0 skipped/);
+        // Step 1's output must not satisfy step 2's expect.
+        assert.strictEqual(replayWith('ROLLOUT_api-gateway').status, 1);
       } finally {
         d.kill();
         ws.cleanup();
