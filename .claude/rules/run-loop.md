@@ -56,7 +56,7 @@ rollback (`[r]`, nearest-upstream, `[g]`, the completion screen) is another
 walk over its entries (`runRollback`): `rollbackPlan(rbSteps, ownerVars)` =
 the entries as steps (`type` default `manual`, as a step's short form; name
 default = first line; owner's variables under the entry's), flattened with
-`flattenAndMarkForEnv` (labels `1`, `1.2`; nested `when:` marks, NOT
+`flattenForEnv` (labels `1`, `1.2`; nested `when:` marks, NOT
 pre-filtered, so siblings keep their numbers), its OWN `OperationExecutor`
 (`excludeSteps(envFilteredIndices)`), `depGraphOf(flat)`, no persist. Never
 re-add a separate rollback loop or a send-only path: that duplicate is what
@@ -298,7 +298,25 @@ headings via `stepNumber()` (old logs fall back to `index + 1`);
 `persistProgress`) is what `sessions` prints. Tests: `tests/cli/run.test.ts`
 "one step number everywhere".
 
-## `variants.<env>` resolved once, in `flattenAndMarkForEnv`
+## A section heading is `isSectionHeading(step)`, never `sub_steps?.length`
+
+`isSectionHeading` (`src/lib/step-walk.ts`) is true for a parent with nothing
+of its own to do: no command, script, expect, confirm, approval or required
+evidence. Only that one auto-completes. Every place that treats a parent
+specially (the loop, `--pic`, rollback counts and `rollback_step` events,
+the dry-run plan, lint's `groupsOnly`) asks it. The loop used to test
+`sub_steps?.length`: a parent's command was never shown, and its approval,
+evidence and confirm gates passed by themselves. Tests:
+`tests/cli/parent-with-work.test.ts`, `tests/lib/step-walk.test.ts`.
+
+The loop emits `command_displayed` once per forward step with a command in
+sidecar mode, whatever its `type` (a manual step's `[p]`/`[y]` used to leave
+no trace in the report); a rollback entry's `step_start` carries it.
+
+## `variants.<env>` resolved once, in `flattenForEnv`
+
+`flattenForEnv` (`src/lib/flat-steps.ts`) is the one flattener: the run and
+`condition-check.ts` (`validate`) share it, so both leave out the same steps.
 
 Every flat step is `mergeStepVariant(step, targetEnv)` before anything else
 reads it, so display, `[c]`/`[p]`, `[v]`, evidence and rollback all see the
@@ -326,7 +344,7 @@ sidecar `[r]`/`[g]` (no `p` offered), while `tui.ts` fell back to the owner.
 e2e: "a sub-step runs in the session its parent declares"
 (`e2e-substep-session.yaml`), "[r] pastes a rollback entry into its step's
 session" (`e2e-rollback-session.yaml`). A rollback entry's
-`command_displayed.session` is the pane description (`tmux pane …:app.0`).
+`step_start.session` is the pane description (`tmux pane …:app.0`).
 
 ## `--dry-run` prints the plan and the validate findings
 
@@ -353,7 +371,7 @@ resolves rollback `name` too. Tests: `tests/cli/groups.test.ts` "run / resume".
 
 ## Step heading — single-env manual numbering
 
-`flattenAndMarkForEnv` labels steps with `childStepLabel` (`src/lib/step-position.ts`):
+`flattenForEnv` labels steps with `childStepLabel` (`src/lib/step-position.ts`):
 dotted `10.2`, `10.2.1` — the numbering of `generate manual --env`, since a run
 always targets one env (NOT the multi-env `10b`/`10b1` letters).
 `describeStepPosition` renders `[Step 10.2 · 34/46]` (`34/46` is progress
@@ -372,8 +390,12 @@ its needs and a ref resolves among its siblings (same parent label), as validate
 ## `needs` — walk the prerequisite first, then come back
 
 At the top of each step (after the env-filter and `--pic` skips, before
-`step_start`): `unmetNeeds(depGraph, i, stepIsCompleted)` (skipped ≠
-completed). Unmet → `prerequisitesToRun(graph, i, done)` (`step-deps.ts`,
+`step_start`): `unmetNeeds(depGraph, i, needIsMet)` (skipped ≠
+completed). `depGraphOf` ends in `withNeededSubSteps`: a need on a section is
+a need on every sub-step of it this environment runs (`resolvedRefs` keeps
+the refs as written, which is what validate checks). A sub-step its own
+condition skipped counts as met there (`conditionSkipped`, seeded from the
+log on `resume`), unless `needs` names it itself. Unmet → `prerequisitesToRun(graph, i, done)` (`step-deps.ts`,
 pure: listed order via `graph.needsListed`, each one's unmet needs first,
 DFS; a satisfied one is not re-run nor looked behind — run-once by run
 state, never re-run on satisfaction) minus env-filtered ones. First time:
@@ -388,7 +410,8 @@ run what can run once, then `y`. After `step_start` ONE note event, folded
 into the step's (or rollback entry's) notes: `needs_prerequisite` (`⛓ Run
 first: Step 3 … needs it`), `needs_satisfied` (`⛓ Its needs ran first: …`),
 `needs_override` (`⚠️ Started without its needs: …`). Resume seeds
-`prerequisitesRun` from `needs` frames. Tests:
+`prerequisitesRun` for each `needs` frame with `prerequisitesGoneTo` (every
+`needs_goto` since that step last started, so the note names them all). Tests:
 `tests/cli/needs-prerequisite.test.ts` (fixtures `needs-prerequisite*.yaml`,
 rollback via `examples/needs-prerequisite.yaml`), `tests/cli/run.test.ts`
 "needs forward-gating".
@@ -467,7 +490,7 @@ checks shared by `validate` and run start: `src/lib/condition-check.ts`
 runs before `createSession` in `run`, after parse in `resume`, and in
 `runMock`). In the loop (closures next to `tryResolve`): `evaluateIf` runs
 right after the focus-PIC skip and BEFORE the needs gate; `ask_if` is asked
-after the heading/recap, before the section-header branch and any command
+after the heading/recap, before the section-heading branch and any command
 display, via `askIfHolds` (`confirmKey`, Enter = no). `skipForCondition`
 skips the step AND every flat step whose label starts with `<label>.`
 (sub-steps). `previousForwardStatus` skips env-filtered steps. Rollback:
@@ -653,7 +676,7 @@ metadata). `resolveFocusPic(options.pic)` + `stepBelongsToFocus(step, focusPic)`
 (exported from `run.ts`) gate the loop: with `focusPic` set and `skipOthers`
 (not `--no-skip-others`), a step whose `pic` differs is auto-skipped via
 `executor.skipStep(i)` + `logSkip(i)` BEFORE its `step_start`. No `pic` = shared
-(shown to everyone); matching `pic` = own. Section-header parents never filtered.
+(shown to everyone); matching `pic` = own. Section headings never filtered.
 Bare `--pic` → `$USER`; absent → focus off. Focused PIC becomes the session
 operator. Not persisted (re-read on `resume`). `focusPic`/`skipOthers` are the
 10th/11th params of `runInteractiveStepLoop`. `report merge <session...>`

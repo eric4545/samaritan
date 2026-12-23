@@ -1,6 +1,7 @@
 import type { Step } from '../models/operation';
 import { getBuiltinVariables } from './builtin-variables';
 import { mergeStepVariables } from './step-resolution';
+import { isSectionHeading } from './step-walk';
 import { listUnresolvedVars, resolveVarsSafe } from './variable-resolver';
 
 /** One flat step of the run (`prepareFlatOperation` output). */
@@ -72,7 +73,7 @@ export function buildDryRunPlan(
       }
     } else if (step.type === 'approval') {
       lines.push(`${INDENT}[dry-run] Would wait for approval`);
-    } else if (!step.sub_steps?.length || step.instruction) {
+    } else if (!isSectionHeading(step)) {
       lines.push(
         `${INDENT}[dry-run] Would wait for the operator to mark it done`,
       );

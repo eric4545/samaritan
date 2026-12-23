@@ -329,6 +329,21 @@ describe('flow/duplicate-command', () => {
     const derive = (name: string, more: Record<string, unknown> = {}) =>
       s(name, DERIVE, more);
 
+    it('does not suggest a name that a nearer step of the same name hides', () => {
+      const messages = (sibling: string) =>
+        of(
+          rule,
+          lint([
+            derive('Read color'),
+            s('Upgrade', undefined, {
+              sub_steps: [s(sibling, 'kubectl get nodes'), derive('Use it')],
+            }),
+          ]),
+        );
+      assert.match(messages('Look')[0], /needs: \[Read color\]/);
+      assert.match(messages('Read color')[0], /derive it once and remove/);
+    });
+
     it('fires and points at needs: on the earlier step', () => {
       const [message] = of(
         rule,

@@ -455,7 +455,6 @@ command)**: ✅ HOLDS / ⏭ DOES NOT HOLD`, `Steps skipped: N (M by condition)`,
 used by `--dry-run`) evaluates `if:` the same way and skips `ask_if:` steps;
 the `--dry-run` plan lists each condition under its step.
 
-**Forward gating (`needs`):** before a step whose `needs` aren't all completed (e.g. a dependency was skipped by `[j]` jump or `--from-step`), the run loop warns (`⚠️ This step needs: …`) and prompts `Start anyway? [y=proceed / Enter=go back]`. `y` proceeds (logging a `needs_override` audit event); Enter rewinds to the first unmet dependency. Skipped ≠ completed.
 **Prerequisites (`needs`):** before a step whose `needs` have not completed in this run (skipped by `[j]`, `--from-step` or `s`), the run prints `⛓ This step needs: Step 1: … (skipped)` and asks `Start anyway? [y=start without it / Enter=run Step 1: … first, then come back]`. Enter walks the prerequisite as a normal step (heading `Next : back to Step 3: … (it needs this step)`), then `↪ Back at Step 3`; several run in listed order, each one's own unmet needs first, asked once (events `needs_goto`, then `rerun_return`). Run-once: a completed prerequisite is never walked again (re-run one on purpose with `[b]`). A prerequisite skipped again → the gate asks again, `y` starts without it (`needs_override`). Report notes on both steps (`needs_prerequisite` / `needs_satisfied` / `needs_override`). Works in rollback walks within one rollback list. Skipped ≠ completed.
 
 ## Run artifacts

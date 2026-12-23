@@ -223,6 +223,39 @@ function fragmentLocal(steps: Step[], i: number, all: number[]): number[] {
   return all;
 }
 
+/**
+ * The graph a run walks: a need on a section is a need on its sub-steps too
+ * (`isPart` says which ones belong to this run), in document order after
+ * the section itself. Without this, `needs: [Section]` was met by the heading
+ * alone while nothing under it had run. Validate checks the refs as written,
+ * so it reads the graph before this.
+ */
+export function withNeededSubSteps(
+  graph: StepDepGraph,
+  labels: string[],
+  isPart: (index: number) => boolean,
+): StepDepGraph {
+  const under = (k: number): number[] => {
+    const found: number[] = [];
+    for (let j = k + 1; labels[j]?.startsWith(`${labels[k]}.`); j++)
+      if (isPart(j)) found.push(j);
+    return found;
+  };
+  const needsListed = graph.needsListed.map((deps) => [
+    ...new Set(deps.flatMap((k) => [k, ...under(k)])),
+  ]);
+  const dependentsByIndex: number[][] = needsListed.map(() => []);
+  needsListed.forEach((deps, i) => {
+    for (const k of deps) dependentsByIndex[k].push(i);
+  });
+  return {
+    ...graph,
+    needsListed,
+    needsByIndex: needsListed.map((deps) => [...deps].sort((a, b) => a - b)),
+    dependentsByIndex,
+  };
+}
+
 export interface ValidateDepsOptions {
   scope?: DepScope;
   /** How a message names entry `i`. Default: `Step 3 (Deploy)`. */

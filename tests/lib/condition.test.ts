@@ -9,6 +9,8 @@ import {
   evaluateCondition,
   parseCondition,
 } from '../../src/lib/condition';
+import { checkOperationConditions } from '../../src/lib/condition-check';
+import type { Operation } from '../../src/models/operation';
 
 const ctx = (over: Partial<ConditionContext> = {}): ConditionContext => ({
   previous: 'completed',
@@ -163,5 +165,30 @@ describe('conditionRefs / conditionSkipReason', () => {
       conditionSkipReason(expr, result),
       "if: success() && ${REGION} == 'eu-west-1' (previous=completed, REGION=us-east-1)",
     );
+  });
+});
+
+describe('checkOperationConditions', () => {
+  /** REGION exists in production only. */
+  const issues = (when?: string[]) =>
+    checkOperationConditions({
+      environments: [{ name: 'staging' }, { name: 'production' }],
+      variables: { staging: {}, production: { REGION: 'us-east-1' } },
+      steps: [
+        {
+          name: 'Production group',
+          type: 'manual',
+          if: '${REGION} == "us-east-1"',
+          sub_steps: [
+            { name: 'Switch', type: 'manual', command: 'true', when },
+          ],
+        },
+      ],
+    } as unknown as Operation).map((i) => i.message);
+
+  it('checks a step only where the run has it', () => {
+    assert.match(issues().join('\n'), /REGION/);
+    // Its only sub-step is left out of staging, so the run drops it there.
+    assert.deepStrictEqual(issues(['production']), []);
   });
 });

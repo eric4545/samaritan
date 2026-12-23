@@ -296,6 +296,24 @@ export function pendingReturns(
   return [];
 }
 
+/**
+ * The prerequisites a run had already gone to for step `index` when it
+ * stopped, in order: every `needs_goto` since that step last started.
+ */
+export function prerequisitesGoneTo(
+  events: SessionEvent[],
+  index: number,
+): number[] {
+  const targets = new Set<number>();
+  for (const e of events) {
+    if (e.context || e.step !== index) continue;
+    if (e.type === 'step_start') targets.clear();
+    else if (e.action === 'needs_goto' && typeof e.target === 'number')
+      targets.add(e.target);
+  }
+  return [...targets];
+}
+
 /** What `resume` does with one step when it reconciles an edited runbook. */
 export type ReconcileDisposition =
   /** Recorded, still in the file under the same name: keeps its record. */

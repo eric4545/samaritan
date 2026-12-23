@@ -126,6 +126,9 @@ export const FIXTURES = {
     'tests/fixtures/operations/features/run-manifest-substep.yaml',
   substepInheritedVariables:
     'tests/fixtures/operations/features/substep-inherited-variables.yaml',
+  rollbackPerEnv: 'tests/fixtures/operations/features/rollback-per-env.yaml',
+  parentWithWork: 'tests/fixtures/operations/features/parent-with-work.yaml',
+  needsSection: 'tests/fixtures/operations/features/needs-section.yaml',
   rollbackEntryVariables:
     'tests/fixtures/operations/features/rollback-entry-variables.yaml',
 

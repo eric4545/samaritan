@@ -154,11 +154,9 @@ describe('aggregate_step_rollbacks: colliding step names get their own anchors',
       ...content.matchAll(/\[Rollback for "(.+?)"[^|]* \|#([^\]]+)\]/g),
     ];
     const byStep = new Map(links.map(([, name, href]) => [name, href]));
-    // The wiki renders a sub-step's inline rollback only when that sub-step has
-    // sub-steps of its own, so "Scale_up canary" has no link here (its anchor is checked below).
     assert.deepStrictEqual(
       [...byStep.keys()].sort(),
-      ['Deploy app', 'Deploy-App', 'Scale up canary'].sort(),
+      ['Deploy app', 'Deploy-App', 'Scale up canary', 'Scale_up canary'].sort(),
     );
     const anchors = [...content.matchAll(/\{anchor:([^}]+)\}/g)].map(
       (m) => m[1],

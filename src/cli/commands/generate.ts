@@ -15,7 +15,11 @@ import { createGenerationMetadata } from '../../lib/git-metadata';
 import { buildEffectiveRollback } from '../../lib/global-rollback';
 import { indexToLetters } from '../../lib/letter-sequence';
 import { groupByPhase } from '../../lib/phase-grouping';
-import { hasRollbackContent, rollbackAppliesToEnv } from '../../lib/rollback';
+import {
+  hasRollbackContent,
+  rollbackEntryIn,
+  withRollbackPerEnv,
+} from '../../lib/rollback';
 import { withInheritedSessions } from '../../lib/session-inheritance';
 import { childStepLabel } from '../../lib/step-position';
 import {
@@ -1101,7 +1105,7 @@ export function generateConfluenceContent(
   operationDir?: string,
 ): string {
   // A sub-step with no `session:` shows its nearest ancestor's.
-  const operation = withInheritedSessions(authored);
+  const operation = withRollbackPerEnv(withInheritedSessions(authored));
   // Filter environments if specified
   let environments = operation.environments;
   if (targetEnvironment) {
@@ -1795,11 +1799,16 @@ ${filteredOperation.environments
             stepRollbacks.length > 1
               ? `${resolveStepName(step.name, step.variables)} — ${rb.name ? resolveStepName(rb.name, { ...step.variables, ...rb.variables }) : `Rollback ${rbIndex + 1}`}`
               : resolveStepName(step.name, step.variables);
-          content += renderInlineRollback(
+          const name = escapeConfluenceMacros(rbHeadingName);
+          const columns = filteredOperation.environments
+            .map((env: any) => ` ${env.name} ||`)
+            .join('');
+          // Its own table under a heading: closes the step table (the next
+          // step reopens one when it needs it).
+          content += `\nh4. (<) Rollback for Step ${stepNumber}: ${name}\n\n|| Step ||${columns}\n`;
+          content += rollbackTableRow(
             rb,
-            `${stepNumber}`,
-            rbHeadingName,
-            3, // h3 for parent steps
+            `Rollback for: ${name}`,
             filteredOperation.environments,
             resolveVars,
             step.variables,
@@ -1808,7 +1817,7 @@ ${filteredOperation.environments
             formatEvidenceArea,
             operationDir,
           );
-          // Rollback closes the table, so mark it as closed
+          content += '\n';
           tableOpen = false;
         });
       },
@@ -1843,8 +1852,8 @@ ${filteredOperation.rollback.conditions?.length ? `*Conditions*: ${filteredOpera
       filteredOperation.environments.forEach((env: any) => {
         // `when:` at every level: an entry for other environments has
         // nothing in this environment's cell.
-        const rollbackStep = authoredStep;
-        if (!rollbackAppliesToEnv(rollbackStep, env.name)) {
+        const rollbackStep: any = rollbackEntryIn(authoredStep, env.name);
+        if (!rollbackStep) {
           rollbackCells.push('-');
           return;
         }
@@ -2047,13 +2056,12 @@ ${filteredOperation.rollback.conditions?.length ? `*Conditions*: ${filteredOpera
 }
 
 /**
- * Render inline rollback section for a step in Confluence format (DRY helper)
+ * One Confluence table row for a step's rollback entry: `label`, then the
+ * entry in each environment.
  */
-function renderInlineRollback(
+function rollbackTableRow(
   rollback: any,
-  stepId: string,
-  stepName: string,
-  parentHeadingLevel: number,
+  label: string,
   environments: any[],
   resolveVars: boolean,
   stepVariables: any,
@@ -2070,22 +2078,6 @@ function renderInlineRollback(
   ) => string,
   operationDir?: string,
 ): string {
-  let content = '';
-
-  // Close current table
-  content += '\n';
-
-  // Add rollback heading - one level deeper than parent (capped at h6)
-  const rollbackHeadingLevel = Math.min(parentHeadingLevel + 1, 6);
-  content += `h${rollbackHeadingLevel}. (<) Rollback for Step ${stepId}: ${escapeConfluenceMacros(stepName)}\n\n`;
-
-  // Render rollback table with environment columns (consistent with regular steps)
-  content += '|| Step ||';
-  environments.forEach((env: any) => {
-    content += ` ${env.name} ||`;
-  });
-  content += '\n';
-
   // Build one rollback step's cell content for an env, recursing into nested
   // sub_steps (rendered inline within the same cell). `bare` skips the fallback
   // dash so empty sub-steps are omitted.
@@ -2093,8 +2085,8 @@ function renderInlineRollback(
     // `when:` at every level: an entry for other environments has nothing in
     // this environment's cell (a nested one is skipped by the recursion,
     // keeping its siblings' numbers).
-    const rb = authored;
-    if (!rollbackAppliesToEnv(rb, env.name)) return bare ? '' : '-';
+    const rb: any = rollbackEntryIn(authored, env.name);
+    if (!rb) return bare ? '' : '-';
     // The entry's own `variables:` over its owner's (a rollback entry is a step).
     const scopeVars = { ...stepVariables, ...rb.variables };
     let cellContent = '';
@@ -2222,21 +2214,8 @@ function renderInlineRollback(
     return cellContent;
   };
 
-  // Build rollback row
-  const rollbackCells: string[] = [];
-  environments.forEach((env: any) => {
-    rollbackCells.push(buildCell(rollback, env));
-  });
-
-  // Write single rollback row
-  content += `| Rollback for: ${escapeConfluenceMacros(stepName)} | ${rollbackCells.join(' | ')} |\n`;
-
-  content += '\n';
-
-  // Don't reopen table here - let the next step/substep handle opening a new table if needed
-  // This prevents empty table headers before section headings
-
-  return content;
+  const cells = environments.map((env: any) => buildCell(rollback, env));
+  return `| ${label} | ${cells.join(' | ')} |\n`;
 }
 
 /**
@@ -2271,6 +2250,13 @@ function confluenceOutOfScopeRow(
   const cells = envNames.map(() => '—').join(' | ');
   return `| (off) ${label}: ${escapedName}\n_${outOfScopeNote(step, envNames)}_ | ${cells} |\n`;
 }
+
+/** `1a`, `1a2`, …: letters at odd depths, numbers at even ones. */
+const confluenceSubStepId = (
+  prefix: string,
+  index: number,
+  depth: number,
+): string => `${prefix}${depth % 2 === 1 ? indexToLetters(index) : index + 1}`;
 
 function addConfluenceSubStepRows(
   subSteps: any[],
@@ -2311,18 +2297,7 @@ function addConfluenceSubStepRows(
   let content = '';
 
   subSteps.forEach((subStep: any, subIndex: number) => {
-    // Determine numbering based on depth
-    // Odd depths (1, 3, 5): use letters (a, b, c)
-    // Even depths (2, 4, 6): use numbers (1, 2, 3)
-    let subStepId: string;
-    if (depth % 2 === 1) {
-      // Odd depth: use letters (supports unlimited with aa, ab, etc.)
-      const letter = indexToLetters(subIndex);
-      subStepId = `${stepPrefix}${letter}`;
-    } else {
-      // Even depth: use numbers
-      subStepId = `${stepPrefix}${subIndex + 1}`;
-    }
+    const subStepId = confluenceSubStepId(stepPrefix, subIndex, depth);
 
     // A sub-step `when:` leaves out of every column: number + name + why.
     const envNames = environments.map((env: any) => env.name);
@@ -2549,38 +2524,41 @@ function addConfluenceSubStepRows(
         commonVariables,
         linkRollbacks,
       );
-
-      // Render rollback for sub-step AFTER all nested sub-steps (inline
-      // rendering). Renders EVERY entry, not just [0].
-      const subRollbacks = (subStep.rollback ?? []).filter(hasRollbackContent);
-      if (linkRollbacks && subRollbacks.length > 0) {
-        // Collapse the inline block to a jump-link into the bottom Rollback Plan.
-        const link = rollbackLinkFor(linkRollbacks, subStep);
-        content += `\n(<) *Rollback:* [${link.heading} |#${link.anchor}]\n\n`;
-        return;
-      }
-      subRollbacks.forEach((subRb: any, subRbIndex: number) => {
-        // Calculate parent heading level (same formula as section heading)
-        const parentHeadingLevel = Math.min(4 + Math.ceil((depth - 1) / 2), 6);
-        const subRbHeadingName =
-          subRollbacks.length > 1
-            ? `${resolveSubStepName(subStep.name, subStep.variables)} — ${subRb.name ? resolveSubStepName(subRb.name, { ...subStep.variables, ...subRb.variables }) : `Rollback ${subRbIndex + 1}`}`
-            : resolveSubStepName(subStep.name, subStep.variables);
-        content += renderInlineRollback(
-          subRb,
-          subStepId,
-          subRbHeadingName,
-          parentHeadingLevel,
-          environments,
-          resolveVars,
-          subStep.variables,
-          escapeConfluenceMacros,
-          substituteVariables,
-          formatEvidenceArea,
-          operationDir,
-        );
-      });
     }
+  });
+
+  // Every sub-step's rollback, after all the sub-steps, as rows of the open
+  // table (as the ADF table has them): a heading here would cut the table in
+  // two and leave the rows after it without columns.
+  subSteps.forEach((subStep: any, subIndex: number) => {
+    const envNames = environments.map((env: any) => env.name);
+    if (!isStepInScope(subStep, envNames)) return;
+    const subStepId = confluenceSubStepId(stepPrefix, subIndex, depth);
+    const subRollbacks = (subStep.rollback ?? []).filter(hasRollbackContent);
+    if (linkRollbacks && subRollbacks.length > 0) {
+      // Collapse the inline block to a jump-link into the bottom Rollback Plan.
+      const link = rollbackLinkFor(linkRollbacks, subStep);
+      const dashes = environments.map(() => '—').join(' | ');
+      content += `| (<) *Rollback:* [${link.heading} |#${link.anchor}] | ${dashes} |\n`;
+      return;
+    }
+    subRollbacks.forEach((subRb: any, subRbIndex: number) => {
+      const subRbHeadingName =
+        subRollbacks.length > 1
+          ? `${resolveSubStepName(subStep.name, subStep.variables)} — ${subRb.name ? resolveSubStepName(subRb.name, { ...subStep.variables, ...subRb.variables }) : `Rollback ${subRbIndex + 1}`}`
+          : resolveSubStepName(subStep.name, subStep.variables);
+      content += rollbackTableRow(
+        subRb,
+        `(<) Rollback for Step ${subStepId}: ${escapeConfluenceMacros(subRbHeadingName)}`,
+        environments,
+        resolveVars,
+        subStep.variables,
+        escapeConfluenceMacros,
+        substituteVariables,
+        formatEvidenceArea,
+        operationDir,
+      );
+    });
   });
 
   return content;

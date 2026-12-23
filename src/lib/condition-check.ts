@@ -23,13 +23,10 @@ import {
   conditionRefs,
   parseCondition,
 } from './condition';
+import { flattenForEnv } from './flat-steps';
 import { SourceIndex } from './lint/source-index';
 import { filterRollbackByEnv } from './rollback';
-import {
-  mergeStepVariables,
-  mergeStepVariant,
-  shouldRenderStepForEnvironment,
-} from './step-resolution';
+import { mergeStepVariables } from './step-resolution';
 
 type AnyStep = Step | RollbackStep;
 
@@ -235,23 +232,6 @@ function rollbackSites(
         ? 'is not supported on a rollback entry with sub_steps: put the condition on each sub-step'
         : undefined,
   }));
-}
-
-/** Run order of the forward steps for one environment (variants merged). */
-function flattenForEnv(
-  steps: Step[],
-  env: string,
-  inheritFiltered = false,
-): { step: Step; filteredByEnv?: boolean }[] {
-  return steps.flatMap((authored) => {
-    const step = mergeStepVariant(authored, env);
-    const filtered =
-      inheritFiltered || !shouldRenderStepForEnvironment(step, env);
-    return [
-      { step, filteredByEnv: filtered || undefined },
-      ...flattenForEnv(step.sub_steps ?? [], env, filtered),
-    ];
-  });
 }
 
 /**

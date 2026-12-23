@@ -1,0 +1,56 @@
+name: Rollback Per Environment
+version: 1.0.0
+description: Rollbacks that differ by environment, on steps and sub-steps
+
+environments:
+  - name: staging
+    description: Staging
+  - name: production
+    description: Production
+
+steps:
+  - name: Drain
+    command: echo drain ${NODE}
+    variables:
+      NODE: node-staging
+    variants:
+      production:
+        variables:
+          NODE: node-production
+    rollback:
+      - command: echo undo-drain ${NODE}
+  - name: Upgrade
+    variables:
+      POOL: pool-staging
+    variants:
+      production:
+        variables:
+          POOL: pool-production
+    sub_steps:
+      - name: Resize
+        command: echo resize ${POOL}
+        rollback:
+          - name: Restore size
+            sub_steps:
+              - command: echo undo-resize ${POOL}
+      - name: Page on-call
+        when: [production]
+        command: echo page
+        rollback:
+          - command: echo undo-page
+  - name: Switch
+    command: echo switch
+    rollback:
+      - command: echo undo-switch-staging
+    variants:
+      production:
+        rollback:
+          - command: echo undo-switch-production
+          - command: echo undo-switch-dns
+  - name: Announce
+    command: echo announce
+    rollback:
+      - command: echo undo-announce-staging
+        variants:
+          production:
+            command: echo undo-announce-production

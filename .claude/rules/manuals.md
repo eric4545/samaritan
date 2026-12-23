@@ -67,8 +67,19 @@ siblings). Each per-format rollback site routes through ONE recursive helper
 Don't re-copy a rollback renderer — extend the shared one. See
 `.claude/rules/parser-and-schema.md` for the full rollback-parity contract.
 
-**`when:` at every rollback level.** Each of those per-environment helpers
-starts with `rollbackAppliesToEnv(rb, env)` (`src/lib/rollback.ts`): an entry
+**One column per environment: `withRollbackPerEnv`.** The multi-env Markdown,
+ADF and Confluence generators walk the BASE steps, so their entry points wrap
+the operation in `withRollbackPerEnv` (`src/lib/rollback.ts`): every rollback
+entry carries what it is in each environment (`variants.<env>` of the step:
+variables or its own `rollback`; `variants` on the entry; the step's `when:`).
+Each cell helper reads its entry with `rollbackEntryIn(rb, env)` and nothing
+else. Before, production's column showed staging's target. The `--env`
+Markdown, `--minimal` and the run resolve the same through
+`filterRollbackByEnv` / `mergeStepVariant`. Tests:
+`tests/manuals/rollback-per-env.test.ts`.
+
+**`when:` at every rollback level.** `rollbackEntryIn` is `undefined`
+(`rollbackAppliesToEnv`) for one that does not apply: an entry
 for other environments is `-` / empty in that cell, and the sub-step loops
 skip one WITHOUT renumbering (`↳ 2` stays `↳ 2`, `Rollback.2` stays
 `Rollback.2`), as `when:`-hidden steps keep the others' numbers. The single-env
@@ -123,9 +134,10 @@ different name whose anchor is taken gets ` (2)`, ` (3)`… (`headingSlug(h + " 
 an anchor from the provenance label or at a link site. Caveat: a heading inside
 user-authored text with the same slug would still shift GitHub's numbering.
 ADF top-level step rollbacks have no inline row (they only
-lived in Procedures/Plan), and the Confluence wiki only renders a sub-step's
-inline rollback when that sub-step has nested `sub_steps` — both are pre-existing
-structural quirks, so those inline jump-links simply don't appear there.
+live in Procedures/Plan), so that inline jump-link does not appear there.
+A sub-step's rollback is a ROW of the open step table in ADF and Confluence
+(a heading would cut the table in two), and `Rollback Procedures` lists
+sub-steps too (`flattenStepTree`).
 Fixtures: `aggregated-global-rollback.yaml` (top-level); the sub-step jump-link
 case reuses `nested-substep-with-rollback.yaml` with the flag set in-test. Flag
 off → output byte-identical to before (regression-tested).

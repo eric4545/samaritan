@@ -1,5 +1,9 @@
-import type { RollbackStep, Step } from '../models/operation';
+import type { Operation, RollbackStep, Step } from '../models/operation';
 import type { StepDepGraph } from './step-deps';
+import {
+  mergeStepVariant,
+  shouldRenderStepForEnvironment,
+} from './step-resolution';
 
 /**
  * True when a rollback step has any renderable content — its own body
@@ -28,13 +32,14 @@ export function hasRollbackContent(
  * applies to all environments. A grouping entry whose sub-steps all belong to
  * other environments, with no content of its own, is dropped too. Entries
  * nothing was filtered from are returned as they are (not copied), so their
- * provenance survives. Generic so `EffectiveRollbackStep[]` stays that type.
+ * provenance survives; one with `variants.<targetEnv>` is resolved for it. Generic so `EffectiveRollbackStep[]` stays that type.
  */
 export function filterRollbackByEnv<T extends RollbackStep>(
   rollback: T[],
   targetEnv: string,
 ): T[] {
-  return rollback.flatMap((rb): T[] => {
+  return rollback.flatMap((authored): T[] => {
+    const rb = mergeStepVariant(authored, targetEnv);
     if (!rollbackAppliesToEnv(rb, targetEnv)) return [];
     if (!rb.sub_steps || rb.sub_steps.length === 0) return [rb];
     const subSteps = filterRollbackByEnv(rb.sub_steps, targetEnv);
@@ -90,25 +95,140 @@ export function filterRollbackStepsForEnvironment(
 
 /**
  * Steps (and their sub-steps) with every `rollback` list narrowed to the
- * entries for `targetEnv` (`filterRollbackByEnv`): what a single-environment
- * manual folds into its aggregated Rollback Plan.
+ * entries for `targetEnv` (`filterRollbackByEnv`) and the variables and
+ * rollback its `variants.<targetEnv>` sets: what a single-environment manual
+ * folds into its aggregated Rollback Plan.
  */
 export function scopeStepRollbacksToEnv(
   steps: Step[],
   targetEnv: string,
 ): Step[] {
   return steps.map((step) => {
-    if (!step.rollback && !step.sub_steps) return step;
+    const { rollback, variables } = mergeStepVariant(step, targetEnv);
+    if (!rollback && !step.sub_steps) return step;
     return {
       ...step,
-      ...(step.rollback
-        ? { rollback: filterRollbackByEnv(step.rollback, targetEnv) }
+      variables,
+      ...(rollback
+        ? { rollback: filterRollbackByEnv(rollback, targetEnv) }
         : {}),
       ...(step.sub_steps
         ? { sub_steps: scopeStepRollbacksToEnv(step.sub_steps, targetEnv) }
         : {}),
     };
   });
+}
+
+/** A rollback entry with what it is in each environment of a manual. */
+interface PerEnvEntry extends RollbackStep {
+  byEnv?: Record<string, RollbackStep | undefined>;
+}
+
+/**
+ * What a rollback entry is in `env`, for a manual with one column per
+ * environment: `undefined` when it does not apply there. Every such cell
+ * reads its entry through this; the entry comes from `withRollbackPerEnv`.
+ */
+export function rollbackEntryIn(
+  rb: PerEnvEntry,
+  env: string,
+): RollbackStep | undefined {
+  const entry = rb.byEnv ? rb.byEnv[env] : mergeStepVariant(rb, env);
+  return entry && rollbackAppliesToEnv(entry, env) ? entry : undefined;
+}
+
+/** One environment's rollback list, its owner's variables under each entry. */
+function resolveEntries(
+  list: RollbackStep[],
+  env: string,
+  owner: Record<string, any> | undefined,
+): RollbackStep[] {
+  return list.map((authored) => {
+    const rb = mergeStepVariant(authored, env);
+    const variables = { ...owner, ...rb.variables };
+    return {
+      ...rb,
+      variables,
+      ...(rb.sub_steps && {
+        sub_steps: resolveEntries(rb.sub_steps, env, variables),
+      }),
+    };
+  });
+}
+
+/**
+ * One row per entry position, with that position's entry in each environment.
+ * The row itself is the base list's entry (its name labels the row), or the
+ * first environment's when only a variant has one.
+ */
+function rowsOf(
+  base: RollbackStep[],
+  lists: { env: string; entries: RollbackStep[] }[],
+): PerEnvEntry[] {
+  const count = Math.max(base.length, ...lists.map((l) => l.entries.length));
+  return Array.from({ length: count }, (_, k) => {
+    const row = base[k] ?? lists.find((l) => l.entries[k])?.entries[k];
+    return {
+      ...row,
+      byEnv: Object.fromEntries(lists.map((l) => [l.env, l.entries[k]])),
+      ...(row.sub_steps && {
+        sub_steps: rowsOf(
+          row.sub_steps,
+          lists.map((l) => ({
+            env: l.env,
+            entries: l.entries[k]?.sub_steps ?? [],
+          })),
+        ),
+      }),
+    };
+  });
+}
+
+/**
+ * The operation with every rollback list laid out for a manual with one
+ * column per environment. Such a manual walks the base steps, so a cell used
+ * to show the base entry with the base variables: `variants.production` was
+ * lost, and the production column told the operator to undo the wrong target.
+ * A step `when:` leaves out of an environment has nothing to undo there.
+ */
+export function withRollbackPerEnv(operation: Operation): Operation {
+  const envs = (operation.environments ?? []).map((e) => e.name);
+  const layOut = (
+    base: RollbackStep[] | undefined,
+    listIn: (env: string) => Pick<Step, 'rollback' | 'variables'> | undefined,
+  ): RollbackStep[] =>
+    rowsOf(
+      (base ?? []).filter(hasRollbackContent),
+      envs.map((env) => {
+        const owner = listIn(env);
+        const entries = (owner?.rollback ?? []).filter(hasRollbackContent);
+        return { env, entries: resolveEntries(entries, env, owner?.variables) };
+      }),
+    );
+  const visit = (steps: Step[], runsIn: (env: string) => boolean): Step[] =>
+    steps.map((step) => {
+      const runs = (env: string) =>
+        runsIn(env) && shouldRenderStepForEnvironment(step, env);
+      const rollback = layOut(step.rollback, (env) =>
+        runs(env) ? mergeStepVariant(step, env) : undefined,
+      );
+      return {
+        ...step,
+        ...(rollback.length > 0 && { rollback }),
+        ...(step.sub_steps && { sub_steps: visit(step.sub_steps, runs) }),
+      };
+    });
+  const plan = operation.rollback;
+  return {
+    ...operation,
+    steps: visit(operation.steps ?? [], () => true),
+    ...(plan?.steps && {
+      rollback: {
+        ...plan,
+        steps: layOut(plan.steps, () => ({ rollback: plan.steps })),
+      },
+    }),
+  };
 }
 
 /**

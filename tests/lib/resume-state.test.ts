@@ -4,6 +4,7 @@ import {
   interruptedStepRecap,
   mayHaveRun,
   pendingReturns,
+  prerequisitesGoneTo,
   recapLines,
   recapNote,
   recordedStatusOf,
@@ -248,6 +249,25 @@ describe('resume-state: recap text', () => {
   it('says nothing was sent when the step only started', () => {
     assert.match(recapLines(base).join('\n'), /Nothing was pasted or sent/);
     assert.match(recapNote(base), /Nothing was pasted or sent/);
+  });
+});
+
+describe('prerequisitesGoneTo', () => {
+  it('lists every detour of the step since it last started, once each', () => {
+    const goto = (step: number, target: number, extra = {}) =>
+      ev('user_input', { action: 'needs_goto', step, target, ...extra });
+    const events = [
+      goto(3, 9),
+      ev('step_start', { step: 3 }),
+      goto(3, 0),
+      ev('step_start', { step: 0 }),
+      goto(3, 1),
+      goto(3, 1),
+      goto(4, 2),
+      goto(3, 7, { context: 'rollback' }),
+    ];
+    assert.deepStrictEqual(prerequisitesGoneTo(events, 3), [0, 1]);
+    assert.deepStrictEqual(prerequisitesGoneTo(events, 5), []);
   });
 });
 

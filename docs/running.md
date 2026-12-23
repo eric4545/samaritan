@@ -54,8 +54,9 @@ Pressing `[t]` fires immediately (no Enter needed) and shows a numbered picker o
 - `samaritan` **never kills** your session on exit — only the temporary capture pipe and temp file are cleaned up.
 
 **Step display in sidecar:**
-- `type: automatic` steps: Command is displayed prominently; the `command_displayed` event is written to the audit log (not `command_sent`). The report renders it as `**Command (run by operator)**`.
+- `type: automatic` steps: Command is displayed prominently.
 - `type: manual` steps: Same prompt loop as always.
+- The command of either type is written to the audit log as `command_displayed` (not `command_sent`). The report renders it as `**Command (run by operator)**`, with `⏎ Enter sent from samaritan` when `[y]` ran it, or as `**Command (shown, step skipped)**` on a step you skipped.
 - Each step is resolved with its `variants.<env>` overrides before it is shown, so the command, instruction, `[p]` paste and `[v]` verify match `generate manual --env <env>` exactly.
 - **Script-only steps** (`script:` with no inline `command`): the run loop shows `Script: <path>`, embeds the script file's content, and displays the `bash <path>` invocation to run. `[c] copy` and `[p] send to pane` operate on that `bash <path>` invocation.
 - Both types offer `[v] verify` (when `expect` is defined), `[t] attach pane`, and `[p] send to pane` (when the step has a command **or a `script`** and a pane is attached).

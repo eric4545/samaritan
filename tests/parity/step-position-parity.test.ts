@@ -4,7 +4,10 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { after, describe, it } from 'node:test';
 import { dump } from 'js-yaml';
-import { operationDocsMarkdown } from '../../src/cli/commands/generate';
+import {
+  generateConfluenceContent,
+  operationDocsMarkdown,
+} from '../../src/cli/commands/generate';
 import { depGraphOf, prepareFlatOperation } from '../../src/cli/commands/run';
 import { OperationValidator } from '../../src/cli/commands/validate';
 import { buildDryRunPlan } from '../../src/lib/dry-run-plan';
@@ -147,6 +150,7 @@ function normalize(line: string): string {
       .replace(/\b\d+\/\d+\b/g, '#/#')
       // Heading levels and the nesting a list or table row is drawn with.
       .replace(/^#{2,6} /, '## ')
+      .replace(/^h[1-6]\. /, 'h#. ')
       .replace(/(&nbsp;)+/g, '')
       // The phase icon is drawn on top-level rows only: a sub-step runs in
       // its top-level step's phase (`phase` has its own entry).
@@ -192,8 +196,8 @@ type Observation = Record<string, string[]>;
 
 /**
  * Split the lines a normalizer turned into several, and drop layout: blank
- * lines, rules between top-level steps and the header a Markdown table is
- * (re)opened with.
+ * lines, rules between top-level steps and the header a Markdown or Confluence
+ * table is (re)opened with.
  */
 const explode = (lines: string[]): string[] =>
   lines
@@ -202,7 +206,7 @@ const explode = (lines: string[]): string[] =>
       (l) =>
         l.trim() !== '' &&
         l !== '---' &&
-        !/^\| Step \|/.test(l) &&
+        !/^\|{1,2} Step \|/.test(l) &&
         !/^\|[-|]+\|$/.test(l),
     );
 
@@ -257,6 +261,7 @@ async function observe(file: string, dir: string): Promise<Observation> {
     ).split('\n');
     obs['generate docs'] = operationDocsMarkdown(op).split('\n');
     obs['ADF --env'] = adfText(generateADFString(op, META, ENV, false, dir));
+    obs.Confluence = generateConfluenceContent(op, false).split('\n');
     const { flatSteps } = prepareFlatOperation(
       withInheritedSessions(op),
       ENV,
