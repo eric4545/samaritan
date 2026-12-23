@@ -453,16 +453,17 @@ sessions:
 ```
 
 `${VAR}` in session names/keys AND in a step's `session:` reference is resolved
-against **common variables** at parse time (same scope as `foreach`; unmatched
-`${VAR}` stay literal), so a session can be derived from e.g. a ticket id. Quote
+with the run's variables (`--var` included) plus `${ENV}` in `run`/`resume` and
+`generate manual --env`; elsewhere against common variables (the rest stays
+literal). **The key IS the tmux session name**: prefer
+`"${TICKET}-${ENV}-deploy"`. Quote
 keys that start with `${`. Remote-vs-local is **config-driven, not name-driven**.
 Example: `examples/sessions-with-vars.yaml`.
 
-`run.tmux_session` is the base name of the tmux sessions: one tmux session per
-`sessions:` key, named `<base>-<key>`. Default `samaritan-${SESSION_ID}`. `${VAR}`
+`run.tmux_session` (optional) prefixes every name: `<base>-<key>`. `${VAR}`
 resolves at **run time**, with built-ins `${ENV}` / `${SESSION_ID}` /
 `${OPERATION_ID}` (user vars win), e.g. `${TICKET}-${ENV}`. An unresolved var
-stops `run`/`resume`; `validate` warns. An existing `<base>-<key>` is
+stops `run`/`resume`; `validate` warns. An existing tmux session with the name is
 **reused** untouched and never killed unless samaritan created it (so is a
 session named exactly `<base>` that has a window named after a key).
 Run in one session, confirm in another = two steps with different `session:`

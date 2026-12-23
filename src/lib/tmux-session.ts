@@ -387,6 +387,8 @@ export class TmuxSession implements CaptureBackend {
   private paneMap: Map<string, string> = new Map();
   /** Per-entry tmux sessions this run created: session key -> tmux name. */
   private ownSessions: Map<string, string> = new Map();
+  /** Per-entry tmux sessions that are the operator's. */
+  private borrowedSessions: Set<string> = new Set();
 
   /**
    * @param owned true when samaritan created this tmux session (teardown kills
@@ -402,6 +404,11 @@ export class TmuxSession implements CaptureBackend {
   /** Record a per-entry tmux session this run created (teardown kills it). */
   registerOwnSession(sessionName: string, tmuxName: string): void {
     this.ownSessions.set(sessionName, tmuxName);
+  }
+
+  /** Record an operator's session this run uses (teardown only lets it go). */
+  registerBorrowedSession(tmuxName: string): void {
+    this.borrowedSessions.add(tmuxName);
   }
 
   /** True when samaritan created the tmux session (and will kill it). */
@@ -543,6 +550,10 @@ export class TmuxSession implements CaptureBackend {
       } else {
         for (const tmuxName of this.ownSessions.values())
           killTmuxSession(tmuxName);
+        for (const tmuxName of this.borrowedSessions)
+          spawnSync('tmux', ['set-option', '-u', '-t', tmuxName, PID_OPTION], {
+            stdio: 'ignore',
+          });
         // Adopted operator session: close only samaritan's pipes (pipe-pane
         // with no command), leaving every window, pane and scrollback alive.
         for (const [name, pane] of this.paneMap) {
@@ -1024,6 +1035,8 @@ export function resolveTmuxSessionName(
 
 /** Tmux user option marking which samaritan run created a tmux session. */
 const OWNER_OPTION = '@samaritan_owner';
+/** Tmux user option: pid of the samaritan run using the session right now. */
+const PID_OPTION = '@samaritan_pid';
 
 function tmuxHasSession(tmuxName: string): boolean {
   try {
@@ -1037,13 +1050,31 @@ function tmuxHasSession(tmuxName: string): boolean {
   }
 }
 
-function tmuxSessionOwner(tmuxName: string): string {
-  const r = spawnSync(
-    'tmux',
-    ['show-options', '-t', tmuxName, '-qv', OWNER_OPTION],
-    { stdio: 'pipe' },
-  );
+function tmuxSessionOption(tmuxName: string, option: string): string {
+  const r = spawnSync('tmux', ['show-options', '-t', tmuxName, '-qv', option], {
+    stdio: 'pipe',
+  });
   return r.status === 0 ? (r.stdout?.toString() ?? '').trim() : '';
+}
+
+function tmuxSessionOwner(tmuxName: string): string {
+  return tmuxSessionOption(tmuxName, OWNER_OPTION);
+}
+
+/**
+ * Why an existing tmux session must not be used, if so: it is the terminal
+ * samaritan runs in (commands would be typed into samaritan), or another run
+ * that is still going uses it (tmux allows one capture per pane, and two runs
+ * would send commands to the same place).
+ */
+function sessionInUse(tmuxName: string): string | undefined {
+  const pane = paneFormat(`=${tmuxName}:`, '#{pane_id}');
+  if (process.env.TMUX && pane && pane === process.env.TMUX_PANE)
+    return `tmux session "${tmuxName}" is the one samaritan runs in; start samaritan in another terminal tab`;
+  const pid = Number(tmuxSessionOption(tmuxName, PID_OPTION));
+  if (pid > 0 && pid !== process.pid && isProcessAlive(pid))
+    return `tmux session "${tmuxName}" is used by another samaritan run (pid ${pid}); finish that run first, or use another session name`;
+  return undefined;
 }
 
 /**
@@ -1103,19 +1134,20 @@ export interface BootstrapResult {
 }
 
 /**
- * The tmux session name of each `sessions:` key: `<base>-<key>`. Two keys that
+ * The tmux session name of each `sessions:` key: the key itself, or
+ * `<base>-<key>` with a base (`run.tmux_session`). Two keys that
  * sanitize to the same name (`db.a`, `db_a`) get a numbered suffix, so one
  * never lands in the other's session. Same input, same names: `resume` finds
  * the sessions again.
  */
 export function tmuxSessionNames(
-  base: string,
+  base: string | undefined,
   keys: string[],
 ): Map<string, string> {
   const names = new Map<string, string>();
   const used = new Set<string>();
   for (const key of keys) {
-    const wanted = `${base}-${sanitizeSessionName(key)}`;
+    const wanted = [base, sanitizeSessionName(key)].filter(Boolean).join('-');
     let name = wanted;
     for (let n = 2; used.has(name); n++) name = `${wanted}_${n}`;
     used.add(name);
@@ -1125,8 +1157,8 @@ export function tmuxSessionNames(
 }
 
 /**
- * Bring up one tmux SESSION per `sessions:` key, named `<tmuxName>-<key>`
- * (`tmuxName` is the resolved `run.tmux_session`), so the operator can keep
+ * Bring up one tmux SESSION per `sessions:` key, named after the key, or
+ * `<tmuxName>-<key>` when `run.tmux_session` (`tmuxName`, resolved) is set, so the operator can keep
  * each one open in its own terminal tab: no tmux window or pane to switch.
  *
  * - No such tmux session -> create it, tag it with the run's id
@@ -1147,7 +1179,7 @@ export async function bootstrapSessions(
   sessionId: string,
   sessions: Record<string, SessionConfig>,
   {
-    tmuxName = `samaritan-${sessionId}`,
+    tmuxName: base,
     promptPattern,
   }: { tmuxName?: string; promptPattern?: string } = {},
 ): Promise<BootstrapResult> {
@@ -1161,6 +1193,8 @@ export async function bootstrapSessions(
       }
     }
   }
+  // Without a base this only finds a run paused by an older version.
+  const tmuxName = base ?? `samaritan-${sessionId}`;
   const existing: Map<string, string> = tmuxHasSession(tmuxName)
     ? listWindowPanes(tmuxName)
     : new Map();
@@ -1174,7 +1208,13 @@ export async function bootstrapSessions(
   const adopted: string[] = [];
   const created: string[] = [];
   const kept: string[] = [];
-  const names = tmuxSessionNames(tmuxName, Object.keys(sessions));
+  const names = tmuxSessionNames(base, Object.keys(sessions));
+  if (!reused) {
+    for (const name of names.values()) {
+      const problem = tmuxHasSession(name) ? sessionInUse(name) : undefined;
+      if (problem) throw new Error(problem);
+    }
+  }
   const targets = new Map<string, string>();
   const opened: Array<{ name: string; pane: string; config: SessionConfig }> =
     [];
@@ -1205,7 +1245,17 @@ export async function bootstrapSessions(
     const ours = reused
       ? owned
       : isNew || tmuxSessionOwner(ownName) === sessionId;
-    if (!reused && ours) tmuxSession.registerOwnSession(name, ownName);
+    if (!reused) {
+      if (ours) tmuxSession.registerOwnSession(name, ownName);
+      else tmuxSession.registerBorrowedSession(ownName);
+      spawnSync('tmux', [
+        'set-option',
+        '-t',
+        ownName,
+        PID_OPTION,
+        String(process.pid),
+      ]);
+    }
     if (isNew) created.push(name);
     else adopted.push(name);
     if (!isNew && !ours) kept.push(name);

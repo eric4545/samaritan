@@ -104,6 +104,7 @@ import {
   type ReportFormat,
   renderReport,
 } from '../../lib/report-generator';
+import { resolveSessionNames } from '../../lib/resolve-session-names';
 import {
   type InterruptedStepRecap,
   insertedDetour,
@@ -692,7 +693,7 @@ class OperationRunner {
     console.log(`🚀 Starting operation: ${absFile}`);
     console.log(`🎯 Target environment: ${targetEnv}`);
 
-    const operation = await this.parseOperationFile(absFile, options.group);
+    let operation = await this.parseOperationFile(absFile, options.group);
     if (operation.group) console.log(`👥 Group: ${operation.group}`);
 
     const environment = operation.environments.find(
@@ -724,12 +725,16 @@ class OperationRunner {
     // Before the condition check: an answer can define a variable an `if:`
     // reads.
     await this.promptForMissingVariables(
-      operation,
+      // `${ENV}` in a session name is built in: never asked for.
+      resolveSessionNames(operation, targetEnv, resolvedVars),
       targetEnv,
       resolvedVars,
       executionMode,
       options,
     );
+
+    // After the questions: an answer can be part of a session name.
+    operation = resolveSessionNames(operation, targetEnv, resolvedVars);
 
     // A dry run reports condition errors with the other validate findings.
     if (!options.dryRun) {
@@ -1045,9 +1050,10 @@ class OperationRunner {
 
     // Same group as the original run: the step list (and so every recorded
     // step index) depends on it.
-    const operation = await this.parseOperationFile(
-      session.operation_file,
-      session.group,
+    const operation = resolveSessionNames(
+      await this.parseOperationFile(session.operation_file, session.group),
+      session.environment,
+      session.variables || {},
     );
     const resumeMode: ExecutionMode =
       (session.mode as ExecutionMode | undefined) ?? 'sidecar';
@@ -1280,8 +1286,8 @@ class OperationRunner {
   /**
    * Choose the run's capture backend (shared by `run` and `resume`):
    * - sidecar + `--attach <pane>` → pipe the operator's own pane;
-   * - `sessions:` → bootstrap one tmux session per entry, named
-   *   `<run.tmux_session>-<key>` (reusing what already exists);
+   * - `sessions:` → bootstrap one tmux session per entry, named after it
+   *   (`<run.tmux_session>-<key>` when that is set; reusing what already exists);
    * - neither → prompt-only (`[t]` can attach a pane mid-run).
    * Never throws: a tmux failure falls back to prompt-only mode.
    */
@@ -1329,15 +1335,14 @@ class OperationRunner {
     if (operation.sessions && Object.keys(operation.sessions).length > 0) {
       console.log('🖥️  Bootstrapping tmux sessions...');
       try {
-        const tmuxName = resolveTmuxSessionName(
-          operation.run?.tmux_session,
-          opts.vars,
-          {
-            sessionId: opts.sessionId,
-            env: opts.env,
-            operationId: operation.id,
-          },
-        );
+        // Without `run.tmux_session` a session's name IS its tmux session.
+        const tmuxName = operation.run?.tmux_session
+          ? resolveTmuxSessionName(operation.run.tmux_session, opts.vars, {
+              sessionId: opts.sessionId,
+              env: opts.env,
+              operationId: operation.id,
+            })
+          : undefined;
         const boot = await bootstrapSessions(
           opts.sessionId,
           operation.sessions,
@@ -1468,10 +1473,7 @@ class OperationRunner {
       Object.keys(operation.sessions ?? {}).length > 0 &&
       !sidecarAttachTarget(mode, options.attach)
     ) {
-      for (const name of listUnresolvedTmuxSessionVars(
-        operation.run?.tmux_session,
-        vars,
-      ))
+      for (const name of unresolvedTmuxNames(operation, vars).missing)
         if (!missing.includes(name)) missing.push(name);
     }
     if (missing.length === 0) return;
@@ -5474,7 +5476,9 @@ class OperationRunner {
     }
     // Sessions are inherited once, here, for everything a run reads: the
     // flat steps, `[r]`, `[g]` (plan + aggregated step rollbacks) and resume.
-    return withInheritedSessions(await parseOperationForGroup(filePath, group));
+    return withInheritedSessions(
+      await parseOperationForGroup(filePath, group, { keepSessionNames: true }),
+    );
   }
 
   private parseVariables(variableStrings: string[]): Record<string, any> {
@@ -5744,7 +5748,35 @@ function sidecarAttachTarget(
 }
 
 /**
- * Throw when `run.tmux_session` references a `${VAR}` this run can't resolve
+ * `${VAR}` names the run's tmux sessions still need: in `run.tmux_session` and
+ * in the `sessions:` names. `where` is the first setting that needs one.
+ */
+function unresolvedTmuxNames(
+  operation: Operation,
+  vars: Record<string, any>,
+): { missing: string[]; where: string } {
+  const template = operation.run?.tmux_session;
+  const sources: Array<[string, string]> = [
+    ...(template
+      ? [[`run.tmux_session "${template}"`, template] as [string, string]]
+      : []),
+    ...Object.keys(operation.sessions ?? {}).map((name): [string, string] => [
+      `sessions: "${name}"`,
+      name,
+    ]),
+  ];
+  let where = '';
+  const missing = new Set<string>();
+  for (const [label, text] of sources) {
+    const names = listUnresolvedTmuxSessionVars(text, vars);
+    if (names.length > 0) where ||= label;
+    for (const name of names) missing.add(name);
+  }
+  return { missing: [...missing], where };
+}
+
+/**
+ * Throw when `run.tmux_session` or a `sessions:` name references a `${VAR}` this run can't resolve
  * — but only when the run will actually bootstrap `sessions:` (not when an
  * attached pane replaces them).
  */
@@ -5755,13 +5787,10 @@ export function assertTmuxSessionResolvable(
 ): void {
   const hasSessions = Object.keys(operation.sessions ?? {}).length > 0;
   if (!hasSessions || attachTarget) return;
-  const missing = listUnresolvedTmuxSessionVars(
-    operation.run?.tmux_session,
-    vars,
-  );
+  const { missing, where } = unresolvedTmuxNames(operation, vars);
   if (missing.length > 0) {
     throw new Error(
-      `run.tmux_session "${operation.run?.tmux_session}" references undefined variable(s): ${missing.join(', ')}\n` +
+      `${where} references undefined variable(s): ${missing.join(', ')}\n` +
         `  Define them in variables: / common_variables:, or pass --var ${missing[0]}=<value>.`,
     );
   }

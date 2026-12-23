@@ -62,10 +62,9 @@ export interface RunConfig {
   auto_send?: boolean;
   auto_exec?: boolean;
   /**
-   * Base name of the tmux sessions, one per `sessions:` key (`<base>-<key>`),
+   * Optional prefix of the tmux session names (`<prefix>-<sessions: key>`),
    * `${VAR}`-resolved at run time (built-ins `${SESSION_ID}`/`${ENV}`/
-   * `${OPERATION_ID}`). One that already exists is reused. Default
-   * `samaritan-${SESSION_ID}`.
+   * `${OPERATION_ID}`). Without it the key is the name.
    */
   tmux_session?: string;
   /** `sessions:` key used by steps (and rollback steps) with no `session:`. */

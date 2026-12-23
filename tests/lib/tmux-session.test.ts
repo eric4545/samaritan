@@ -969,6 +969,16 @@ describe('sessionHintLines: one terminal tab per session', () => {
 });
 
 describe('tmuxSessionNames', () => {
+  it('is the key itself without a base', () => {
+    assert.deepStrictEqual(
+      [...tmuxSessionNames(undefined, ['OPS-0000-staging-web', 'db.a'])],
+      [
+        ['OPS-0000-staging-web', 'OPS-0000-staging-web'],
+        ['db.a', 'db_a'],
+      ],
+    );
+  });
+
   it('is <base>-<key>, and never one name for two keys', () => {
     assert.deepStrictEqual(
       [...tmuxSessionNames('ops', ['web', 'db.a', 'db_a'])],
@@ -1036,7 +1046,7 @@ describe('bootstrapSessions — real tmux', () => {
             'list-panes',
             '-a',
             '-f',
-            '#{m:samaritan-*,#{session_name}}',
+            '#{!=:#{session_name},keepalive}',
             '-F',
             '#{pane_id} #{pane_pipe} #{session_name}',
           ],
@@ -1044,10 +1054,7 @@ describe('bootstrapSessions — real tmux', () => {
         ).stdout.trim();
         assert.deepStrictEqual(
           listed.split('\n').sort(),
-          [
-            `${panes[0]} 1 samaritan-${id}-web`,
-            `${panes[1]} 1 samaritan-${id}-db_primary`,
-          ].sort(),
+          [`${panes[0]} 1 web`, `${panes[1]} 1 db_primary`].sort(),
         );
         assert.match(session.describeTarget('db.primary'), /:db_primary\.1$/);
 
@@ -1152,6 +1159,48 @@ describe('bootstrapSessions — real tmux', () => {
         assert.deepStrictEqual(list(), ['ops', 'ops-a', 'ops-b']);
         assert.match(first.tmux.describeTarget('a'), /pane ops-a:/);
         assert.match(first.tmux.describeTarget('b'), /pane ops-b:/);
+
+        // Another run that is still going uses `ops-a`: refused, and nothing
+        // is opened. Once that run is gone, it is free.
+        const busy = (pid: number) =>
+          spawnSync('tmux', [
+            'set-option',
+            '-t',
+            'ops-a',
+            '@samaritan_pid',
+            String(pid),
+          ]);
+        busy(process.ppid);
+        await assert.rejects(
+          open(),
+          /"ops-a" is used by another samaritan run/,
+        );
+        busy(2 ** 30);
+
+        // The terminal samaritan itself runs in is refused too.
+        const own = spawnSync(
+          'tmux',
+          [
+            'display-message',
+            '-p',
+            '-t',
+            '=ops-a:',
+            '#{socket_path} #{pane_id}',
+          ],
+          { encoding: 'utf8' },
+        )
+          .stdout.trim()
+          .split(' ');
+        const savedPane = process.env.TMUX_PANE;
+        process.env.TMUX = `${own[0]},1,0`;
+        process.env.TMUX_PANE = own[1];
+        try {
+          await assert.rejects(open(), /"ops-a" is the one samaritan runs in/);
+        } finally {
+          delete process.env.TMUX;
+          if (savedPane === undefined) delete process.env.TMUX_PANE;
+          else process.env.TMUX_PANE = savedPane;
+        }
 
         // The same run again (resume after Ctrl+C): `b` is still its own.
         const again = await open();

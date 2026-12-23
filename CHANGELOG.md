@@ -7,14 +7,17 @@ All notable changes to this project are documented here. This project follows
 
 ### Changed
 
-- **Each `sessions:` entry is its own tmux session.** They used to be windows
-  of one tmux session, so seeing two of them meant switching tmux windows. Now
-  samaritan opens `samaritan-<id>-<name>` (or `<run.tmux_session>-<name>`) per
-  entry and prints a `tmux attach` command for each: one terminal tab per
-  session. A session of that name you already have open is reused and never
-  killed. One tmux session with a window per entry that you prepared yourself
-  still works. New example: `examples/confirm-in-second-session.yaml` (run in
-  one session, confirm in another).
+- **A name under `sessions:` is the tmux session.** The entries used to be
+  windows of one tmux session called `samaritan-<id>`, so seeing two of them
+  meant switching tmux windows. Now each entry is a tmux session with exactly
+  that name, and samaritan prints a `tmux attach` command for each: one
+  terminal tab per session. `${ENV}` and `--var` now work in the names
+  (`"${TICKET}-${ENV}-deploy"`). A session you already have open is reused and
+  never killed; one that another live run uses, or that samaritan itself runs
+  in, is refused. `run.tmux_session` is now an optional prefix, and one tmux
+  session with a window per entry that you prepared yourself still works.
+  New example: `examples/confirm-in-second-session.yaml` (run in one session,
+  confirm in another).
 
 ### Added
 

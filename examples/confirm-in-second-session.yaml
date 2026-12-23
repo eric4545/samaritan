@@ -1,20 +1,27 @@
 # Run in one session, confirm in another
 #
 # A step runs in one session and `expect` checks only that session's output.
-# To change something in session `a` and check it from session `b`, use two
-# steps. samaritan opens one tmux session per entry and prints a `tmux attach`
+# To change something in one session and check it from another, use two steps.
+#
+# A name under `sessions:` IS the tmux session name. With `--env staging` these
+# are `OPS-0000-staging-deploy` and `OPS-0000-staging-monitor`. samaritan opens
+# them (or uses the ones you already have open) and prints a `tmux attach`
 # command for each: open each one in its own terminal tab.
 #
 # Usage:
 #   samaritan run examples/confirm-in-second-session.yaml --env staging
+#   samaritan run examples/confirm-in-second-session.yaml --env staging --var TICKET=OPS-1
 
 name: Confirm In Second Session Example
 version: 1.0.0
-description: Restarts web-server from session a and confirms it from session b.
+description: Restarts web-server in one tmux session and confirms it from another.
+
+common_variables:
+  TICKET: OPS-0000
 
 sessions:
-  a: {}
-  b: {}
+  "${TICKET}-${ENV}-deploy": {}
+  "${TICKET}-${ENV}-monitor": {}
 
 environments:
   - name: staging
@@ -25,16 +32,16 @@ environments:
 steps:
   - name: Restart web-server
     type: automatic
-    session: a
+    session: ${TICKET}-${ENV}-deploy
     command: kubectl rollout restart deployment/web-server -n ${NAMESPACE}
     expect:
       contains: restarted
     rollback:
       - command: kubectl rollout undo deployment/web-server -n ${NAMESPACE}
 
-  - name: Confirm the rollout from session b
+  - name: Confirm the rollout from the monitor session
     type: automatic
-    session: b
+    session: ${TICKET}-${ENV}-monitor
     command: kubectl rollout status deployment/web-server -n ${NAMESPACE} --timeout=120s
     expect:
       contains: successfully rolled out

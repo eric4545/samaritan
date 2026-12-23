@@ -342,13 +342,10 @@ describe('sidecar e2e (real tmux)', () => {
         // header (which paints first) — reaching here proves ${TAG} resolved.
         await d.waitFor('built v1 E2E_BUILD_OK', { timeoutMs: 15_000 });
 
-        // A spawned samaritan-* session must now exist on the tmux server.
+        // `sessions: work` is now the tmux session `work`.
+        const spawned = 'work';
         const during = TmuxDriver.listSessions();
-        const spawned = during.find((s) => s.startsWith('samaritan-'));
-        assert.ok(
-          spawned,
-          `bootstrap must spawn a samaritan-* session; saw: ${during.join(', ')}`,
-        );
+        assert.ok(during.includes(spawned), `saw: ${during.join(', ')}`);
 
         // Paste the command into the spawned pane; wait until it lands there
         // (no fixed sleep). [p] pastes WITHOUT a trailing newline, so it is not
@@ -377,14 +374,13 @@ describe('sidecar e2e (real tmux)', () => {
 
         // Teardown must kill the spawned session (poll briefly for exit).
         const left = await TmuxDriver.waitUntil(
-          () =>
-            TmuxDriver.listSessions().filter((s) => s.startsWith('samaritan-')),
+          () => TmuxDriver.listSessions().filter((s) => s === spawned),
           (sessions) => sessions.length === 0,
         );
         assert.deepStrictEqual(
           left,
           [],
-          'teardown must kill the spawned samaritan-* session',
+          'teardown must kill the spawned session',
         );
       } finally {
         d.kill();
@@ -476,13 +472,9 @@ describe('sidecar e2e (real tmux)', () => {
         await d.waitFor('Bootstrapping tmux sessions', { timeoutMs: 40_000 });
         await d.waitFor('substep v1 E2E_SUBSTEP_OK', { timeoutMs: 20_000 });
         // One tmux session per `sessions:` entry.
-        const spawned = (key: string) =>
-          TmuxDriver.listSessions().find(
-            (s) => s.startsWith('samaritan-') && s.endsWith(`-${key}`),
-          );
-        const appPane = spawned('app');
-        const firstPane = spawned('first');
-        assert.ok(appPane && firstPane, 'one tmux session per entry');
+        const [appPane, firstPane] = ['app', 'first'];
+        for (const name of [appPane, firstPane])
+          assert.ok(TmuxDriver.listSessions().includes(name), name);
 
         // The sub-step has no `session:`; it inherits `app` from its parent,
         // so [p] pastes into the app window (before: the first, active one).
@@ -526,21 +518,23 @@ describe('sidecar e2e (real tmux)', () => {
     async () => {
       const ws = workspace('e2e-two-sessions.yaml');
       const d = TmuxDriver.create();
+      // `sessions:` holds the exact tmux names; --var changes the ticket.
+      const ticket = `OPS-${process.pid}`;
       const find = (key: string): string => {
-        const name = TmuxDriver.listSessions().find(
-          (s) => s.startsWith('samaritan-') && s.endsWith(`-${key}`),
-        );
-        assert.ok(name, `a tmux session for ${key}`);
+        const name = `${ticket}-staging-${key}`;
+        assert.ok(TmuxDriver.listSessions().includes(name), name);
         return name;
       };
       try {
-        d.type(launch(ws.dir, `run ${ws.op} --env staging`));
+        d.type(
+          launch(ws.dir, `run ${ws.op} --env staging --var TICKET=${ticket}`),
+        );
         await d.waitFor('Open each one in its own terminal tab', {
           timeoutMs: 40_000,
         });
         await d.waitFor('! paste + run', { timeoutMs: 20_000 });
-        await d.waitFor(`a: tmux attach -t ${find('a')}`);
-        await d.waitFor(`b: tmux attach -t ${find('b')}`);
+        await d.waitFor(`${find('a')}: tmux attach -t ${find('a')}`);
+        await d.waitFor(`${find('b')}: tmux attach -t ${find('b')}`);
         d.key('!');
         await d.waitFor(/^E2E_RUN_IN_A$/m, { pane: find('a') });
         await d.waitFor('Finished.', { timeoutMs: 15_000 });
@@ -572,15 +566,14 @@ describe('sidecar e2e (real tmux)', () => {
         const report = readReport(ws.dir);
         assert.match(
           report,
-          /## Step 1: Run in a\n\n[^\n]*\*\*Session\*\*: a /,
+          /## Step 1: Run in a\n\n[^\n]*\*\*Session\*\*: OPS-\d+-staging-a /,
         );
         assert.match(
           report,
-          /## Step 2: Confirm in b\n\n[^\n]*\*\*Session\*\*: b /,
+          /## Step 2: Confirm in b\n\n[^\n]*\*\*Session\*\*: OPS-\d+-staging-b /,
         );
         const left = await TmuxDriver.waitUntil(
-          () =>
-            TmuxDriver.listSessions().filter((s) => s.startsWith('samaritan-')),
+          () => TmuxDriver.listSessions().filter((s) => s.startsWith(ticket)),
           (sessions) => sessions.length === 0,
         );
         assert.deepStrictEqual(left, [], 'both sessions are closed at the end');
@@ -602,13 +595,9 @@ describe('sidecar e2e (real tmux)', () => {
         await d.waitFor('Bootstrapping tmux sessions', { timeoutMs: 40_000 });
         await d.waitFor('deploy E2E_RBS_DEPLOY', { timeoutMs: 20_000 });
         // One tmux session per `sessions:` entry.
-        const spawned = (key: string) =>
-          TmuxDriver.listSessions().find(
-            (s) => s.startsWith('samaritan-') && s.endsWith(`-${key}`),
-          );
-        const appPane = spawned('app');
-        const firstPane = spawned('first');
-        assert.ok(appPane && firstPane, 'one tmux session per entry');
+        const [appPane, firstPane] = ['app', 'first'];
+        for (const name of [appPane, firstPane])
+          assert.ok(TmuxDriver.listSessions().includes(name), name);
 
         // The rollback entry sets no `session:`; it inherits `app` from its
         // step. Before, the sidecar rollback bar offered no [p] at all.
@@ -1072,7 +1061,7 @@ describe('sidecar e2e (real tmux)', () => {
       const ws = workspace('e2e-sessions-local.yaml');
       const d = TmuxDriver.create({ split: true });
       const spawned = (): string[] =>
-        TmuxDriver.listSessions().filter((s) => s.startsWith('samaritan-'));
+        TmuxDriver.listSessions().filter((s) => s === 'work');
       try {
         const work = d.work as string;
         d.type(launch(ws.dir, `run ${ws.op} --env staging --attach ${work}`));

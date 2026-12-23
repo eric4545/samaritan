@@ -206,6 +206,7 @@ export const FIXTURES = {
 
   // Sessions / execution engine
   withSessions: 'tests/fixtures/operations/features/with-sessions.yaml',
+  twoSessions: 'tests/fixtures/operations/features/e2e-two-sessions.yaml',
   tmuxSessionName:
     'tests/fixtures/operations/features/e2e-tmux-session-name.yaml',
   withCaptureExpect:

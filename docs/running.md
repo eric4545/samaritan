@@ -34,7 +34,7 @@ Pressing `[t]` fires immediately (no Enter needed) and shows a numbered picker o
 
 | Scenario | What happens |
 |---|---|
-| `sessions:` defined in YAML | Samaritan bootstraps (or [reuses](#tmux-session-name-and-reuse)) one tmux session per entry, `samaritan-<id>-<name>` (`run.tmux_session` changes the part before `-<name>`), and prints how to open each one (see below) |
+| `sessions:` defined in YAML | Samaritan bootstraps (or [reuses](#tmux-session-name-and-reuse)) one tmux session per entry, with exactly that name, and prints how to open each one (see below) |
 | `--attach <target>` flag | Samaritan attaches a pipe-pane capture to your existing pane without touching your session |
 | No sessions, no `--attach` | Prompt-only mode; `[v]` will indicate that you need `[t]` to attach a pane first |
 
@@ -43,8 +43,8 @@ Pressing `[t]` fires immediately (no Enter needed) and shows a numbered picker o
 
   ```
   Open each one in its own terminal tab:
-    web: tmux attach -t samaritan-<id>-web
-    db: tmux attach -t samaritan-<id>-db
+    OPS-0000-staging-web: tmux attach -t OPS-0000-staging-web
+    OPS-0000-staging-db: tmux attach -t OPS-0000-staging-db
   ```
 
   These do not work in a terminal that is already inside tmux (tmux refuses: `sessions should be nested with care`). When samaritan itself runs inside tmux it also prints `tmux split-window -h "TMUX= tmux attach -t …"` for each, which opens the session beside samaritan.
@@ -71,8 +71,8 @@ Pressing `[t]` fires immediately (no Enter needed) and shows a numbered picker o
 
 ```
 samaritan run deployment-with-sessions.yaml --env production
-  1. Creates one tmux session per sessions: entry (samaritan-<id>-<name>, or
-     <run.tmux_session>-<name>), or reuses an existing one with that name
+  1. Creates one tmux session per sessions: entry, with the entry's name, or
+     reuses an existing one with that name
   2. Connects each one (local or SSH)
   3. Starts pipe-pane background capture on every pane
   4. Launches the interactive TUI in the current terminal
@@ -631,8 +631,8 @@ sessions:
 
 **`env`.** When samaritan spawns the sessions, it sets each session's `env` in that pane's shell, after the `ssh` connect, so on the host the steps run on: one ` export NAME='value'` line per entry. Values are literal (single-quoted: no `$` expansion, no command substitution), and the leading space keeps the line out of shell history where `HISTCONTROL` ignores space-prefixed lines. The line is still visible in the pane, so keep secrets out of `env`. With `--attach` nothing is spawned and nothing is set: samaritan names the variables it did not set (`⚠️ Their env is NOT set in this pane: KUBECONFIG`), so export them yourself. (Before, `env` was ignored everywhere: `KUBECONFIG` was empty in the pane.)
 
-**Variable names.** `${VAR}` in a session name is resolved against common variables, so sessions can be
-derived from, say, a ticket id instead of hardcoding. Quote keys that start with `${`:
+**Variable names.** `${VAR}` in a session name is resolved with the run's variables (`--var` included), and
+`${ENV}` is the target environment. A variable nothing defines is asked for when the run starts. Quote keys that start with `${`:
 
 ```yaml
 common_variables:
@@ -736,42 +736,48 @@ Full example: `examples/confirm-in-second-session.yaml`.
 
 ## tmux session name and reuse
 
-By default each `sessions:` entry gets a throwaway tmux session called `samaritan-<run id>-<name>`.
-`run.tmux_session` replaces the `samaritan-<run id>` part with a name you choose. Put the environment in it so that, with staging and production
-both open, a staging command can never land in a production pane:
+A name under `sessions:` **is** the tmux session name. Put the ticket and the environment in it, so a staging
+command can never land in a production session:
 
 ```yaml
 common_variables:
   TICKET: OPS-0000
 
 sessions:
-  remote: {}
-  local: {}
+  "${TICKET}-${ENV}-deploy": {}     # → tmux session OPS-0000-staging-deploy
+  "${TICKET}-${ENV}-monitor": {}    # → tmux session OPS-0000-staging-monitor
 
-run:
-  tmux_session: ${TICKET}-${ENV}   # → OPS-0000-staging-remote, OPS-0000-staging-local
-  default_session: remote          # steps without session: run here
+steps:
+  - name: Restart web-server
+    type: automatic
+    session: ${TICKET}-${ENV}-deploy
+    command: kubectl rollout restart deployment/web-server
 ```
 
-`${VAR}` resolves **at run time** against the run's variables (including `--var`), plus these built-ins.
-Your own variable of the same name wins:
+`${VAR}` uses the run's variables (including `--var TICKET=…`) plus these built-ins. Your own variable of the
+same name wins:
 
 | Built-in | Value |
 |---|---|
 | `${ENV}` | target environment (`--env`) |
-| `${SESSION_ID}` | the run id (the default is `samaritan-${SESSION_ID}`) |
 | `${OPERATION_ID}` | the operation id |
 
 A variable that can't be resolved stops `run`/`resume` before anything starts, because a wrong name could
 pick the wrong session. `validate` warns about it for each environment. Characters tmux doesn't allow
-(`.`, `:`, spaces) become `_`.
+(`.`, `:`, spaces) become `_`. A manual for one environment (`--env`) shows the resolved name; one manual for
+several environments keeps `${ENV}`.
 
-**Reusing existing sessions.** Samaritan looks for each `<tmux_session>-<name>` first:
+**`run.tmux_session` (optional)** puts the same prefix on every name, so steps can use short ones: with
+`tmux_session: ${TICKET}-${ENV}` and `sessions: { deploy: {} }`, the tmux session is `OPS-0000-staging-deploy`
+and a step says `session: deploy`. You do not need it when the names above are written in full.
+
+**Reusing existing sessions.** Samaritan looks for each name first:
 
 | tmux session | What Samaritan does |
 |---|---|
 | Already exists | **Uses it as-is.** It types nothing into it, not even `ssh`, because it is yours and already connected |
 | Does not exist | Creates it (and runs `ssh` if the entry has `host:`) |
+| Another run that is still going uses it, or samaritan itself runs in it | Refuses it, says why, and sends nothing to any session |
 | When the run ends | Closes Samaritan's capture pipes. **Never kills** a session it didn't create |
 
 New sessions are opened together, and the run starts once each one shows a shell prompt (any prompt; at most 10 seconds). When a login asks for a password or a host key, samaritan says which session is waiting (`🔑 Session db is waiting for you to log in`) and does not type that session's `env` into the question: answer it there, then set the variables it lists.
@@ -779,13 +785,13 @@ New sessions are opened together, and the run starts once each one shows a shell
 So you can open and connect the sessions yourself first, one per terminal tab, then run:
 
 ```bash
-tmux new -s OPS-0000-staging-remote   # tab 1, then ssh in yourself
-tmux new -s OPS-0000-staging-local    # tab 2
+tmux new -s OPS-0000-staging-deploy    # tab 1, then ssh in yourself
+tmux new -s OPS-0000-staging-monitor   # tab 2
 samaritan run op.yaml --env staging   # tab 3
 ```
 
-One tmux session with a window per entry also still works: when a tmux session named exactly
-`OPS-0000-staging` has a window named after an entry, samaritan uses its windows (and adds a missing one there)
+One tmux session with a window per entry also still works: when the tmux session named by
+`run.tmux_session` has a window named after an entry, samaritan uses its windows (and adds a missing one there)
 instead of separate sessions.
 
 A session Samaritan creates is tagged with the run id (tmux option `@samaritan_owner`). After a `Ctrl+C`,

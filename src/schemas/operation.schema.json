@@ -147,7 +147,7 @@
     },
     "sessions": {
       "type": "object",
-      "description": "Named tmux sessions for execution engine (map of session name -> config). ${VAR} in a session name/key is resolved against common variables, so sessions can be derived from e.g. a ticket id.",
+      "description": "The tmux sessions steps run in (map of tmux session name -> config). The key is the tmux session name: an existing session with that name is reused, else one is opened. ${VAR} in it resolves with the run's variables plus ${ENV} (target environment), e.g. ${TICKET}-${ENV}-deploy.",
       "additionalProperties": {
         "type": "object",
         "properties": {
@@ -182,7 +182,7 @@
         "tmux_session": {
           "type": "string",
           "minLength": 1,
-          "description": "Base name of the tmux sessions opened for sessions:, one tmux session per key, named <tmux_session>-<key>. ${VAR} resolves at run time against the run's variables plus built-ins ${SESSION_ID}, ${ENV} (target environment) and ${OPERATION_ID}, e.g. ${TICKET}-${ENV}. A tmux session that already has one of those names is reused as-is and never killed on teardown. A tmux session named exactly <tmux_session> that has a window named after a key is reused too: its windows are adopted and missing ones added there. Default: samaritan-${SESSION_ID}."
+          "description": "Optional prefix for the tmux session names: each sessions: key is then opened as <tmux_session>-<key>. Without it the key is the whole name. ${VAR} resolves at run time against the run's variables plus built-ins ${SESSION_ID}, ${ENV} (target environment) and ${OPERATION_ID}, e.g. ${TICKET}-${ENV}. A tmux session that already has one of those names is reused as-is and never killed on teardown. A tmux session named exactly <tmux_session> that has a window named after a key is reused too: its windows are adopted and missing ones added there."
         },
         "default_session": {
           "type": "string",

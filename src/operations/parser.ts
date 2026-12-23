@@ -54,6 +54,12 @@ export interface ParseOptions {
    * join the common variables. Without it every step is kept.
    */
   group?: string;
+  /**
+   * Leave `${VAR}` in session names alone. `run`/`resume` resolve them with
+   * the run's own variables (`resolveSessionNames`): resolved here, against
+   * common variables, a `--var` could no longer change the name.
+   */
+  keepSessionNames?: boolean;
 }
 
 /**
@@ -1689,7 +1695,8 @@ export async function parseOperation(
 
   // Resolve ${VAR} in every step's `session` reference so it lines up with the
   // resolved `sessions:` keys (same commonVariables scope as normalizeSessions).
-  resolveSessionReferences(steps, commonVariables);
+  const sessionScope = options.keepSessionNames ? {} : commonVariables;
+  resolveSessionReferences(steps, sessionScope);
 
   // Construct full operation
   const operation: Operation = {
@@ -1706,7 +1713,7 @@ export async function parseOperation(
     tags: rawOperation.tags || [],
     emergency: Boolean(rawOperation.emergency),
     overview: rawOperation.overview,
-    sessions: normalizeSessions(rawOperation.sessions, commonVariables),
+    sessions: normalizeSessions(rawOperation.sessions, sessionScope),
     run: rawOperation.run,
     environments,
     groups: groups.length > 0 ? groups : undefined,
@@ -1745,8 +1752,9 @@ export async function parseOperation(
 export async function parseOperationForGroup(
   filePath: string,
   group?: string,
+  options: Omit<ParseOptions, 'group'> = {},
 ): Promise<Operation> {
-  const operation = await parseOperation(filePath, { group });
+  const operation = await parseOperation(filePath, { ...options, group });
   if (!group && operation.groups && operation.groups.length > 0) {
     throw new OperationParseError(
       `This operation defines groups (${operation.groups

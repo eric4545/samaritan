@@ -928,15 +928,20 @@ closure; falls back to `cleanTerminalOutput(rawSlice)`.
 `resume`: sidecar `--attach` ?? `savedAttach` (`session.attach_target`) →
 `attachSidecarPane` and NO `sessions:` spawn; else `sessions:` → `bootstrapSessions`.
 The name comes from `resolveTmuxSessionName(run.tmux_session, vars, {sessionId,
-env, operationId})` (default `samaritan-${SESSION_ID}`, sanitized). Before a
+env, operationId})` (only when set; else the key). Before a
 session record exists, `assertTmuxSessionResolvable` throws on an unresolved
 `${VAR}`. `bootstrapSessions` returns `{ tmux, reused, adopted, created, kept, targets, waitingForLogin }`.
-**One tmux SESSION per key** (`tmuxSessionNames`: `<base>-<key>`, numbered on a
+**One tmux SESSION per key** (`tmuxSessionNames`: the key itself, or
+`<run.tmux_session>-<key>`; numbered on a
 sanitize collision): operators who only know tmux sessions open one terminal tab
 each (`sessionHintLines`). `reused` = a session named exactly `<base>` already has a
 window named after a key (operator-prepared, or a run from an older version):
 then its windows are used, as before. A bare `<base>` without such a window is
-ignored.
+ignored. Session names resolve in ONE place, `resolveSessionNames`
+(`run`, `resume`, single-env manuals): `run`/`resume` parse with
+`keepSessionNames`, else a common variable is baked in and `--var` cannot change
+the name. `sessionInUse` refuses samaritan's own terminal and a session whose
+`@samaritan_pid` is another live process, before anything is opened.
 It opens every one first, then waits for all of them together
 (`waitForFreshPane` → `freshPaneStatus`, pure: cursor row left of the cursor,
 a known prompt still for 150 ms, any other row still for 400 ms / 1.5 s over

@@ -15,6 +15,7 @@ import { createGenerationMetadata } from '../../lib/git-metadata';
 import { buildEffectiveRollback } from '../../lib/global-rollback';
 import { indexToLetters } from '../../lib/letter-sequence';
 import { groupByPhase } from '../../lib/phase-grouping';
+import { resolveSessionNames } from '../../lib/resolve-session-names';
 import {
   hasRollbackContent,
   rollbackEntryIn,
@@ -496,6 +497,13 @@ class DocumentationGenerator {
     if (minimalEnv)
       options = { ...options, env: minimalEnv, resolveVars: true };
     const targetEnv = getTargetEnvironment(options);
+    // One environment: `${ENV}` in a session name is known.
+    if (targetEnv)
+      operation = resolveSessionNames(
+        operation,
+        targetEnv,
+        operation.variables?.[targetEnv] ?? {},
+      );
     if (options.resolveVars) {
       operation = resolveOperationVariablesForManual(
         this.injectBuiltinVariables(operation),
