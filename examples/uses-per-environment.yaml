@@ -26,8 +26,10 @@ steps:
       BUCKET: ${BUCKET}
 
   # dev and staging only. The production-only checksum step shares no
-  # environment with this list, so this import does not add it.
+  # environment with this list, so this import does not add it. `validate`
+  # points that out; the comment below says it is meant.
   - uses: ./templates/upload-artifact.yaml
+    # samaritan-lint-disable-next-line flow/uses-leaves-out
     when: [dev, staging]
     with:
       BUCKET: ${BUCKET}

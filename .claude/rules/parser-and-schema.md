@@ -135,15 +135,24 @@ iterate its output unchanged. Fixtures: `global-rollback-substeps.yaml`,
 
 ## `when:` on a `uses:` entry (`import-scope.ts`)
 
-`applyImportScope` (both `uses:` branches) merges the entry's `when:` into each
-expanded step with `intersectWhen`. **`when: []` means EVERY environment**, so
-an empty intersection must never be stored: the step is dropped, like one of
-another group. The step's own list is kept as `authoredWhen` on its
-`StepSource` (`authoredWhenOf`), and each entry is recorded on the operation
-(`getUsesImports`, non-enumerable) with its ignored keys and left-out steps:
-that is all lint can see of an entry after expansion. A new key that acts on a
-`uses:` entry goes in `IMPORT_KEYS`, else `compat/unused-field` reports it.
-Tests: `tests/operations/uses-when.test.ts`.
+Two phases. `importSteps` (both `uses:` branches) records the entry and puts its
+list on each expanded step as `importScopes`; `applyImportScopes` runs once on
+the finished tree, after `foreach`, and intersects. Never intersect at the
+`uses:` itself: `when: ["${T}"]` under a loop has no value yet, and a `[dev]`
+step was dropped from every item.
+
+**`when: []` means EVERY environment**, so an empty intersection must never be
+stored: the step is dropped, like one of another group. For the same reason a
+malformed or empty list on an entry in an imported file, which the schema never
+sees, throws (`malformedImportWhen`, after `with:` substitution).
+
+`importScopeErrors`: an undeclared name on an entry of the operation's own file
+is a parse error (like an unknown group), in a shared file only
+`flow/when-undeclared`; an unfilled `${VAR}` is an error in both. The step's own
+list is kept as `authoredWhen` on its `StepSource`, and each entry on the
+operation (`getUsesImports`, non-enumerable): that is all lint can see of an
+entry. A new key that acts on a `uses:` entry goes in `IMPORT_KEYS`, else
+`compat/unused-field` reports it. Tests: `tests/operations/uses-when.test.ts`.
 
 ## Per-step provenance (`step-source.ts`) — keep it on every step you build
 

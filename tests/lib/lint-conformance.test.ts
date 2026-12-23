@@ -296,7 +296,7 @@ steps:
     type: manual
     command: echo ok
 `,
-  'flow/uses-never-runs': `name: x
+  'flow/uses-leaves-out': `name: x
 version: 1.0.0
 description: x
 environments: [{ name: dev }, { name: staging }]

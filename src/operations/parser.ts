@@ -32,8 +32,10 @@ import {
 } from '../validation/schema-validator';
 import { EnvironmentLoader } from './environment-loader';
 import {
-  ignoredImportKeys,
-  scopeImportedSteps,
+  applyImportScopes,
+  importScopeErrors,
+  malformedImportWhen,
+  recordImport,
   setUsesImports,
   type UsesImport,
 } from './import-scope';
@@ -808,24 +810,33 @@ async function expandUsesEntry<T>(
 }
 
 /**
- * Apply the import entry's own `when:` to the steps it produced and record
- * the entry. Shared by the step and the rollback path, like expandUsesEntry.
+ * Expand a `uses:` entry and record it with its `when:` (import-scope.ts).
+ * Shared by the step and the rollback path, like expandUsesEntry.
  */
-function applyImportScope<T extends Step | RollbackStep>(
+async function importSteps<T extends Step | RollbackStep>(
   entry: any,
-  imported: T[],
+  fieldPath: string,
   path: (string | number)[],
   importContext: ImportContext,
-): T[] {
-  const when = Array.isArray(entry.when) ? entry.when : undefined;
-  const { steps, leftOut } = scopeImportedSteps(imported, when);
-  importContext.usesImports.push({
-    uses: entry.uses,
-    source: { file: importContext.sourceFile, path },
-    when,
-    ignoredKeys: ignoredImportKeys(entry),
-    total: imported.length,
-    leftOut,
+  resolveNested: Parameters<typeof expandUsesEntry<T>>[3],
+): Promise<T[]> {
+  const malformed = malformedImportWhen(entry);
+  if (malformed)
+    throw new OperationParseError(malformed, [
+      {
+        field: `${fieldPath}.when`,
+        message: `${malformed}, in ${importContext.sourceFile}`,
+      },
+    ]);
+  const steps = await expandUsesEntry<T>(
+    entry,
+    fieldPath,
+    importContext,
+    resolveNested,
+  );
+  recordImport(importContext.usesImports, entry, steps, {
+    file: importContext.sourceFile,
+    path,
   });
   return steps;
 }
@@ -885,17 +896,13 @@ async function resolveStepReferences(
       // load + with: merge + required-var validation + substitution) is shared
       // with the rollback path via expandUsesEntry(); only the recursion callback
       // differs (normal steps here, rollback steps in resolveRollbackReferences).
-      const expandedSteps = applyImportScope(
+      const expandedSteps = await importSteps<Step>(
         stepData,
-        await expandUsesEntry<Step>(
-          stepData,
-          `steps[${i}]`,
-          importContext,
-          (substitutedSteps, ctx, path) =>
-            resolveStepReferences(substitutedSteps, ctx, path),
-        ),
+        `steps[${i}]`,
         [...basePath, i],
         importContext,
+        (substitutedSteps, ctx, path) =>
+          resolveStepReferences(substitutedSteps, ctx, path),
       );
 
       // Tag every expanded step with one group id for this `uses:` block so
@@ -1068,17 +1075,13 @@ async function resolveRollbackReferences(
       // Expand the referenced file, then run its steps back through THIS
       // resolver so they become normalized, foreach-expanded RollbackSteps
       // (and nested uses: inside the imported file are handled recursively).
-      const imported = applyImportScope(
+      const imported = await importSteps<RollbackStep>(
         entry,
-        await expandUsesEntry<RollbackStep>(
-          entry,
-          entryField,
-          importContext,
-          (substitutedSteps, ctx, path) =>
-            resolveRollbackReferences(substitutedSteps, ctx, contextVars, path),
-        ),
+        entryField,
         entryPath,
         importContext,
+        (substitutedSteps, ctx, path) =>
+          resolveRollbackReferences(substitutedSteps, ctx, contextVars, path),
       );
       stampUsesScope(imported);
       resolved.push(...imported);
@@ -1630,9 +1633,9 @@ export async function parseOperation(
   // Process steps
   if (rawOperation.steps && Array.isArray(rawOperation.steps)) {
     try {
-      const regularSteps = await resolveStepReferences(
-        rawOperation.steps,
-        importContext,
+      const regularSteps = applyImportScopes(
+        await resolveStepReferences(rawOperation.steps, importContext),
+        importContext.usesImports,
       );
       // `phase` groups the TOP-LEVEL steps (default `flight`). A sub-step
       // keeps only what its author wrote, so `validate` can tell an authored
@@ -1661,10 +1664,13 @@ export async function parseOperation(
   if (rawOperation.rollback && Array.isArray(rawOperation.rollback.steps)) {
     try {
       operationRollbackSteps = inheritRollbackVariables(
-        await resolveRollbackReferences(
-          rawOperation.rollback.steps,
-          importContext,
-          commonVariables,
+        applyImportScopes(
+          await resolveRollbackReferences(
+            rawOperation.rollback.steps,
+            importContext,
+            commonVariables,
+          ),
+          importContext.usesImports,
         ),
       );
     } catch (error) {
@@ -1678,6 +1684,14 @@ export async function parseOperation(
       }
     }
   }
+
+  errors.push(
+    ...importScopeErrors(
+      importContext.usesImports,
+      resolve(filePath),
+      environments.map((env) => env.name),
+    ),
+  );
 
   // Process operation dependencies if present
   if (rawOperation.needs && Array.isArray(rawOperation.needs)) {

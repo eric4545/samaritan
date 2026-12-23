@@ -192,9 +192,11 @@ sub-steps) and, where it matters, once per environment, using `when:`:
   `environments:` (a typo such as `prod` for `production`). A step whose
   `when:` names only undeclared environments runs nowhere; every manual shows
   it as a one-line "not in this environment" entry.
-  On a `uses:` entry it is reported once, at the entry.
-- `flow/uses-never-runs`: a `uses:` entry whose `when:` shares no environment
-  with any step of the file, so the import adds nothing.
+  On a `uses:` entry of the operation file it is an error in every command;
+  this rule reports the ones in shared files.
+- `flow/uses-leaves-out`: a `uses:` entry whose `when:` shares no environment
+  with a step of the file, so that step is not added, or that leaves no step
+  running in a declared environment.
 - `flow/mutate-without-verify` and `flow/no-rollback-on-mutate` (tier 3): a
   step that changes state (`kubectl apply`, `aws … create-`, `git push`,
   `systemctl restart`, …) with no check on it or the next step, or with no

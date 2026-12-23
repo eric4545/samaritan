@@ -320,14 +320,18 @@ const whenUndeclared: OperationRule = {
       const message = problem(authoredWhenOf(info.step), 'step runs');
       if (message) hits.push(hit(info, message, 'when'));
     }
+    // Only entries in a shared file get here: in the operation's own file an
+    // undeclared name stops the parse (`importScopeErrors`).
     for (const entry of getUsesImports(ctx.operation)) {
-      const message = problem(entry.when, 'imported steps run');
-      if (message)
-        hits.push({
-          message: `${importLabel(entry)}: ${message}`,
-          source: entry.source,
-          field: 'when',
-        });
+      for (const when of entry.whens) {
+        const message = problem(when, 'imported steps run');
+        if (message)
+          hits.push({
+            message: `${importLabel(entry)}: ${message}`,
+            source: entry.source,
+            field: 'when',
+          });
+      }
       // Steps the import left out are not in `ctx.all`.
       for (const step of entry.leftOut) {
         const own = problem(step.when, 'step runs');
@@ -343,31 +347,40 @@ const whenUndeclared: OperationRule = {
   },
 };
 
-const usesNeverRuns: OperationRule = {
+const usesLeavesOut: OperationRule = {
   kind: 'operation',
-  id: 'flow/uses-never-runs',
+  id: 'flow/uses-leaves-out',
   tier: 1,
   defaultSeverity: 'warning',
   inValidate: 'warning',
   description:
-    'A `uses:` entry whose `when:` shares no environment with any step of the file: the import adds nothing.',
+    'A `uses:` entry whose `when:` shares no environment with a step of the file: that step is not added (and takes no step number). Also an import none of whose steps run in a declared environment. Say it is meant with a disable comment, or split the file.',
   check: (ctx) => {
     const declared = new Set(
       (ctx.operation.environments ?? []).map((e) => e.name),
     );
-    return getUsesImports(ctx.operation)
-      .filter(
-        (entry) =>
-          entry.total > 0 &&
-          entry.leftOut.length === entry.total &&
-          // Only undeclared names: `flow/when-undeclared` says so already.
-          entry.when?.some((env) => declared.has(env)),
-      )
-      .map((entry) => ({
-        message: `${importLabel(entry)}: \`when: [${entry.when?.join(', ')}]\` shares no environment with the file's steps (${[...new Set(entry.leftOut.flatMap((s) => s.when ?? []))].join(', ')}), so the import adds no step`,
-        source: entry.source,
-        field: 'when',
-      }));
+    return getUsesImports(ctx.operation).flatMap((entry) => {
+      const total = entry.kept.length + entry.leftOut.length;
+      const runs = entry.kept.some((when) => when.some((e) => declared.has(e)));
+      if (total === 0 || (runs && entry.leftOut.length === 0)) return [];
+      const when = [...new Set(entry.whens.flat())].join(', ');
+      const names = [
+        ...new Set(
+          entry.leftOut.map(
+            (s) => `"${s.name ?? '(unnamed)'}" (${(s.when ?? []).join(', ')})`,
+          ),
+        ),
+      ].join(', ');
+      return [
+        {
+          message: runs
+            ? `${importLabel(entry)}: \`when: [${when}]\` leaves out ${names}: no environment in common, so it is not added and later steps move up`
+            : `${importLabel(entry)}: \`when: [${when}]\` leaves no step that runs in a declared environment${names ? ` (left out: ${names})` : ''}`,
+          source: entry.source,
+          field: 'when',
+        },
+      ];
+    });
   },
 };
 
@@ -1838,7 +1851,7 @@ export const FLOW_RULES: OperationRule[] = [
   captureGroupOob,
   sessionUndeclared,
   whenUndeclared,
-  usesNeverRuns,
+  usesLeavesOut,
   mutateWithoutVerify,
   readWithoutVerify,
   duplicateCommand,

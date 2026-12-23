@@ -49,7 +49,9 @@ steps:
 ```
 
 - It is combined with the `when:` a step in the file already has: an environment must be in both lists. An import can narrow what the file allows, never widen it.
-- A step that shares no environment with the import is not added (it takes no step number). `validate` and `lint` warn when that leaves nothing of the file (`flow/uses-never-runs`), and report a name that is not under `environments:` (`flow/when-undeclared`).
+- A step that shares no environment with the import is not added: it takes no step number, and a `needs:` on it is an error. `validate` and `lint` name each one (`flow/uses-leaves-out`); add a `# samaritan-lint-disable-next-line flow/uses-leaves-out` comment above `when:` when it is meant.
+- A name that is not under `environments:` is an error in every command, like an unknown group. In a shared file it is a warning (`flow/when-undeclared`): that file may serve another operation that declares it.
+- An empty list, or a `with:` value that is not a name or a list of names, is an error. A loop variable works (`when: ${TARGET}` inside a `foreach` step's `sub_steps:`); a `common_variables:` or environment variable is not filled in here and is an error.
 - It works the same on rollback entries, inside `sub_steps:`, in nested files, and together with `groups:`.
 
 `uses:`, `with:`, `when:` and `groups:` are the only keys that act on the import; `name:` and `description:` are labels. Any other key there, such as `if:`, `needs:` or `pic:`, changes nothing, and `validate` warns about it (`compat/unused-field`). Set those on the steps in the file, or on a step (or rollback entry) that holds the import in its `sub_steps:`.

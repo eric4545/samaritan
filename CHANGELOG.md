@@ -5,20 +5,28 @@ All notable changes to this project are documented here. This project follows
 
 ## [Unreleased]
 
+### Behavior change (next release: minor)
+
+- **`when:` on a `uses:` entry now takes effect.** It was accepted and passed
+  `validate`, then ignored: steps imported with `when: [dev, staging]` were in
+  the production manual and run. If a runbook has one, check it before you
+  upgrade:
+  - The listed environments keep the imported steps and rollback entries, the
+    others lose them.
+  - An imported step whose own `when:` shares no environment with it is not
+    added, so later step numbers move up and a `needs:` on it is an error.
+    `validate` names each such step (`flow/uses-leaves-out`).
+  - A name that is not under `environments:`, an empty list and a malformed
+    value are errors in every command, so a typo cannot remove steps silently.
+
 ### Added
 
-- **`when:` on a `uses:` entry.** From a feature request, reproduced first:
-  the key was accepted and passed `validate`, then dropped, so steps imported
-  with `when: [dev, staging]` were in the production manual and run. It now
-  scopes the whole import, on steps, sub-steps and rollback entries. It is
-  intersected with each imported step's own `when:` (an import narrows, never
-  widens); a step left with no environment is not added. Example:
-  `examples/uses-per-environment.yaml`.
-  - A runbook that already has a `when:` there changes: the listed
-    environments keep the steps, the others lose them. An empty or malformed
-    list is a schema error, as on a plain step.
-  - `flow/when-undeclared` checks the entry too, and the new
-    `flow/uses-never-runs` warns when an import adds no step.
+- **`when:` on a `uses:` entry** scopes the whole import (see "Behavior
+  change" above), on steps, sub-steps and rollback entries. It is intersected
+  with each imported step's own `when:`: an import narrows, never widens.
+  Example: `examples/uses-per-environment.yaml`.
+  - New lint rule `flow/uses-leaves-out` (a `validate` warning) names each step
+    an import leaves out.
   - `compat/unused-field` warns about keys on a `uses:` entry that do nothing
     (`if`, `needs`, `pic`, a typo such as `wehn`).
 

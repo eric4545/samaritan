@@ -307,16 +307,185 @@ describe('intersectWhen', () => {
   });
 });
 
+describe('a when: that cannot be right stops every command', () => {
+  const CLI = join(process.cwd(), 'node_modules/.bin/tsx');
+  const INDEX = join(process.cwd(), 'src/cli/index.ts');
+  const cli = (...args: string[]) =>
+    spawnSync(CLI, [INDEX, ...args], { encoding: 'utf8', timeout: 60_000 });
+  const UNDECLARED = 'steps:\n  - uses: ./frag.yaml\n    when: [dev, prod]\n';
+
+  it('validate exits 1 on an undeclared environment, --strict or not', () => {
+    const file = write(UNDECLARED);
+    for (const args of [[], ['--strict']]) {
+      const result = cli('validate', file, ...args);
+      assert.equal(result.status, 1, result.stdout);
+      assert.match(
+        result.stdout + result.stderr,
+        /names 'prod', not declared under `environments:`/,
+      );
+    }
+  });
+
+  it('generate and run refuse it too', () => {
+    const file = write(UNDECLARED);
+    for (const args of [
+      ['generate', 'manual', file],
+      ['run', file, '--env', 'dev'],
+    ])
+      assert.notEqual(cli(...args).status, 0, args.join(' '));
+  });
+
+  it('validate exits 0 with a warning when a step is left out', () => {
+    const result = cli(
+      'validate',
+      write('steps:\n  - uses: ./frag.yaml\n    when: dev\n'),
+    );
+    assert.equal(result.status, 0, result.stdout);
+    assert.match(result.stdout, /flow\/uses-leaves-out.*"Checksum"/);
+  });
+
+  it('names an outer typo that an inner import would hide', async () => {
+    await assert.rejects(
+      parse('steps:\n  - uses: ./outer.yaml\n    when: prod\n', {
+        'outer.yaml': '- uses: ./prod.yaml\n  when: dev\n',
+        'prod.yaml': '- name: P\n  when: production\n  command: echo p\n',
+      }),
+      (e: { errors?: { message: string }[] }) =>
+        /names 'prod'/.test(e.errors?.[0].message ?? ''),
+    );
+  });
+
+  it('checks a list in an imported file, after with: is filled in', async () => {
+    const files = {
+      'nested.yaml': 'steps:\n  - uses: ./frag.yaml\n    when: ${WHEN}\n',
+    };
+    const withWhen = (value: string) =>
+      parse(
+        `steps:\n  - uses: ./nested.yaml\n    with: { WHEN: ${value} }\n`,
+        files,
+      );
+    for (const bad of ['[]', '5', 'true', '{ a: 1 }', '[1]', '""', '[""]'])
+      await assert.rejects(withWhen(bad), /validation failed|when/i, bad);
+    for (const good of ['[dev, staging]', 'dev'])
+      assert.equal((await withWhen(good)).steps[0].when?.[0], 'dev');
+    await assert.rejects(
+      parse('steps:\n  - uses: ./empty.yaml\n', {
+        'empty.yaml': '- uses: ./frag.yaml\n  when: []\n',
+      }),
+    );
+  });
+
+  it('a ${VAR} nothing fills in is an error', async () => {
+    await assert.rejects(
+      parse(
+        'common_variables: { ENVS: dev }\nsteps:\n  - uses: ./frag.yaml\n    when: ${ENVS}\n',
+      ),
+      (e: { errors?: { message: string }[] }) =>
+        /still holds '\$\{ENVS\}'/.test(e.errors?.[0].message ?? ''),
+    );
+  });
+});
+
+describe('when: on a uses: entry under a foreach', () => {
+  const LOOP = 'foreach: { var: T, values: [dev, production] }';
+
+  it('is compared after the loop variable has its value', async () => {
+    // Compared earlier, `[production]` and `["${T}"]` share nothing and the
+    // checksum step was gone from both items.
+    const op = await parse(`steps:
+  - name: Target
+    ${LOOP}
+    sub_steps:
+      - uses: ./frag.yaml
+        when: ["\${T}"]
+`);
+    assert.deepEqual(scopes(op.steps[0].sub_steps), [['Upload', ['dev']]]);
+    assert.deepEqual(scopes(op.steps[1].sub_steps), [
+      ['Upload', ['production']],
+      ['Checksum', ['production']],
+    ]);
+    assert.ok(!JSON.stringify(op).includes('importScopes'));
+  });
+
+  it('also in a rollback', async () => {
+    const op = await parse(`steps:
+  - name: S
+    command: echo s
+    rollback:
+      - name: Undo
+        ${LOOP}
+        sub_steps:
+          - uses: ./frag.yaml
+            when: \${T}
+`);
+    assert.deepEqual(
+      op.steps[0].rollback?.map((r) => scopes(r.sub_steps)),
+      [
+        [['Upload', ['dev']]],
+        [
+          ['Upload', ['production']],
+          ['Checksum', ['production']],
+        ],
+      ],
+    );
+  });
+
+  it('a loop value that is no environment is an error', async () => {
+    await assert.rejects(
+      parse(`steps:
+  - name: Target
+    foreach: { var: T, values: [dev, prod] }
+    sub_steps:
+      - uses: ./frag.yaml
+        when: \${T}
+`),
+    );
+  });
+});
+
+describe('variants on an imported step', () => {
+  it('apply only where the import lets the step run', async () => {
+    const op = await parse(
+      'steps:\n  - uses: ./var.yaml\n    when: [dev, production]\n',
+      {
+        'var.yaml': `- name: V
+  command: echo base
+  variants:
+    staging: { command: echo staging-only }
+    production:
+      command: echo prod-only
+      rollback:
+        - uses: ./frag.yaml
+          when: production
+`,
+      },
+    );
+    assert.match(
+      generateManualWithMetadata(op),
+      /V.*\| `echo base` \| — \| `echo prod-only` \|/,
+    );
+    const staging = generateSingleEnvManual(op, 'staging');
+    assert.ok(!staging.includes('echo'), staging);
+    const production = generateSingleEnvManual(op, 'production');
+    assert.ok(production.includes('echo prod-only'));
+    assert.ok(production.includes('echo checksum'));
+  });
+});
+
 describe('lint on a uses: entry', () => {
-  it('reports an undeclared environment once, on the entry', async () => {
+  it('an undeclared name in a shared file is a finding, not an error', async () => {
+    // The file may serve another operation that declares `qa`.
     const found = await lint(
-      write('steps:\n  - uses: ./frag.yaml\n    when: [dev, stagin]\n'),
+      write('steps:\n  - uses: ./outer.yaml\n', {
+        'outer.yaml': '- uses: ./plain.yaml\n  when: [dev, qa]\n',
+        'plain.yaml': '- name: P\n  command: echo p\n',
+      }),
     );
     assert.deepEqual(
       found.map((f) => [f.id, f.at]),
-      [['flow/when-undeclared', '7:5']],
+      [['flow/when-undeclared', '2:3']],
     );
-    assert.match(found[0].message, /names 'stagin'/);
+    assert.match(found[0].message, /names 'qa'/);
   });
 
   it('still reports a bad name in the file that the import filtered away', async () => {
@@ -334,15 +503,46 @@ describe('lint on a uses: entry', () => {
     assert.match(messages, /"Dropped".*'prod'/);
   });
 
-  it('warns when the import adds no step at all', async () => {
+  it('names each step an import leaves out, and only then', async () => {
+    const leavesOut = async (body: string, files?: Record<string, string>) =>
+      (await lint(write(body, files)))
+        .filter((f) => f.id === 'flow/uses-leaves-out')
+        .map((f) => f.message);
+    const [partial] = await leavesOut(
+      'steps:\n  - uses: ./frag.yaml\n    when: [dev, staging]\n',
+    );
+    assert.match(partial, /leaves out "Checksum" \(production\)/);
+    const prod = {
+      'prod.yaml': '- name: P\n  when: production\n  command: echo p\n',
+    };
+    const [all] = await leavesOut(
+      'steps:\n  - uses: ./prod.yaml\n    when: dev\n',
+      prod,
+    );
+    assert.match(all, /leaves no step that runs/);
+    assert.deepEqual(
+      await leavesOut(
+        'steps:\n  - uses: ./prod.yaml\n    when: production\n',
+        prod,
+      ),
+      [],
+    );
+  });
+
+  it('sees that a kept step runs in no declared environment', async () => {
+    // [dev, qa] and [qa] share `qa`, which this operation does not have.
     const found = await lint(
-      write('steps:\n  - uses: ./prod.yaml\n    when: dev\n', {
-        'prod.yaml': '- name: P\n  when: production\n  command: echo p\n',
+      write('steps:\n  - uses: ./outer.yaml\n', {
+        'outer.yaml': '- uses: ./qa.yaml\n  when: [dev, qa]\n',
+        'qa.yaml': '- name: Q\n  when: qa\n  command: echo q\n',
       }),
     );
-    assert.deepEqual(
-      found.map((f) => f.id),
-      ['flow/uses-never-runs'],
+    assert.ok(
+      found.some(
+        (f) =>
+          f.id === 'flow/uses-leaves-out' && /leaves no step/.test(f.message),
+      ),
+      JSON.stringify(found),
     );
   });
 

@@ -112,8 +112,10 @@ warning). A sub-step runs only where every step around it runs.
 
 `when:` on a `uses:` entry (steps, `sub_steps`, rollback entries) scopes the
 whole import. It is intersected with each imported step's own `when:`; a step
-sharing no environment is not added (no number), and an import that adds
-nothing is `flow/uses-never-runs`. Only `with`, `when` and `groups` act on a
+sharing no environment is not added (no number; warning
+`flow/uses-leaves-out`). An undeclared name there is an ERROR in the operation
+file (a warning in a shared file), as is an empty or malformed list; a loop
+variable is allowed. Only `with`, `when` and `groups` act on a
 `uses:` entry (`name` / `description` are labels): `if`, `needs`, `pic`, … there
 do nothing (`compat/unused-field`). Example:
 `examples/uses-per-environment.yaml`.
