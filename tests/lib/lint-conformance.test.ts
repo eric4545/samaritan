@@ -1,7 +1,7 @@
 import assert from 'node:assert';
 import { mkdtempSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { describe, it } from 'node:test';
 import { defaultLintConfig, type LintConfig } from '../../src/lib/lint/config';
 import { lintOperation } from '../../src/lib/lint/engine';
@@ -296,6 +296,14 @@ steps:
     type: manual
     command: echo ok
 `,
+  'flow/uses-leaves-out': `name: x
+version: 1.0.0
+description: x
+environments: [{ name: dev }, { name: staging }]
+steps:
+  - uses: ./fragment.yaml
+    when: dev
+`,
   'compat/common-variables': `name: x
 version: 1.0.0
 description: x
@@ -388,6 +396,11 @@ describe('rule conformance: every registered rule has a sample that fires', () =
         'op.yaml',
       );
       writeFileSync(file, yaml);
+      // For a sample with a `uses:` entry.
+      writeFileSync(
+        join(dirname(file), 'fragment.yaml'),
+        '- name: F\n  when: staging\n  command: echo f\n',
+      );
       const findings = lintOperation(await parseOperation(file), {
         operationFile: file,
         config: ALL,

@@ -37,6 +37,27 @@ steps:
     with: { NAMESPACE: production }
 ```
 
+### Import for some environments only (`when:`)
+
+`when:` on a `uses:` entry applies to every step of the file, so one shared file can serve every environment in one place and some of them in another:
+
+```yaml
+steps:
+  - uses: ./templates/upload-artifact.yaml     # every environment
+  - uses: ./templates/upload-artifact.yaml     # dev and staging only
+    when: [dev, staging]
+```
+
+- It is combined with the `when:` a step in the file already has: an environment must be in both lists. An import can narrow what the file allows, never widen it.
+- A step that shares no environment with the import is not added: it takes no step number, and a `needs:` on it is an error. `validate` and `lint` name each one (`flow/uses-leaves-out`); add a `# samaritan-lint-disable-next-line flow/uses-leaves-out` comment above `when:` when it is meant.
+- A name that is not under `environments:` is an error in every command, like an unknown group. In a shared file it is a warning (`flow/when-undeclared`): that file may serve another operation that declares it.
+- An empty list, or a `with:` value that is not a name or a list of names, is an error. A loop variable works (`when: ${TARGET}` inside a `foreach` step's `sub_steps:`); a `common_variables:` or environment variable is not filled in here and is an error.
+- It works the same on rollback entries, inside `sub_steps:`, in nested files, and together with `groups:`.
+
+`uses:`, `with:`, `when:` and `groups:` are the only keys that act on the import; `name:` and `description:` are labels. Any other key there, such as `if:`, `needs:` or `pic:`, changes nothing, and `validate` warns about it (`compat/unused-field`). Set those on the steps in the file, or on a step (or rollback entry) that holds the import in its `sub_steps:`.
+
+See `examples/uses-per-environment.yaml`.
+
 ### Writing Reusable Step Files
 
 Step files can be a bare step array or a full operation file:

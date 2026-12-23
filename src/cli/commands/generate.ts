@@ -33,6 +33,7 @@ import {
 import { isStepInScope, outOfScopeNote } from '../../lib/step-scope';
 import { flattenStepTree, timelineSteps } from '../../lib/step-walk';
 import { formatTimelineForDisplay } from '../../lib/timeline-format';
+import { withInheritedWhen } from '../../lib/when-inheritance';
 import { generateADFString } from '../../manuals/adf-generator';
 import {
   generateManualWithMetadata,
@@ -1104,8 +1105,11 @@ export function generateConfluenceContent(
   targetEnvironment?: string,
   operationDir?: string,
 ): string {
-  // A sub-step with no `session:` shows its nearest ancestor's.
-  const operation = withRollbackPerEnv(withInheritedSessions(authored));
+  // A sub-step with no `session:` shows its nearest ancestor's, and has a
+  // cell only in the columns every step around it has one in.
+  const operation = withRollbackPerEnv(
+    withInheritedWhen(withInheritedSessions(authored)),
+  );
   // Filter environments if specified
   let environments = operation.environments;
   if (targetEnvironment) {

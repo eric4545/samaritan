@@ -6,7 +6,7 @@
  *
  * - A step written as a bare command string is a `manual` step named after
  *   the command's first line: `- kubectl get pods`.
- * - A step object without `type:` is `manual` (a `uses:` entry is left alone).
+ * - A step object without `type:` is `manual` (a `uses:` entry gets no type).
  * - `when:` may name one environment as a plain string: `when: production`.
  * - A rollback entry written as a bare command string is `{ command }`.
  */
@@ -36,7 +36,7 @@ export function expandStepShorthand(entry: unknown): any {
     return entry;
   }
   const step = entry as Record<string, unknown>;
-  if (step.uses !== undefined) return step;
+  if (step.uses !== undefined) return whenAsList(step);
   return whenAsList(
     step.type === undefined ? { ...step, type: 'manual' } : step,
   );

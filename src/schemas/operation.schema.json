@@ -221,6 +221,17 @@
                 "type": "object",
                 "description": "Variables to pass to the included file (all ${VAR} placeholders must be provided)"
               },
+              "when": {
+                "description": "Import the file's steps only for these environments. Combined with each step's own `when:` (an environment must be in both). One environment may be written as a plain name (`when: production`).",
+                "oneOf": [
+                  {
+                    "type": "array",
+                    "items": { "type": "string", "minLength": 1 },
+                    "minItems": 1
+                  },
+                  { "type": "string", "minLength": 1 }
+                ]
+              },
               "groups": {
                 "type": "array",
                 "items": { "type": "string", "minLength": 1 },

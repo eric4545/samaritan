@@ -244,7 +244,7 @@ export function buildStepInfos(
       );
     }
   };
-  /** A variant's rollback list is raw YAML: give its entries their paths. */
+  /** Give a variant's rollback entries their paths, unless the parser did. */
   const stampRaw = (
     steps: AnyStep[] | undefined,
     file: string,
@@ -252,7 +252,8 @@ export function buildStepInfos(
   ) => {
     (steps ?? []).forEach((step, k) => {
       if (!step || typeof step !== 'object') return;
-      setStepSource(step, { file, path: [...path, k] });
+      if (!getStepSource(step))
+        setStepSource(step, { file, path: [...path, k] });
       stampRaw(step.sub_steps, file, [...path, k, 'sub_steps']);
     });
   };
@@ -497,7 +498,8 @@ export function lintOperation(
   };
 
   const locate = (hit: RuleHit): SourceLocation | undefined => {
-    const source = hit.step ? getStepSource(hit.step) : undefined;
+    const source =
+      hit.source ?? (hit.step ? getStepSource(hit.step) : undefined);
     if (source) {
       return index.locate(source.file, source.path, hit.field, hit.commandLine);
     }

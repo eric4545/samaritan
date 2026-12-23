@@ -45,6 +45,7 @@ import {
 import { isStepInScope, outOfScopeNote } from '../lib/step-scope';
 import { flattenStepTree, timelineSteps } from '../lib/step-walk';
 import { formatTimelineForDisplay } from '../lib/timeline-format';
+import { withInheritedWhen } from '../lib/when-inheritance';
 import type {
   Environment,
   Operation,
@@ -1550,8 +1551,11 @@ function generateManualContent(
   resolveVariables: boolean = false,
   operationDir?: string,
 ): string {
-  // A sub-step with no `session:` shows its nearest ancestor's.
-  const operation = withRollbackPerEnv(withInheritedSessions(authored));
+  // A sub-step with no `session:` shows its nearest ancestor's, and has a
+  // cell only in the columns every step around it has one in.
+  const operation = withRollbackPerEnv(
+    withInheritedWhen(withInheritedSessions(authored)),
+  );
   // When aggregate_step_rollbacks is on, per-step rollbacks are centralized in
   // the bottom Rollback Plan; inline blocks collapse to jump-links and the
   // duplicate Rollback Procedures section is dropped.
