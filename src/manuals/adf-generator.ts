@@ -57,6 +57,7 @@ import {
 } from '../lib/step-scope';
 import { flattenStepTree } from '../lib/step-walk';
 import { formatTimelineForDisplay } from '../lib/timeline-format';
+import { withInheritedWhen } from '../lib/when-inheritance';
 import type {
   Environment,
   Operation,
@@ -285,8 +286,11 @@ export function generateADF(
   resolveVariables?: boolean,
   operationDir?: string,
 ): object {
-  // A sub-step with no `session:` shows its nearest ancestor's.
-  const operation = withRollbackPerEnv(withInheritedSessions(authored));
+  // A sub-step with no `session:` shows its nearest ancestor's, and has a
+  // cell only in the columns every step around it has one in.
+  const operation = withRollbackPerEnv(
+    withInheritedWhen(withInheritedSessions(authored)),
+  );
   // Filter environments if specified
   let environments = operation.environments;
   if (targetEnvironment) {

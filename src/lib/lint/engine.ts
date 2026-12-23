@@ -497,7 +497,8 @@ export function lintOperation(
   };
 
   const locate = (hit: RuleHit): SourceLocation | undefined => {
-    const source = hit.step ? getStepSource(hit.step) : undefined;
+    const source =
+      hit.source ?? (hit.step ? getStepSource(hit.step) : undefined);
     if (source) {
       return index.locate(source.file, source.path, hit.field, hit.commandLine);
     }

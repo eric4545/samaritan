@@ -12,6 +12,11 @@
 export interface StepSource {
   file: string;
   path: (string | number)[];
+  /**
+   * The step's `when:` as written (`[]`: none), set once a `when:` on a
+   * `uses:` entry has narrowed the step's own list (see import-scope.ts).
+   */
+  authoredWhen?: string[];
 }
 
 const SOURCE = Symbol.for('samaritan.stepSource');
@@ -27,6 +32,13 @@ export function setStepSource(step: object, source: StepSource): void {
 
 export function getStepSource(step: object): StepSource | undefined {
   return (step as Record<symbol, StepSource | undefined>)[SOURCE];
+}
+
+/** The step's `when:` as its file says it, before any import narrowed it. */
+export function authoredWhenOf(step: {
+  when?: string[];
+}): string[] | undefined {
+  return getStepSource(step)?.authoredWhen ?? step.when;
 }
 
 /** Give `to` the same source as `from` (a copy made by spreading `from`). */

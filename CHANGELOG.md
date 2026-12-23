@@ -7,6 +7,21 @@ All notable changes to this project are documented here. This project follows
 
 ### Added
 
+- **`when:` on a `uses:` entry.** From a feature request, reproduced first:
+  the key was accepted and passed `validate`, then dropped, so steps imported
+  with `when: [dev, staging]` were in the production manual and run. It now
+  scopes the whole import, on steps, sub-steps and rollback entries. It is
+  intersected with each imported step's own `when:` (an import narrows, never
+  widens); a step left with no environment is not added. Example:
+  `examples/uses-per-environment.yaml`.
+  - A runbook that already has a `when:` there changes: the listed
+    environments keep the steps, the others lose them. An empty or malformed
+    list is a schema error, as on a plain step.
+  - `flow/when-undeclared` checks the entry too, and the new
+    `flow/uses-never-runs` warns when an import adds no step.
+  - `compat/unused-field` warns about keys on a `uses:` entry that do nothing
+    (`if`, `needs`, `pic`, a typo such as `wehn`).
+
 - **The sidecar shows how long a command has run.** The `⏳ Running…` line
   counts up in place and says how long the output has been quiet
   (`· 1m 05s · no output for 4s`), `✔  Finished.` says how long it took, and
@@ -631,6 +646,15 @@ All notable changes to this project are documented here. This project follows
   put them back in their natural order.
 
 ### Fixed
+
+- **A sub-step under a step that `when:` leaves out no longer shows its
+  command.** In the manuals with one column per environment (Markdown,
+  Confluence, ADF) a sub-step without its own `when:` printed its command in
+  the columns its parent is not in, and `diff` compared it there. The run and
+  the `--env` manuals were right already.
+- **`flow/when-undeclared` with per-environment lint config.** Under `lint
+  --env` or an `environments:` override, a declared environment outside that
+  pass was reported as undeclared.
 
 - **A parent step's own work is no longer skipped in a run.** A step with
   `sub_steps` was always taken for a section heading: its command was never

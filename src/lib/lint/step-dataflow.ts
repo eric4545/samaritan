@@ -1,4 +1,6 @@
 import type { CaptureRule, Step } from '../../models/operation';
+import { getUsesImports, type UsesImport } from '../../operations/import-scope';
+import { authoredWhenOf } from '../../operations/step-source';
 import { isSectionHeading, stepDisplayName } from '../step-walk';
 import {
   baseName,
@@ -289,6 +291,8 @@ const sessionUndeclared: OperationRule = {
   },
 };
 
+const importLabel = (entry: UsesImport): string => `uses: ${entry.uses}`;
+
 const whenUndeclared: OperationRule = {
   kind: 'operation',
   id: 'flow/when-undeclared',
@@ -298,25 +302,71 @@ const whenUndeclared: OperationRule = {
   description:
     'A `when:` that names an environment the operation does not declare under `environments:`.',
   check(ctx) {
-    const declared = new Set(ctx.environments);
+    // Every declared one: `ctx.environments` is only this config's group.
+    const declared = new Set(
+      (ctx.operation.environments ?? []).map((e) => e.name),
+    );
+    const problem = (when: string[] | undefined, what: string) => {
+      const unknown = (when ?? []).filter((env) => !declared.has(env));
+      if (unknown.length === 0) return undefined;
+      const never = unknown.length === when?.length;
+      return `\`when:\` names ${unknown.map((e) => `'${e}'`).join(', ')}, not declared under \`environments:\` (declared: ${[...declared].join(', ') || 'none'})${never ? `; the ${what} in no environment` : ''}`;
+    };
     const hits: RuleHit[] = [];
     for (const info of ctx.all) {
       // A variant repeats its base step's `when`: checked once, on the base.
       if (info.onlyEnv !== undefined) continue;
-      const unknown = (info.step.when ?? []).filter(
-        (env) => !declared.has(env),
-      );
-      if (unknown.length === 0) continue;
-      const never = unknown.length === info.step.when?.length;
-      hits.push(
-        hit(
-          info,
-          `\`when:\` names ${unknown.map((e) => `'${e}'`).join(', ')}, not declared under \`environments:\` (declared: ${[...declared].join(', ') || 'none'})${never ? '; the step runs in no environment' : ''}`,
-          'when',
-        ),
-      );
+      const message = problem(authoredWhenOf(info.step), 'step runs');
+      if (message) hits.push(hit(info, message, 'when'));
+    }
+    for (const entry of getUsesImports(ctx.operation)) {
+      const message = problem(entry.when, 'imported steps run');
+      if (message)
+        hits.push({
+          message: `${importLabel(entry)}: ${message}`,
+          source: entry.source,
+          field: 'when',
+        });
+      // Steps the import left out are not in `ctx.all`.
+      for (const step of entry.leftOut) {
+        const own = problem(step.when, 'step runs');
+        if (own)
+          hits.push({
+            message: `step "${step.name ?? '(rollback)'}": ${own}`,
+            source: step.source,
+            field: 'when',
+          });
+      }
     }
     return hits;
+  },
+};
+
+const usesNeverRuns: OperationRule = {
+  kind: 'operation',
+  id: 'flow/uses-never-runs',
+  tier: 1,
+  defaultSeverity: 'warning',
+  inValidate: 'warning',
+  description:
+    'A `uses:` entry whose `when:` shares no environment with any step of the file: the import adds nothing.',
+  check: (ctx) => {
+    const declared = new Set(
+      (ctx.operation.environments ?? []).map((e) => e.name),
+    );
+    return getUsesImports(ctx.operation)
+      .filter(
+        (entry) =>
+          entry.total > 0 &&
+          entry.leftOut.length === entry.total &&
+          // Only undeclared names: `flow/when-undeclared` says so already.
+          entry.when?.some((env) => declared.has(env)),
+      )
+      .map((entry) => ({
+        message: `${importLabel(entry)}: \`when: [${entry.when?.join(', ')}]\` shares no environment with the file's steps (${[...new Set(entry.leftOut.flatMap((s) => s.when ?? []))].join(', ')}), so the import adds no step`,
+        source: entry.source,
+        field: 'when',
+      }));
   },
 };
 
@@ -1787,6 +1837,7 @@ export const FLOW_RULES: OperationRule[] = [
   captureGroupOob,
   sessionUndeclared,
   whenUndeclared,
+  usesNeverRuns,
   mutateWithoutVerify,
   readWithoutVerify,
   duplicateCommand,

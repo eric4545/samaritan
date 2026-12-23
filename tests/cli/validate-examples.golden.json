@@ -219,6 +219,10 @@
     "valid": true,
     "errors": 0
   },
+  "examples/uses-per-environment.yaml": {
+    "valid": true,
+    "errors": 0
+  },
   "examples/uses-with-shell-guards.yaml": {
     "valid": true,
     "errors": 0

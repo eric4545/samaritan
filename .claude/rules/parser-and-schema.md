@@ -125,6 +125,18 @@ iterate its output unchanged. Fixtures: `global-rollback-substeps.yaml`,
 `aggregated-global-rollback.yaml` (the sub-step jump-link case reuses
 `nested-substep-with-rollback.yaml` with the flag set in-test).
 
+## `when:` on a `uses:` entry (`import-scope.ts`)
+
+`applyImportScope` (both `uses:` branches) merges the entry's `when:` into each
+expanded step with `intersectWhen`. **`when: []` means EVERY environment**, so
+an empty intersection must never be stored: the step is dropped, like one of
+another group. The step's own list is kept as `authoredWhen` on its
+`StepSource` (`authoredWhenOf`), and each entry is recorded on the operation
+(`getUsesImports`, non-enumerable) with its ignored keys and left-out steps:
+that is all lint can see of an entry after expansion. A new key that acts on a
+`uses:` entry goes in `IMPORT_KEYS`, else `compat/unused-field` reports it.
+Tests: `tests/operations/uses-when.test.ts`.
+
 ## Per-step provenance (`step-source.ts`) — keep it on every step you build
 
 `src/operations/step-source.ts`: the parser stamps every Step / RollbackStep

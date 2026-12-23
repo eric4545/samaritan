@@ -37,6 +37,25 @@ steps:
     with: { NAMESPACE: production }
 ```
 
+### Import for some environments only (`when:`)
+
+`when:` on a `uses:` entry applies to every step of the file, so one shared file can serve every environment in one place and some of them in another:
+
+```yaml
+steps:
+  - uses: ./templates/upload-artifact.yaml     # every environment
+  - uses: ./templates/upload-artifact.yaml     # dev and staging only
+    when: [dev, staging]
+```
+
+- It is combined with the `when:` a step in the file already has: an environment must be in both lists. An import can narrow what the file allows, never widen it.
+- A step that shares no environment with the import is not added (it takes no step number). `validate` and `lint` warn when that leaves nothing of the file (`flow/uses-never-runs`), and report a name that is not under `environments:` (`flow/when-undeclared`).
+- It works the same on rollback entries, inside `sub_steps:`, in nested files, and together with `groups:`.
+
+`uses:`, `with:`, `when:` and `groups:` are the only keys that act on the import; `name:` and `description:` are labels. Any other key there, such as `if:`, `needs:` or `pic:`, changes nothing, and `validate` warns about it (`compat/unused-field`). Set those on the steps in the file, or on a step that holds the import in its `sub_steps:`.
+
+See `examples/uses-per-environment.yaml`.
+
 ### Writing Reusable Step Files
 
 Step files can be a bare step array or a full operation file:

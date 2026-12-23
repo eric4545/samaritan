@@ -32,6 +32,11 @@ export const OPERATION_TOP_LEVEL_KEYS: readonly string[] = [
   ...PARSER_ONLY_TOP_LEVEL_KEYS,
 ];
 
+/** Every field a step may have (`steps.items.oneOf[1]`, the step object). */
+export const STEP_KEYS: readonly string[] = Object.keys(
+  operationSchema.properties.steps.items.oneOf[1].properties ?? {},
+);
+
 // Setup AJV
 const ajv = new Ajv({
   allErrors: true,

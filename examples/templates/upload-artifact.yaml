@@ -1,0 +1,16 @@
+# Shared steps with no `when:` of their own: they fit every environment. A
+# runbook that needs them in some environments only says so on its `uses:`.
+common_variables:
+  ARTIFACT: web-server.tar.gz
+steps:
+  - name: Upload ${ARTIFACT}
+    command: aws s3 cp ${ARTIFACT} s3://${BUCKET}/${ARTIFACT} --no-cli-pager
+    expect:
+      contains: upload
+    rollback:
+      - aws s3 rm s3://${BUCKET}/${ARTIFACT} --no-cli-pager
+  - name: Record the production checksum
+    when: production
+    command: sha256sum ${ARTIFACT}
+    expect:
+      matches: '^[0-9a-f]{64} '

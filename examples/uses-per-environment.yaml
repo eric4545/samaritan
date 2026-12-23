@@ -1,0 +1,48 @@
+name: Shared steps per environment
+version: 1.0.0
+description: >
+  One shared file, imported for every environment in one place and for some
+  environments in another. `when:` on the `uses:` entry applies to every step
+  of the file, together with the `when:` a step in the file already has.
+
+environments:
+  - name: dev
+    description: Development cluster
+    variables:
+      BUCKET: example-bucket-dev
+  - name: staging
+    description: Staging cluster
+    variables:
+      BUCKET: example-bucket-staging
+  - name: production
+    description: Production cluster
+    variables:
+      BUCKET: example-bucket-production
+
+steps:
+  # Every environment; the checksum step stays production-only (its own when:).
+  - uses: ./templates/upload-artifact.yaml
+    with:
+      BUCKET: ${BUCKET}
+
+  # dev and staging only. The production-only checksum step shares no
+  # environment with this list, so this import does not add it.
+  - uses: ./templates/upload-artifact.yaml
+    when: [dev, staging]
+    with:
+      BUCKET: ${BUCKET}
+      ARTIFACT: debug-symbols.tar.gz
+
+  - name: Deploy web-server
+    command: kubectl rollout restart deploy/web-server
+    expect:
+      contains: restarted
+    rollback:
+      # The same on a rollback entry: production restores from its own plan.
+      - uses: ./templates/rollback-restore.yaml
+        when: [dev, staging]
+        with:
+          SERVICE: web-server
+      - name: Ask the release manager to restore production
+        when: production
+        instruction: Page the release manager. They run the production restore.

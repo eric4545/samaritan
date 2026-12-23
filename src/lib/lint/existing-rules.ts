@@ -2,7 +2,11 @@ import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import yaml from 'js-yaml';
 import type { Operation, Step } from '../../models/operation';
-import { OPERATION_TOP_LEVEL_KEYS } from '../../validation/schema-validator';
+import { getUsesImports } from '../../operations/import-scope';
+import {
+  OPERATION_TOP_LEVEL_KEYS,
+  STEP_KEYS,
+} from '../../validation/schema-validator';
 import { BUILTIN_VARIABLE_NAMES } from '../builtin-variables';
 import {
   findDiscardedVerifyKeysInFile,
@@ -171,6 +175,23 @@ function unusedFields(step: {
     ]);
   }
   return found;
+}
+
+/** Why a key on a `uses:` entry changes nothing, and what to write instead. */
+function ignoredImportKeyMessage(key: string, rollback: boolean): string {
+  const does = `\`${key}:\` on a \`uses:\` entry does nothing`;
+  if (key === 'variables') return `${does}. Pass the values with \`with:\`.`;
+  if (!STEP_KEYS.includes(key)) {
+    const near = ['when', 'with', 'groups', 'uses']
+      .map((k) => ({ k, distance: editDistance(k, key) }))
+      .sort((a, b) => a.distance - b.distance)[0];
+    return near.distance <= 2
+      ? `${does} (did you mean \`${near.k}\`?)`
+      : `${does}: it is not a field samaritan knows`;
+  }
+  return rollback
+    ? `${does}. Set it on the steps in the file.`
+    : `${does}. Set it on the steps in the file, or on a step that holds this import in its \`sub_steps:\`.`;
 }
 
 /** Top-level keys of the operation file that nothing reads (`x-…` allowed). */
@@ -676,13 +697,20 @@ export const EXISTING_RULES: OperationRule[] = [
     defaultSeverity: 'warning',
     inValidate: 'warning',
     description:
-      'A field the parser accepts but nothing reads: step `retry`, `env`, `manual_override`, `manual_instructions`, any `approval` key but `required` (and `allow_skip` on a `type: approval` step); top-level `tags`, `matrix`, `reporting`, `last_executed`.',
+      'A field the parser accepts but nothing reads: step `retry`, `env`, `manual_override`, `manual_instructions`, any `approval` key but `required` (and `allow_skip` on a `type: approval` step); a key on a `uses:` entry other than `with`, `when`, `groups` and its label (`if`, `needs`, `pic`, a typo); top-level `tags`, `matrix`, `reporting`, `last_executed`.',
     check: (ctx) => [
       ...ctx.all.flatMap((info) =>
         unusedFields(info.step).map(([field, message]) => ({
           message: `step "${info.stepName}": ${message}`,
           step: info.step,
           field,
+        })),
+      ),
+      ...getUsesImports(ctx.operation).flatMap((entry) =>
+        entry.ignoredKeys.map((key) => ({
+          message: `uses: ${entry.uses}: ${ignoredImportKeyMessage(key, entry.rollback)}`,
+          source: entry.source,
+          field: key,
         })),
       ),
       ...unusedTopLevelKeys(ctx.operationFile).map(([key, message]) => ({

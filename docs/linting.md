@@ -74,7 +74,9 @@ a block that only holds YAML anchors or notes (`x-anchors:`).
 nothing: `retry:` on a step (samaritan never re-runs a command; to poll until a
 check passes, use `expect.retry`), `manual_override`, `manual_instructions`,
 and every `approval` key other than `required` (`approvers`, `timeout`, …;
-name the approver in `reviewer:`), plus the top-level `tags`, `matrix`,
+name the approver in `reviewer:`), plus any key on a `uses:` entry other than
+`with`, `when`, `groups` and its label (`if:`, `needs:`, `pic:`, a typo such as
+`wehn:`), plus the top-level `tags`, `matrix`,
 `reporting` and `last_executed`, which the parser stores and nothing uses (to
 repeat steps per region, use a step `foreach: { matrix: … }`). Your file stays valid; the warning says
 what to write instead. `compat/common-variables` (off unless you use
@@ -190,6 +192,9 @@ sub-steps) and, where it matters, once per environment, using `when:`:
   `environments:` (a typo such as `prod` for `production`). A step whose
   `when:` names only undeclared environments runs nowhere; every manual shows
   it as a one-line "not in this environment" entry.
+  On a `uses:` entry it is reported once, at the entry.
+- `flow/uses-never-runs`: a `uses:` entry whose `when:` shares no environment
+  with any step of the file, so the import adds nothing.
 - `flow/mutate-without-verify` and `flow/no-rollback-on-mutate` (tier 3): a
   step that changes state (`kubectl apply`, `aws … create-`, `git push`,
   `systemctl restart`, …) with no check on it or the next step, or with no

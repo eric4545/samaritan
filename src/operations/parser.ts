@@ -31,6 +31,12 @@ import {
   validateOperationSchemaStrict,
 } from '../validation/schema-validator';
 import { EnvironmentLoader } from './environment-loader';
+import {
+  ignoredImportKeys,
+  scopeImportedSteps,
+  setUsesImports,
+  type UsesImport,
+} from './import-scope';
 import { expandRollbackShorthand, expandStepShorthand } from './shorthand';
 import { copyStepSource, setStepSource } from './step-source';
 import {
@@ -45,6 +51,7 @@ interface ImportContext {
   groupNames: string[]; // Names declared in the top-level `groups:`
   group?: string; // Selected group: entries for other groups are dropped
   sourceFile: string; // File whose steps are being resolved (see step-source.ts)
+  usesImports: UsesImport[]; // Every expanded `uses:` entry, for lint
 }
 
 export interface ParseOptions {
@@ -822,6 +829,31 @@ async function expandUsesEntry<T>(
 }
 
 /**
+ * Apply the import entry's own `when:` to the steps it produced and record
+ * the entry. Shared by the step and the rollback path, like expandUsesEntry.
+ */
+function applyImportScope<T extends Step | RollbackStep>(
+  entry: any,
+  imported: T[],
+  path: (string | number)[],
+  rollback: boolean,
+  importContext: ImportContext,
+): T[] {
+  const when = Array.isArray(entry.when) ? entry.when : undefined;
+  const { steps, leftOut } = scopeImportedSteps(imported, when);
+  importContext.usesImports.push({
+    uses: entry.uses,
+    source: { file: importContext.sourceFile, path },
+    rollback,
+    when,
+    ignoredKeys: ignoredImportKeys(entry),
+    total: imported.length,
+    leftOut,
+  });
+  return steps;
+}
+
+/**
  * Mark the steps one `uses:` expansion produced with a fresh scope id, in
  * front of the ids of any inner expansions (recursion expands inner blocks
  * first), so a `needs` inside the fragment resolves there first.
@@ -876,12 +908,18 @@ async function resolveStepReferences(
       // load + with: merge + required-var validation + substitution) is shared
       // with the rollback path via expandUsesEntry(); only the recursion callback
       // differs (normal steps here, rollback steps in resolveRollbackReferences).
-      const expandedSteps = await expandUsesEntry<Step>(
+      const expandedSteps = applyImportScope(
         stepData,
-        `steps[${i}]`,
+        await expandUsesEntry<Step>(
+          stepData,
+          `steps[${i}]`,
+          importContext,
+          (substitutedSteps, ctx, path) =>
+            resolveStepReferences(substitutedSteps, ctx, path),
+        ),
+        [...basePath, i],
+        false,
         importContext,
-        (substitutedSteps, ctx, path) =>
-          resolveStepReferences(substitutedSteps, ctx, path),
       );
 
       // Tag every expanded step with one group id for this `uses:` block so
@@ -1069,12 +1107,18 @@ async function resolveRollbackReferences(
       // Expand the referenced file, then run its steps back through THIS
       // resolver so they become normalized, foreach-expanded RollbackSteps
       // (and nested uses: inside the imported file are handled recursively).
-      const imported = await expandUsesEntry<RollbackStep>(
+      const imported = applyImportScope(
         entry,
-        `rollback.steps[${i}]`,
+        await expandUsesEntry<RollbackStep>(
+          entry,
+          `rollback.steps[${i}]`,
+          importContext,
+          (substitutedSteps, ctx, path) =>
+            resolveRollbackReferences(substitutedSteps, ctx, contextVars, path),
+        ),
+        single ? basePath : [...basePath, i],
+        true,
         importContext,
-        (substitutedSteps, ctx, path) =>
-          resolveRollbackReferences(substitutedSteps, ctx, contextVars, path),
       );
       stampUsesScope(imported);
       resolved.push(...imported);
@@ -1567,6 +1611,7 @@ export async function parseOperation(
     groupNames,
     group: selectedGroup?.name,
     sourceFile: resolve(filePath),
+    usesImports: [],
   };
 
   const steps: Step[] = [];
@@ -1732,6 +1777,8 @@ export async function parseOperation(
     matrix: rawOperation.matrix,
     reporting: rawOperation.reporting,
   };
+
+  setUsesImports(operation, importContext.usesImports);
 
   return operation;
 }

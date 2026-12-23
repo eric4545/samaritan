@@ -203,6 +203,13 @@ dropping a step scoped to an undeclared env, the HTML `--env` manual
 renumbered from 1, and ADF `--env` printed a left-out step's rollback.
 Tests: `tests/manuals/when-scope-gaps.test.ts`.
 
+**A sub-step inherits its parent's `when:`.** The per-environment tables check
+each row on its own, so all three table generators and `diffEnvironments`
+first apply `withInheritedWhen` (`src/lib/when-inheritance.ts`). Before, an
+unscoped sub-step under `when: [staging]` printed its command in the
+production column. No shared environment = `[NO_SHARED_ENVIRONMENT]`, never
+`[]`. Tests: `tests/operations/uses-when.test.ts`.
+
 ## `renderExpectParts(expect, format)` — pass the target format
 
 `lines_match` templates hold `<placeholder>`s: raw in Markdown they are HTML
