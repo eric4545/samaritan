@@ -95,7 +95,7 @@ const needsIssuesCache = new WeakMap<object, DepIssue[]>();
 function needsIssuesOf(operation: Parameters<typeof operationNeedsIssues>[0]) {
   let issues = needsIssuesCache.get(operation);
   if (!issues) {
-    issues = operationNeedsIssues(operation);
+    issues = operationNeedsIssues(operation).filter((i) => !i.inVariant);
     needsIssuesCache.set(operation, issues);
   }
   return issues;
@@ -593,6 +593,10 @@ export const EXISTING_RULES: OperationRule[] = [
             !i.step.command &&
             !i.step.script &&
             !i.step.instruction &&
+            // A gate is something to do.
+            i.step.type !== 'approval' &&
+            i.step.confirm === undefined &&
+            !i.step.evidence?.required &&
             (i.step.sub_steps ?? []).length === 0,
         )
         .map((i) => ({

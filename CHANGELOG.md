@@ -30,8 +30,17 @@ All notable changes to this project are documented here. This project follows
   evidence without types, and `--strict` hard-coded environment names. Expect
   new warnings where a rollback command uses an undefined variable; they do
   not change the exit code.
-- **`generate docs` lists the sub-steps of a step's rollback.** A grouping
-  entry printed only "See rollback instructions".
+- **Manuals show the gates and notes of a rollback entry**, in every format: a
+  `type: approval` is marked, and `description`, `needs`, `ticket`, `timeline`
+  and required evidence are shown. An entry that is only an approval, a
+  `confirm:` or required evidence was missing from the manual of a step's
+  rollback, though the run stops there. With
+  `aggregate_step_rollbacks`, `[g]` now stops at it too. `--minimal` also keeps an entry's `if:`.
+- **`validate` warns about `needs` and `expect` in `variants.<env>.rollback`**,
+  which it did not look at, and no longer calls an approval-only entry empty.
+- **`generate docs` lists the sub-steps of a step's rollback**, and each
+  entry's description, timeout, evidence and confirmation. A grouping entry
+  printed only "See rollback instructions".
 
 ### Added
 

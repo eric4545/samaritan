@@ -42,6 +42,7 @@ import {
   rollbackEntryIn,
   withRollbackPerEnv,
 } from '../lib/rollback';
+import { rollbackNotes } from '../lib/rollback-notes';
 import { withInheritedSessions } from '../lib/session-inheritance';
 import {
   mergeStepVariant,
@@ -141,6 +142,15 @@ function buildRollbackCellNodes(
   const substituteVars = rb.options?.substitute_vars ?? true;
   const showCommandSeparately = rb.options?.show_command_separately ?? false;
 
+  const { description, notes } = rollbackNotes(rb, (t) =>
+    resolveVariables
+      ? substituteVariables(t, env.variables || {}, scopeVars)
+      : t,
+  );
+  if (description) cellContent.push(paragraph(text(description)));
+  for (const note of notes)
+    cellContent.push(paragraph(text(`${note.icon} ${note.text}`)));
+
   if (rb.instruction) {
     let displayInstruction = rb.instruction;
     if (resolveVariables && substituteVars) {
@@ -231,17 +241,12 @@ function buildRollbackCellNodes(
   // Environment-specific evidence results (parity with the markdown/Confluence
   // rollback renderers, which already embed rb.evidence).
   if (rb.evidence) {
-    const evidenceInfo = formatEvidenceInfo(
-      rb.evidence,
-      env.name,
-      operationDir,
-    );
-    if (evidenceInfo) {
-      if (Array.isArray(evidenceInfo)) {
-        cellContent.push(...evidenceInfo);
-      } else {
-        cellContent.push(evidenceInfo);
-      }
+    // What to collect, then what was: a step shows them in two columns.
+    for (const evidenceInfo of [
+      formatEvidenceInfo(rb.evidence),
+      formatEvidenceInfo(rb.evidence, env.name, operationDir),
+    ]) {
+      if (evidenceInfo) cellContent.push(...[evidenceInfo].flat());
     }
   }
 

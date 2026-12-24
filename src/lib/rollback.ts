@@ -7,7 +7,7 @@ import {
 
 /**
  * True when a rollback step has any renderable content — its own body
- * (command / instruction / script / expect) or nested sub_steps. Used to gate
+ * (work, a gate such as an approval, or a description) or nested sub_steps. Used to gate
  * rollback rendering uniformly across every manual format, replacing the
  * copy-pasted `rb && (rb.command || rb.instruction || ...)` guards. Acts as a
  * type guard so callers narrow `RollbackStep | undefined` to `RollbackStep`.
@@ -17,10 +17,7 @@ export function hasRollbackContent(
 ): rb is RollbackStep {
   return (
     !!rb &&
-    (!!rb.command ||
-      !!rb.instruction ||
-      !!rb.script ||
-      rb.expect != null ||
+    (hasOwnRollbackContent(rb) ||
       (rb.sub_steps != null && rb.sub_steps.length > 0))
   );
 }
@@ -65,9 +62,22 @@ export function rollbackAppliesToEnv(
   return !rb.when || rb.when.length === 0 || rb.when.includes(targetEnv);
 }
 
-/** A rollback entry's own body, not counting its sub-steps. */
+/**
+ * A rollback entry's own body, not counting its sub-steps. The run stops at
+ * an approval, a `confirm:` or required evidence with no command too, so a
+ * manual must not leave such an entry out.
+ */
 function hasOwnRollbackContent(rb: RollbackStep): boolean {
-  return !!(rb.command || rb.instruction || rb.script || rb.expect != null);
+  return !!(
+    rb.command ||
+    rb.instruction ||
+    rb.script ||
+    rb.expect != null ||
+    rb.type === 'approval' ||
+    rb.confirm != null ||
+    rb.evidence?.required ||
+    rb.description?.trim()
+  );
 }
 
 /**

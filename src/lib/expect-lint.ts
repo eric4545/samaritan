@@ -83,6 +83,11 @@ export function lintExpectShellVars(
       findings.push(...lintExpect(step.expect, name, (n) => scope.has(n)));
       visit(step.sub_steps, scope);
       if ('rollback' in step) visit(step.rollback, scope);
+      for (const variant of Object.values(step.variants ?? {}))
+        visit(
+          variant?.rollback,
+          new Set([...scope, ...Object.keys(variant?.variables ?? {})]),
+        );
     }
   };
 
@@ -254,6 +259,8 @@ export function lintExpectMatches(
       );
       visit(step.sub_steps);
       if ('rollback' in step) visit(step.rollback);
+      for (const variant of Object.values(step.variants ?? {}))
+        visit(variant?.rollback);
     }
   };
   visit(operation.steps);

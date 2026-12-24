@@ -255,8 +255,13 @@ export class OperationValidator {
         );
       }
 
-      // Every step of the tree: a sub-step's approval counts the same.
-      if (flat.steps.some((step) => step.approval?.required)) {
+      // Every step of the tree: a sub-step's or a rollback's
+      // approval counts the same.
+      if (
+        [...flat.steps, ...rollbackEntries(operation).map((r) => r.entry)].some(
+          (step) => step.approval?.required,
+        )
+      ) {
         result.warnings.push(
           'Emergency operations typically should not require approvals',
         );
@@ -331,7 +336,7 @@ export class OperationValidator {
     //  - ambiguous-ref                    → warning
     // Sub-steps are checked like top-level steps (their `needs` run).
     for (const issue of operationNeedsIssues(operation)) {
-      if (issue.kind === 'ambiguous-ref') {
+      if (issue.kind === 'ambiguous-ref' || issue.inVariant) {
         result.warnings.push(issue.message);
       } else {
         result.errors.push(issue.message);
@@ -383,7 +388,7 @@ export class OperationValidator {
       // nothing to do. A grouping entry (sub-steps), a script, an expect or
       // an approval gate is something to do.
       (step.rollback ?? []).forEach((rb, r) => {
-        if (rb.type !== 'approval' && !hasRollbackContent(rb)) {
+        if (!hasRollbackContent(rb)) {
           result.warnings.push(
             `${where}: rollback entry ${r + 1} has no command, script, instruction or sub-steps`,
           );

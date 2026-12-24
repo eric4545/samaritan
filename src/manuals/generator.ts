@@ -34,6 +34,7 @@ import {
   scopeStepRollbacksToEnv,
   withRollbackPerEnv,
 } from '../lib/rollback';
+import { rollbackNotes } from '../lib/rollback-notes';
 import { withInheritedSessions } from '../lib/session-inheritance';
 import {
   mergeStepVariant,
@@ -589,6 +590,7 @@ function renderRollbackCellMarkdown(
 
   // Environment-specific evidence results
   if (rb.evidence) {
+    cellContent += formatEvidenceInfo(rb.evidence);
     cellContent += formatEvidenceInfo(rb.evidence, env.name, operationDir);
   }
 
@@ -615,12 +617,22 @@ function renderRollbackCellMarkdown(
     });
   }
 
-  // Fallback
-  if (!cellContent) {
-    cellContent = '-';
-  }
+  // What the entry says besides its work, above it.
+  const { description, notes } = rollbackNotes(rb, (t) =>
+    resolveVariables
+      ? substituteVariables(t, env.variables || {}, scopeVars)
+      : t,
+  );
+  const head = [
+    ...(description
+      ? [escapeTableText(description).replace(/\n/g, '<br>')]
+      : []),
+    ...notes.map((n) => `${n.icon} <em>${escapeTableText(n.text)}</em>`),
+  ].join('<br>');
+  // The evidence block opens with its own line break.
+  const body = cellContent.replace(/^(<br>)+/, '');
 
-  return cellContent;
+  return [head, body].filter(Boolean).join('<br>') || '-';
 }
 
 /**
@@ -2215,6 +2227,22 @@ export function generateSingleEnvManual(
         : label);
     lines.push(`${hashes} ${heading}`);
     lines.push('');
+
+    const { description, notes } = rollbackNotes(rb, (t) =>
+      resolveCmd(t, scopeVars),
+    );
+    if (description) {
+      lines.push(
+        description.includes('\n')
+          ? preserveLineBreaks(description)
+          : `_${description}_`,
+      );
+      lines.push('');
+    }
+    for (const note of notes) {
+      lines.push(`> ${note.icon} ${note.text}`);
+      lines.push('');
+    }
 
     if (rb.instruction) {
       lines.push('**Instructions**');

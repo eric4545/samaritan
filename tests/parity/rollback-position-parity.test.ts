@@ -125,12 +125,6 @@ async function shownAt(
   return shown;
 }
 
-const MD_TABLES = [
-  'manual (multi-env, --gantt)',
-  'manual (multi-env, --resolve-vars)',
-];
-const MD_SINGLE = ['manual --env', 'manual --env --resolve-vars'];
-const MANUALS = [...MD_TABLES, ...MD_SINGLE, 'ADF --env', 'Confluence'];
 const DOCS = 'generate docs';
 const VARIANT_LIST = 'variants.<env>.rollback';
 
@@ -142,40 +136,13 @@ const VARIANT_LIST = 'variants.<env>.rollback';
  */
 const ALL = 'ALL';
 const GAPS: Record<string, string[] | typeof ALL> = {
-  'type: type: approval': ALL,
+  // A repeated id would be a new error in files that are accepted today.
   'id: an id is unique among the steps': ALL,
-  'description: shown': ALL,
-  'timeout: a timeout': [DOCS],
-  'estimated_duration: shown': ALL,
-  'evidence: required with types': [
-    ...MD_TABLES,
-    'ADF --env',
-    DOCS,
-    'validate',
-  ],
-  'evidence: required without types is reported': [
-    ...MD_TABLES,
-    'ADF --env',
-    DOCS,
-  ],
-  'confirm: shown': [DOCS],
-  'needs: an earlier step is walked first': ALL,
-  'needs: a name that matches no step is an error': MANUALS,
-  'needs: a later step is an error': MANUALS,
-  'approval: an approval in an emergency operation is reported': ALL,
+  // The strict "No steps require evidence" check is about the forward flow.
+  'evidence: required with types': ['validate'],
+  // Layout of the forward flow: a rollback has no phases and no sections.
   'phase: a phase': ALL,
   'section_heading: rendered as a heading': ALL,
-  'timeline: a duration': ALL,
-  'ticket: shown': ALL,
-  'continue_on_error: shown by generate docs': ALL,
-};
-/** More of them, in `variants.<env>.rollback` only. */
-const VARIANT_GAPS: Record<string, string[] | typeof ALL> = {
-  'id: a later step names it in needs': ALL,
-  'needs: a name that matches no step is an error': ALL,
-  'needs: a later step is an error': ALL,
-  'expect: shown': ['validate'],
-  'verify: the deprecated shorthand becomes expect': ['validate'],
 };
 
 /** What this consumer never shows in this list, whatever the field. */
@@ -201,9 +168,7 @@ describe('a step field means the same in a rollback', () => {
   it('every known gap names a probe', () => {
     const keys = probes.map((p) => p.key);
     assert.deepStrictEqual(
-      [...Object.keys(GAPS), ...Object.keys(VARIANT_GAPS)].filter(
-        (k) => !keys.includes(k),
-      ),
+      Object.keys(GAPS).filter((k) => !keys.includes(k)),
       [],
     );
   });
@@ -231,10 +196,7 @@ describe('a step field means the same in a rollback', () => {
         }
 
         const reachable = onStep.filter((c) => !outOfReach(field, list, c));
-        const known =
-          (list === VARIANT_LIST ? VARIANT_GAPS[key] : undefined) ??
-          GAPS[key] ??
-          [];
+        const known = GAPS[key] ?? [];
         assert.deepStrictEqual(
           reachable.filter((c) => !entry[c]).sort(),
           reachable.filter((c) => known === ALL || known.includes(c)).sort(),

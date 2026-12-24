@@ -64,7 +64,13 @@ siblings). Each per-format rollback site routes through ONE recursive helper
 (`renderRollbackStepSingleEnv`, `renderRollbackCellMarkdown(..., includeSubsteps)`,
 `emitRollbackRow`, ADF `buildRollbackCellNodes`/`pushRollbackRows`, Confluence
 `renderInlineRollback`'s `buildCell` + `emitRollbackRow` + `renderRollbackDocStep`).
-Don't re-copy a rollback renderer — extend the shared one. See
+Don't re-copy a rollback renderer — extend the shared one. What an entry says
+besides its work (approval, description, `needs`, `ticket`, `timeline`) comes
+from ONE function, `rollbackNotes` (`src/lib/rollback-notes.ts`), drawn by all
+formats and `generate docs`: add a new note there. `hasRollbackContent` must
+be true for everything the run stops at (an approval, `confirm:` or required
+evidence with no command): an approval-only entry used to be missing from the
+manual while the run asked for it. Tests: `tests/manuals/rollback-notes.test.ts`. See
 `.claude/rules/parser-and-schema.md` for the full rollback-parity contract.
 
 **One column per environment: `withRollbackPerEnv`.** The multi-env Markdown,
