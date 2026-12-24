@@ -69,6 +69,8 @@ rollback:
 
 This renders as a **🔄 Rollback Plan** section in every generated manual — Markdown (multi-env table and single-env headings), Confluence ADF/JSON, and Confluence wiki markup — showing the `automatic` flag, `conditions`, and each rollback step per environment. Nested `sub_steps` render recursively as **Rollback Step N**, **N.M**, **N.M.K**, … (see `examples/rollback-with-substeps.yaml`).
 
+Each entry shows its `description`, `needs`, `ticket`, `timeline` and required evidence above or next to its work. An entry that is only a gate (`type: approval`, `confirm:` or required evidence, with no command) is listed too, because the run stops there. See `examples/rollback-with-gates.yaml`.
+
 ### Loop a rollback step with `foreach`/`matrix`
 
 Because a rollback step **is** a normal step, it supports the same [`foreach`/`matrix`](#foreach-loops) expansion. One rollback definition expands at parse time into one rollback step per combination — for both the operation-level plan and per-step `rollback:`:
@@ -111,7 +113,7 @@ rollback:
 
 `uses:`, a bare command and `foreach` work the same in a rollback entry's `sub_steps:` and in `variants.<env>.rollback`.
 
-The same required-variable rule as normal-step `uses:` applies: every `${VAR}` in the imported file must be supplied via `with:` (or a template default). A `uses:`-imported rollback step can itself contain `foreach`/`matrix`, which expands after import. `when:` on the entry limits the whole import to some environments ([details](./reusable-steps.md#import-for-some-environments-only-when)). See `examples/rollback-with-uses.yaml` (and `examples/templates/rollback-restore.yaml`).
+The same required-variable rule as normal-step `uses:` applies: every `${VAR}` in the imported file must be supplied via `with:` (or a template default). A `uses:`-imported rollback step can itself contain `foreach`/`matrix`, which expands after import. `validate` checks the `${VAR}`s of every rollback entry, at any depth, and names the entry that uses an undefined one. `when:` on the entry limits the whole import to some environments ([details](./reusable-steps.md#import-for-some-environments-only-when)). See `examples/rollback-with-uses.yaml` (and `examples/templates/rollback-restore.yaml`).
 
 ### Group per-step rollbacks into the global rollback (`aggregate_step_rollbacks`)
 

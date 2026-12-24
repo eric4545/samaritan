@@ -42,6 +42,11 @@ export interface DepIssue {
   step: Step | RollbackStep;
   /** `env-excluded` only: the environment the dependency does not run in. */
   env?: string;
+  /**
+   * In a `variants.<env>.rollback`: `validate` warns and lint does not report
+   * it, because files with one were accepted before it was checked.
+   */
+  inVariant?: boolean;
 }
 
 export interface StepDepGraph {
@@ -434,10 +439,14 @@ export function operationNeedsIssues(
   const envs = (operation.environments ?? []).map((e) => e.name);
   const issues: DepIssue[] = [];
   /** One graph per list, shared by the structural and the per-env checks. */
-  const checkList = (steps: Step[], opts: ValidateDepsOptions): DepIssue[] => {
+  const checkList = (
+    steps: Step[],
+    opts: ValidateDepsOptions,
+    runsIn = envs,
+  ): DepIssue[] => {
     const graph = buildStepDepGraph(steps, opts.scope);
     const found = validateStepDeps(steps, { ...opts, graph });
-    for (const env of envs)
+    for (const env of runsIn)
       found.push(...envExcludedNeeds(steps, env, { ...opts, graph }));
     return found;
   };
@@ -451,12 +460,22 @@ export function operationNeedsIssues(
   );
 
   const forwardTokens = new Set(flat.steps.flatMap(stepRefTokens));
-  const checkRollbackList = (list: RollbackStep[], where: string): void => {
+  const checkRollbackList = (
+    list: RollbackStep[],
+    where: string,
+    /** The environment of a `variants.<env>.rollback`. */
+    variantEnv?: string,
+  ): void => {
+    const inVariant = variantEnv === undefined ? {} : { inVariant: true };
     const describe = (k: number) => {
       const name = entryName(list[k]);
       return `${where}, entry ${k + 1}${name ? ` (${name})` : ''}`;
     };
-    for (const issue of checkList(list as Step[], { describe })) {
+    for (const issue of checkList(
+      list as Step[],
+      { describe },
+      variantEnv === undefined ? envs : [variantEnv],
+    )) {
       if (
         issue.kind === 'unknown-ref' &&
         issue.ref !== undefined &&
@@ -464,22 +483,35 @@ export function operationNeedsIssues(
       ) {
         issues.push({
           ...issue,
+          ...inVariant,
           kind: 'rollback-forward-ref',
           message: `${describe(issue.stepIndex)}: needs '${issue.ref}', a step of the forward flow. A rollback runs when the forward flow failed or never got that far: put the shared derivation in a fragment the rollback \`uses:\` itself`,
         });
       } else {
-        issues.push(issue);
+        issues.push({ ...issue, ...inVariant });
       }
     }
     list.forEach((entry, k) => {
       if (entry.sub_steps?.length)
-        checkRollbackList(entry.sub_steps, `${describe(k)}, sub-steps`);
+        checkRollbackList(
+          entry.sub_steps,
+          `${describe(k)}, sub-steps`,
+          variantEnv,
+        );
     });
   };
 
   flat.steps.forEach((step, k) => {
     if (step.rollback?.length)
       checkRollbackList(step.rollback, `${describeFlatStep(flat, k)} rollback`);
+    for (const [env, variant] of Object.entries(step.variants ?? {})) {
+      if (variant?.rollback?.length)
+        checkRollbackList(
+          variant.rollback,
+          `${describeFlatStep(flat, k)} rollback in ${env}`,
+          env,
+        );
+    }
   });
   if (operation.rollback?.steps?.length)
     checkRollbackList(operation.rollback.steps, 'Operation rollback');

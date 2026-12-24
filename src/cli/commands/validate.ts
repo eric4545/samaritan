@@ -37,6 +37,7 @@ import {
   type FlatStepTree,
   flattenStepTree,
   formatDuplicateStepId,
+  rollbackEntries,
   walkOperationSteps,
 } from '../../lib/step-walk';
 import { resolveVariableChains } from '../../lib/variable-resolver';
@@ -254,8 +255,13 @@ export class OperationValidator {
         );
       }
 
-      // Every step of the tree: a sub-step's approval counts the same.
-      if (flat.steps.some((step) => step.approval?.required)) {
+      // Every step of the tree: a sub-step's or a rollback's
+      // approval counts the same.
+      if (
+        [...flat.steps, ...rollbackEntries(operation).map((r) => r.entry)].some(
+          (step) => step.approval?.required,
+        )
+      ) {
         result.warnings.push(
           'Emergency operations typically should not require approvals',
         );
@@ -330,10 +336,18 @@ export class OperationValidator {
     //  - ambiguous-ref                    → warning
     // Sub-steps are checked like top-level steps (their `needs` run).
     for (const issue of operationNeedsIssues(operation)) {
-      if (issue.kind === 'ambiguous-ref') {
+      if (issue.kind === 'ambiguous-ref' || issue.inVariant) {
         result.warnings.push(issue.message);
       } else {
         result.errors.push(issue.message);
+      }
+    }
+
+    for (const { entry, where } of rollbackEntries(operation)) {
+      if (entry.evidence?.required && !entry.evidence.types?.length) {
+        result.warnings.push(
+          `${where}: evidence required but no evidence types specified`,
+        );
       }
     }
 
@@ -374,7 +388,7 @@ export class OperationValidator {
       // nothing to do. A grouping entry (sub-steps), a script, an expect or
       // an approval gate is something to do.
       (step.rollback ?? []).forEach((rb, r) => {
-        if (rb.type !== 'approval' && !hasRollbackContent(rb)) {
+        if (!hasRollbackContent(rb)) {
           result.warnings.push(
             `${where}: rollback entry ${r + 1} has no command, script, instruction or sub-steps`,
           );
@@ -403,17 +417,22 @@ export class OperationValidator {
     // own `variables:` are defined for that step, so they are not reported
     // as missing.
     const allSteps = flat.steps;
+    const undefinedIn = (
+      step: Pick<Step, 'command' | 'instruction' | 'env'>,
+      own: Record<string, any>,
+    ): string[] =>
+      [step.command, step.instruction, JSON.stringify(step.env || {})]
+        .flatMap((text) => referencedNames(text ?? ''))
+        .filter((name) => !Object.hasOwn(own, name));
     const usedVariables = new Set<string>();
     for (const step of allSteps) {
-      const own = new Set(Object.keys(step.variables ?? {}));
-      [step.command, step.instruction, JSON.stringify(step.env || {})]
-        .filter(Boolean)
-        .forEach((text) => {
-          for (const name of referencedNames(text as string)) {
-            if (!own.has(name)) usedVariables.add(name);
-          }
-        });
+      for (const name of undefinedIn(step, step.variables ?? {})) {
+        usedVariables.add(name);
+      }
     }
+    // Rollback entries too: an undefined name there is found out while
+    // undoing a failure. An entry also sees the variables of its step.
+    const rollbacks = rollbackEntries(operation);
 
     for (const envName of Object.keys(operation.variables)) {
       const envVars = operation.variables[envName];
@@ -431,6 +450,25 @@ export class OperationValidator {
         }
       }
 
+      const reported = new Set(usedVariables);
+      for (const { entry, where, ownerVariables, env } of rollbacks) {
+        if (env !== undefined && env !== envName) continue;
+        const own = { ...ownerVariables, ...entry.variables };
+        for (const name of undefinedIn(entry, own)) {
+          if (
+            reported.has(name) ||
+            isBuiltin(name) ||
+            capturedNames.has(name) ||
+            envVariables.has(name)
+          )
+            continue;
+          reported.add(name);
+          result.warnings.push(
+            `Variable '${name}' used in ${where} but not defined in environment '${envName}'`,
+          );
+        }
+      }
+
       // A value may reference another variable (`HOST: cache.${NAMESPACE}…`).
       // Follow every chain the way manuals and the run do; a name still
       // unresolved at the end is a typo or a missing variable, and would
@@ -439,7 +477,21 @@ export class OperationValidator {
       const scopes: Array<[string, Record<string, any>, string[]]> = [
         ['', envVars, Object.keys(envVars)],
       ];
-      for (const step of allSteps) {
+      const declaring = [
+        ...allSteps.map((step) => ({
+          step,
+          where: `step "${step.name}"`,
+          outer: {},
+        })),
+        ...rollbacks
+          .filter(({ env }) => env === undefined || env === envName)
+          .map(({ entry, where, ownerVariables }) => ({
+            step: entry,
+            where,
+            outer: ownerVariables,
+          })),
+      ];
+      for (const { step, where, outer } of declaring) {
         // A sub-step's variables include its parent's (parse time); report
         // each one where it is written, not again on every sub-step.
         const inherited = inheritedVariableNames(step);
@@ -448,8 +500,8 @@ export class OperationValidator {
         );
         if (own.length) {
           scopes.push([
-            ` (step "${step.name}")`,
-            { ...envVars, ...step.variables },
+            ` (${where})`,
+            { ...envVars, ...outer, ...step.variables },
             own,
           ]);
         }
@@ -482,7 +534,7 @@ export class OperationValidator {
     for (const envName of Object.keys(operation.variables)) {
       checkShadow(operation.variables[envName]);
     }
-    for (const step of allSteps) {
+    for (const step of [...allSteps, ...rollbacks.map((r) => r.entry)]) {
       checkShadow(step.variables);
     }
     for (const name of shadowed) {
@@ -512,13 +564,19 @@ export class OperationValidator {
     }
 
     // Check for hardcoded values that should be variables
-    for (const step of flat.steps) {
+    for (const { step, where } of [
+      ...flat.steps.map((step) => ({ step, where: `Step ${step.name}` })),
+      ...rollbackEntries(operation).map(({ entry, where }) => ({
+        step: entry,
+        where,
+      })),
+    ]) {
       if (
         step.command?.includes('prod') ||
         step.instruction?.includes('prod')
       ) {
         result.warnings.push(
-          `Step ${step.name}: possible hardcoded environment reference, consider using variables`,
+          `${where}: possible hardcoded environment reference, consider using variables`,
         );
       }
     }

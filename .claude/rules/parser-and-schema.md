@@ -96,6 +96,13 @@ them:
 3. **Renderers** — see `.claude/rules/manuals.md` (iterate all entries, route
    through the one shared per-format helper).
 
+**Accepted is not the same as used.** The schema test only proves the field is
+allowed. `tests/parity/rollback-position-parity.test.ts` proves it has an
+effect, per rollback list and depth, and lists the known gaps. A `needs` that
+cannot resolve in a `variants.<env>.rollback` is a `validate` warning, not an
+error (`DepIssue.inVariant`), and lint leaves it out: files with one were valid
+before it was checked.
+
 **Run-time parity is structural too:** the run walks a rollback's entries
 with the SAME step loop as steps (`walkSteps`, see `.claude/rules/run-loop.md`),
 so a field that works on a step works on a rollback entry without new code.

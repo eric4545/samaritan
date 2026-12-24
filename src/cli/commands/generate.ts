@@ -20,6 +20,7 @@ import {
   rollbackEntryIn,
   withRollbackPerEnv,
 } from '../../lib/rollback';
+import { rollbackNotes } from '../../lib/rollback-notes';
 import { withInheritedSessions } from '../../lib/session-inheritance';
 import { childStepLabel } from '../../lib/step-position';
 import {
@@ -47,7 +48,7 @@ import {
   assertValidTimezone,
   postmortemWarnings,
 } from '../../manuals/postmortem-shared';
-import type { Step } from '../../models/operation';
+import type { RollbackStep, Step } from '../../models/operation';
 import {
   describeParseError,
   parseOperation,
@@ -123,6 +124,7 @@ function renderRollbackDocStep(step: any, label: string): string {
 ### ${label}. Rollback Step${name}
 ${step.command ? `**Command**: \`${step.command}\`` : ''}
 ${step.instruction ? `**Instructions**: ${step.instruction}` : ''}
+${rollbackDocFacts(step).join('\n')}
 `;
   step.sub_steps?.forEach((sub: any, subIndex: number) => {
     out += renderRollbackDocStep(sub, childStepLabel(label, subIndex));
@@ -253,6 +255,48 @@ ${operation.rollback.conditions?.length ? `**Conditions**: ${operation.rollback.
 `;
 }
 
+/** What `generate docs` says of a step besides its command and instruction. */
+function rollbackDocFacts(rb: any): string[] {
+  const { description, notes } = rollbackNotes(rb);
+  const confirm = confirmLine(rb.confirm);
+  return [
+    ...(description ? [`**Description**: ${description}`] : []),
+    ...notes.map((n) => n.text.replace(/^([^:]+):/, '**$1**:')),
+    ...(rb.timeout ? [`**Timeout**: ${rb.timeout}s`] : []),
+    ...(rb.estimated_duration
+      ? [`**Estimated Duration**: ${rb.estimated_duration}s`]
+      : []),
+    ...(rb.evidence?.required
+      ? [`**Evidence Required**: ${rb.evidence.types?.join(', ') || 'Yes'}`]
+      : []),
+    ...(confirm ? [`**${confirm}**`] : []),
+    ...(rb.continue_on_error ? ['**Continue on Error**: Yes'] : []),
+  ];
+}
+
+/**
+ * One entry of a step's rollback in `generate docs`, then its sub-steps
+ * (`1.2. Restore: …`): a grouping entry's work is in them.
+ */
+function rollbackDocLines(rb: any, label: string): string[] {
+  const subSteps: any[] = rb.sub_steps ?? [];
+  const body = rb.command ? `\`${rb.command}\`` : rb.instruction;
+  // A plain top-level entry is its command alone, with no number or name.
+  if (subSteps.length === 0 && !label.includes('.')) {
+    const facts = rollbackDocFacts(rb);
+    if (!body && !rb.script && facts.length > 0) return facts;
+    return [body || 'See rollback instructions', ...facts];
+  }
+  const heading = [`${label}.`, rb.name].filter(Boolean).join(' ');
+  return [
+    body ? `${heading}: ${body}` : heading,
+    ...rollbackDocFacts(rb),
+    ...subSteps.flatMap((sub, k) =>
+      rollbackDocLines(sub, childStepLabel(label, k)),
+    ),
+  ];
+}
+
 /**
  * One step of `generate docs`, then its sub-steps (`2.1.`, `2.1.1.`): every
  * step of the tree is documented, not only the top-level ones.
@@ -289,9 +333,8 @@ ${(() => {
   const rbs = (step.rollback ?? []).filter(hasRollbackContent);
   if (rbs.length === 0) return '';
   return `**Rollback**:\n${rbs
-    .map(
-      (rb: any) =>
-        `${rb.command ? `\`${rb.command}\`` : rb.instruction || 'See rollback instructions'}`,
+    .flatMap((rb: any, k: number) =>
+      rollbackDocLines(rb, childStepLabel('', k)),
     )
     .join('\n')}`;
 })()}
@@ -2010,6 +2053,22 @@ ${filteredOperation.rollback.conditions?.length ? `*Conditions*: ${filteredOpera
           );
         }
 
+        const head = confluenceRollbackHead(
+          rollbackStep,
+          (t) =>
+            resolveVars
+              ? substituteVariables(
+                  t,
+                  env.variables || {},
+                  rollbackStep.variables ?? {},
+                )
+              : t,
+          escapeConfluenceMacros,
+        );
+        if (head) {
+          cellContent = cellContent === '-' ? head : `${head}\n${cellContent}`;
+        }
+
         rollbackCells.push(cellContent);
       });
 
@@ -2057,6 +2116,28 @@ ${filteredOperation.rollback.conditions?.length ? `*Conditions*: ${filteredOpera
 `;
 
   return content;
+}
+
+const CONFLUENCE_NOTE_ICONS: Record<string, string> = {
+  '✋': '(!)',
+  '📋': '(-)',
+  '🎫': '(flag)',
+  '⏱️': '(time)',
+};
+
+/** A rollback entry's description and notes, above its work in the cell. */
+function confluenceRollbackHead(
+  rb: RollbackStep,
+  resolve: (text: string) => string,
+  escapeText: (text: string) => string,
+): string {
+  const { description, notes } = rollbackNotes(rb, resolve);
+  return [
+    ...(description ? [escapeText(description)] : []),
+    ...notes.map(
+      (n) => `${CONFLUENCE_NOTE_ICONS[n.icon] ?? '(i)'} ${escapeText(n.text)}`,
+    ),
+  ].join('\n');
 }
 
 /**
@@ -2210,6 +2291,16 @@ function rollbackTableRow(
         cellContent += `${sep}*↳ ${i + 1}${subName}*\n${subContent}`;
       }
     });
+
+    const head = confluenceRollbackHead(
+      rb,
+      (t) =>
+        resolveVars
+          ? substituteVariables(t, env.variables || {}, scopeVars)
+          : t,
+      escapeConfluenceMacros,
+    );
+    cellContent = [head, cellContent].filter(Boolean).join('\n');
 
     if (!bare && !cellContent) {
       cellContent = '-';

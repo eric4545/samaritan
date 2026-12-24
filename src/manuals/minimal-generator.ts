@@ -78,6 +78,22 @@ export function generateMinimalManual(
     if (confirm) lines.push(`### confirm ${joinLines(confirm.prompt)}`);
   }
 
+  /** A step's or a rollback entry's gate, description, work and approval. */
+  function pushBody(lines: string[], s: Step | RollbackStep, vars?: Vars) {
+    if (s.if) lines.push(`### if ${joinLines(resolve(s.if, vars))}`);
+    // The description's first prose line is a note; its code blocks follow.
+    const desc = splitDescription(
+      s.description ? resolve(s.description, vars) : '',
+    );
+    if (desc.summary) lines.push(`### note ${desc.summary}`);
+    lines.push(...desc.code);
+    pushRunnable(lines, s, vars);
+    if (s.type === 'approval') {
+      const approvers = s.approval?.approvers?.join(', ');
+      lines.push(approvers ? `### approval ${approvers}` : '### approval');
+    }
+  }
+
   /**
    * `label` is the step's number in the `--env` manual and the run (`3`,
    * `3.1`): from its position among ALL its siblings, so a step `when:`
@@ -88,18 +104,7 @@ export function generateMinimalManual(
     const name = joinLines(resolve(s.name, s.variables));
     const level = label.includes('.') ? '##' : '#';
     const lines = [`${level} ${label}. ${name}`];
-    if (s.if) lines.push(`### if ${joinLines(resolve(s.if, s.variables))}`);
-    // The description's first prose line is a note; its code blocks follow.
-    const desc = splitDescription(
-      s.description ? resolve(s.description, s.variables) : '',
-    );
-    if (desc.summary) lines.push(`### note ${desc.summary}`);
-    lines.push(...desc.code);
-    pushRunnable(lines, s, s.variables);
-    if (s.type === 'approval') {
-      const approvers = s.approval?.approvers?.join(', ');
-      lines.push(approvers ? `### approval ${approvers}` : '### approval');
-    }
+    pushBody(lines, s, s.variables);
 
     // Entries (and nested sub-steps) for other environments are dropped
     // first, so a group left empty prints no `### rollback`.
@@ -122,7 +127,7 @@ export function generateMinimalManual(
   /** A rollback entry (already env-filtered) and its sub-steps, raw. */
   function pushRollback(lines: string[], rb: RollbackStep, parentVars?: Vars) {
     const vars = { ...parentVars, ...rb.variables };
-    pushRunnable(lines, rb, vars);
+    pushBody(lines, rb, vars);
     for (const sub of rb.sub_steps ?? []) pushRollback(lines, sub, vars);
   }
 

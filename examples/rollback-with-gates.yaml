@@ -44,6 +44,9 @@ steps:
           types: [command_output]
       - name: Owner sign-off before purging
         type: approval
+        description: Purging cannot be undone.
+        ticket: OPS-0000
+        needs: [Collect the restore log]
         instruction: The service owner approves purging the cache.
       - name: Purge the cache
         command: kubectl exec deploy/web-server -n ${NAMESPACE} -- cache purge --all
