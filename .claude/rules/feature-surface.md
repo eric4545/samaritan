@@ -50,16 +50,25 @@ A test for rows 5 to 8 ships in the same commit (CLAUDE.md rule 1):
 `tests/cli/groups.test.ts` ("run / resume") is the pattern: run, then assert
 on `report.md`, `events.jsonl`, `sessions` and `report merge`.
 
-## A sub-step is a step: two guards
+## A sub-step is a step, a rollback entry too: three guards
 
 A field that worked on a top-level step was skipped on a sub-step again and
 again: `needs`, duplicate ids, run-manifest evidence, `generate docs`, half
-of `validate`. Each time, one consumer looped over `operation.steps`. Two
+of `validate`. Each time, one consumer looped over `operation.steps`. Three
 tests now catch it:
 - **`tests/parity/step-position-parity.test.ts`** runs every schema step
   field through rows 1, 2, 3 and the run plan at three depths, and requires
   the same effect at each. A new field must be added to `PARITY_FIELDS`
   (see `parser-and-schema.md`).
+- **`tests/parity/rollback-position-parity.test.ts`** runs the same probes in
+  every rollback list (`rollback.steps`, a step's and a sub-step's `rollback`,
+  `variants.<env>.rollback`) at three depths. The schema accepts every step
+  field there, and nothing checked that it did anything: a nested `uses:`
+  passed `validate` and reached the operator as an empty row. `GAPS` in that
+  file is the exact list of fields a consumer still ignores on a rollback
+  entry; close one and delete its line, never add one for a new field. A
+  per-step check in `validate` also walks `rollbackEntries(operation)`
+  (`src/lib/step-walk.ts`): `flattenStepTree` leaves rollbacks out.
 - **`tests/parity/top-level-only-scan.test.ts`** fails on any walk, count or
   index of `<operation>.steps` in `src/` without a
   `// steps-scope: <reason>` comment on that line or in the 3 lines above.

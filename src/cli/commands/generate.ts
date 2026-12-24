@@ -254,6 +254,26 @@ ${operation.rollback.conditions?.length ? `**Conditions**: ${operation.rollback.
 }
 
 /**
+ * One entry of a step's rollback in `generate docs`, then its sub-steps
+ * (`1.2. Restore: …`): a grouping entry's work is in them.
+ */
+function rollbackDocLines(rb: any, label: string): string[] {
+  const subSteps: any[] = rb.sub_steps ?? [];
+  const body = rb.command ? `\`${rb.command}\`` : rb.instruction;
+  // A plain top-level entry is its command alone, with no number or name.
+  if (subSteps.length === 0 && !label.includes('.')) {
+    return [body || 'See rollback instructions'];
+  }
+  const heading = [`${label}.`, rb.name].filter(Boolean).join(' ');
+  return [
+    body ? `${heading}: ${body}` : heading,
+    ...subSteps.flatMap((sub, k) =>
+      rollbackDocLines(sub, childStepLabel(label, k)),
+    ),
+  ];
+}
+
+/**
  * One step of `generate docs`, then its sub-steps (`2.1.`, `2.1.1.`): every
  * step of the tree is documented, not only the top-level ones.
  */
@@ -289,9 +309,8 @@ ${(() => {
   const rbs = (step.rollback ?? []).filter(hasRollbackContent);
   if (rbs.length === 0) return '';
   return `**Rollback**:\n${rbs
-    .map(
-      (rb: any) =>
-        `${rb.command ? `\`${rb.command}\`` : rb.instruction || 'See rollback instructions'}`,
+    .flatMap((rb: any, k: number) =>
+      rollbackDocLines(rb, childStepLabel('', k)),
     )
     .join('\n')}`;
 })()}

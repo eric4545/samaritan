@@ -48,7 +48,7 @@ schema is strict (`additionalProperties: false`), so a typo'd key fails validati
 rather than being silently dropped. The ONLY excluded field is `rollback` itself
 (no rollback-of-a-rollback; nest via `sub_steps`). Examples:
 `examples/rollback-with-substeps.yaml`, `examples/rollback-with-foreach.yaml`,
-`examples/rollback-with-uses.yaml`.
+`examples/rollback-with-uses.yaml` (also `uses:` inside `sub_steps`).
 
 Set `rollback.aggregate_step_rollbacks: true` to **group** every step's own
 `rollback` into the global plan: after the explicit `steps:`, each step's

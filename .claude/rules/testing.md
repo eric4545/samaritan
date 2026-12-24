@@ -65,6 +65,9 @@ paths, `line:col`. A probe whose top-level delta is empty fails, because it
 proves nothing. `normalize()` may only remove presentation. Never normalize
 away a field's content to make a depth pass: give the probe a `layout`
 exception (the field must still appear) or a `todo`.
+`rollback-position-parity.test.ts` puts the same probes in every rollback
+list. Cells there pack a whole list, so it compares the author's words per
+consumer, not lines; `position-harness.ts` holds what both tests share.
 `top-level-only-scan.test.ts` is the source half (see
 `feature-surface.md`).
 

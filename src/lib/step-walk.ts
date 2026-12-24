@@ -120,6 +120,61 @@ export function describeFlatStep(flat: FlatStepTree, k: number): string {
   return `Step ${flat.labels[k]} (${flat.steps[k].name})`;
 }
 
+/** A rollback entry with where it sits and what it can see. */
+export interface PlacedRollbackEntry {
+  entry: RollbackStep;
+  /** `Step 1 (Deploy), rollback 2.1 (Restore)`, or `Rollback 2.1 (Restore)`. */
+  where: string;
+  /** Variables of the step (as in `env`, for a variant's list) it undoes. */
+  ownerVariables: Record<string, any>;
+  /** Set when the entry is in `variants.<env>.rollback`: it runs only there. */
+  env?: string;
+}
+
+/**
+ * Every rollback entry of the operation, at every depth of every list: each
+ * step's (and sub-step's) `rollback`, its `variants.<env>.rollback` and
+ * `rollback.steps`. `flattenStepTree` leaves them out, so a per-step check
+ * that must hold for a rollback too walks both.
+ */
+export function rollbackEntries(
+  operation: Pick<Operation, 'steps' | 'rollback'>,
+): PlacedRollbackEntry[] {
+  const list = (
+    entries: RollbackStep[] | undefined,
+    owner: string,
+    ownerVariables: Record<string, any> = {},
+    env?: string,
+  ): PlacedRollbackEntry[] => {
+    // A rollback entry has a step's `sub_steps`, so it is labelled like one.
+    const flat = flattenStepTree((entries ?? []) as Step[]);
+    return flat.steps.map((entry, k) => ({
+      entry: entry as RollbackStep,
+      where: `${owner} ${flat.labels[k]}${entry.name ? ` (${entry.name})` : ''}`,
+      ownerVariables,
+      env,
+    }));
+  };
+  const flat = flattenStepTree(operation.steps);
+  return [
+    ...flat.steps.flatMap((step, k) => {
+      const owner = `${describeFlatStep(flat, k)}, rollback`;
+      return [
+        ...list(step.rollback, owner, step.variables),
+        ...Object.entries(step.variants ?? {}).flatMap(([env, variant]) =>
+          list(
+            variant?.rollback,
+            `${owner} in ${env}`,
+            { ...step.variables, ...variant?.variables },
+            env,
+          ),
+        ),
+      ];
+    }),
+    ...list(operation.rollback?.steps, 'Rollback'),
+  ];
+}
+
 /**
  * The steps with a `timeline`, sub-steps included, each in the phase of its
  * TOP-LEVEL step: only top-level steps have a phase (a sub-step's own

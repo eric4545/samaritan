@@ -111,7 +111,7 @@ rollback:
 
 `uses:`, a bare command and `foreach` work the same in a rollback entry's `sub_steps:` and in `variants.<env>.rollback`.
 
-The same required-variable rule as normal-step `uses:` applies: every `${VAR}` in the imported file must be supplied via `with:` (or a template default). A `uses:`-imported rollback step can itself contain `foreach`/`matrix`, which expands after import. `when:` on the entry limits the whole import to some environments ([details](./reusable-steps.md#import-for-some-environments-only-when)). See `examples/rollback-with-uses.yaml` (and `examples/templates/rollback-restore.yaml`).
+The same required-variable rule as normal-step `uses:` applies: every `${VAR}` in the imported file must be supplied via `with:` (or a template default). A `uses:`-imported rollback step can itself contain `foreach`/`matrix`, which expands after import. `uses:` works in the `sub_steps` of a rollback entry too: the imported steps become its sub-steps. `validate` checks the `${VAR}`s of every rollback entry, at any depth, and names the entry that uses an undefined one. `when:` on the entry limits the whole import to some environments ([details](./reusable-steps.md#import-for-some-environments-only-when)). See `examples/rollback-with-uses.yaml` (and `examples/templates/rollback-restore.yaml`).
 
 ### Group per-step rollbacks into the global rollback (`aggregate_step_rollbacks`)
 

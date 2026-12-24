@@ -19,6 +19,20 @@ All notable changes to this project are documented here. This project follows
   - A name that is not under `environments:`, an empty list and a malformed
     value are errors in every command, so a typo cannot remove steps silently.
 
+### Fixed
+
+- **`uses:` in the `sub_steps` of a rollback entry is expanded.** It passed
+  `validate`, then reached the manual and the run as an empty entry. A missing
+  `with:` value there is now an error too.
+- **`validate` checks rollback entries like steps**, at every depth of a
+  step's `rollback`, `variants.<env>.rollback` and `rollback.steps`: undefined
+  variables, broken variable chains, names that shadow a built-in, required
+  evidence without types, and `--strict` hard-coded environment names. Expect
+  new warnings where a rollback command uses an undefined variable; they do
+  not change the exit code.
+- **`generate docs` lists the sub-steps of a step's rollback.** A grouping
+  entry printed only "See rollback instructions".
+
 ### Added
 
 - **`when:` on a `uses:` entry** scopes the whole import (see "Behavior

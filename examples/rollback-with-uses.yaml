@@ -49,3 +49,12 @@ rollback:
     - uses: ./templates/rollback-restore.yaml
       with:
         SERVICE: api
+    # Inside sub_steps it works the same: the imported steps become sub-steps
+    # of this entry (Rollback Step 3.2, 3.3, …), next to the ones written here.
+    - name: Restore the background worker
+      sub_steps:
+        - name: Pause the queue
+          command: kubectl scale deployment/queue --replicas=0
+        - uses: ./templates/rollback-restore.yaml
+          with:
+            SERVICE: worker
